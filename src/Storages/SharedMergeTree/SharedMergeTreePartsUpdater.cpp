@@ -169,9 +169,11 @@ void SharedMergeTreePartsUpdater::run()
         const bool locks_released = storage.retryPendingLockReleases();
         /// The mutations and the structure versions (design 5.7), also while SYSTEM STOP VIRTUAL PARTS UPDATE holds: a watch
         /// on `mutations` brings the next round.
+        bool structure_updated = false;
         try
         {
             storage.mutations.update(storage.getZooKeeper(), task->getWatchCallback());
+            structure_updated = true;
         }
         catch (...)
         {
@@ -181,10 +183,13 @@ void SharedMergeTreePartsUpdater::run()
         /// brought this round, and the application is not done by update() in a thread that must not change the structure.
         try
         {
-            storage.mutations.applyStructure(storage.getZooKeeper());
+            /// False: the database cannot process it now. No watch tells when it can.
+            if (!storage.mutations.applyStructure(storage.getZooKeeper()))
+                structure_updated = false;
         }
         catch (...)
         {
+            structure_updated = false;
             tryLogCurrentException(log, "Failed to apply the new structure of the table");
         }
         /// The first stage only; the second runs in scheduleDataProcessingJob of the table (design 5.4, ProfileEvents.cpp).
@@ -196,10 +201,11 @@ void SharedMergeTreePartsUpdater::run()
         }
         storage.background_operations_assignee.trigger();
         backoff_ms = 0;
-        /// Partitions left for later and locks still to release are retried soon, not after the idle period.
+        /// Partitions left for later, locks still to release and a structure not applied are retried soon, not after the idle
+        /// period.
         if (!complete)
             task->scheduleAfter((*settings)[MergeTreeSetting::shared_merge_tree_initial_parts_update_backoff_ms]);
-        else if (!locks_released)
+        else if (!locks_released || !structure_updated)
             task->scheduleAfter((*settings)[MergeTreeSetting::shared_merge_tree_max_parts_update_backoff_ms]);
         else
             task->scheduleAfter((*settings)[MergeTreeSetting::shared_merge_tree_idle_parts_update_seconds] * 1000);

@@ -75,7 +75,7 @@ public:
     /// paths that may advance the structure: the parts updater after update(), the waits of ALTER and the startup. It is never
     /// called from update(), so alter() may update() while it holds the alter lock. Returns false if the database cannot process
     /// metadata alters now (IDatabase::canExecuteReplicatedMetadataAlter): the next round tries again.
-    bool applyStructure(const zkutil::ZooKeeperPtr & zookeeper);
+    [[nodiscard]] bool applyStructure(const zkutil::ZooKeeperPtr & zookeeper);
     /// A new Keeper session: what this replica published about itself is gone with the old session.
     void invalidateSession();
     /// During startup, proves the local .sql version or replaces it with a reachable target before activation. Waiting for the
@@ -172,7 +172,7 @@ private:
     /// range) and no intention result with a data version below it. Patch parts come with step 9.
     bool checkDone(const zkutil::ZooKeeperPtr & zookeeper, const SharedMergeTreeMutationEntry & entry) const;
     /// Returns false if the database cannot process metadata alters now; nothing was changed then.
-    bool applyStructureVersion(
+    [[nodiscard]] bool applyStructureVersion(
         const zkutil::ZooKeeperPtr & zookeeper, Int32 version, const String & metadata_str, const String & columns_str,
         int64_t expected_replica_czxid, bool allow_equal_version = false,
         const Coordination::Stat * expected_version_stat = nullptr);

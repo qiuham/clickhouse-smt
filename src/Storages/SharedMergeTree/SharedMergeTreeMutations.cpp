@@ -829,7 +829,7 @@ void SharedMergeTreeMutations::waitForMetadataVersion(const zkutil::ZooKeeperPtr
     {
         checkWaitInterrupted(query_context);
         update(zookeeper, {});
-        applyStructure(zookeeper);
+        std::ignore = applyStructure(zookeeper);   /// The local version decides.
         if (local_version() >= version)
             break;
         sleepForMilliseconds(WAIT_POLL_MS);
@@ -1293,7 +1293,7 @@ bool SharedMergeTreeMutations::applyStructure(const zkutil::ZooKeeperPtr & zooke
         if (!applied)
             return false;
     }
-    return true;
+    return false;   /// The structure kept changing.
 }
 
 bool SharedMergeTreeMutations::applyStructureVersion(

@@ -470,6 +470,7 @@ void SharedMergeTreeSinkPatch::onFinish()
     ++holder.version_retries;
     holder.single.reset();
     holder.all.reset();
+    patch_locks.clear();
     if (!storage.retryLightweightUpdateOnce(commands, context, holder))
         throw Exception(ErrorCodes::ABORTED, "A lightweight update cannot be retried: one of its source partitions is gone");
 }
