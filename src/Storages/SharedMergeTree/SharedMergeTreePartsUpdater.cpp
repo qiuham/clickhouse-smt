@@ -799,17 +799,25 @@ SharedMergeTreePartsUpdater::CatchUpPlan SharedMergeTreePartsUpdater::makePlan()
             }
         }
 
+        bool being_committed = false;
         for (const auto & [name, record] : wanted)
         {
             if (auto part = storage.getActiveContainingPart(MergeTreePartInfo::fromPartName(name, format_version)); part && !stale_parts.contains(part))
                 continue;
             if (storage.getPartIfExists(name, {MergeTreeDataPartState::PreActive}))
             {
-                /// Being committed by an insert of this replica.
+                /// Being committed by an insert of this replica: not loaded, but not readable yet either.
                 ProfileEvents::increment(ProfileEvents::SharedMergeTreeFetchDeduplicated);
+                being_committed = true;
                 continue;
             }
             entry.to_load.push_back({name, record->value, record->stat.czxid});
+        }
+        if (being_committed)
+        {
+            /// The insert finishes it (or gives it up) in a moment, the next round decides.
+            plan.complete = false;
+            continue;
         }
         plan.partitions.push_back(std::move(entry));
     }
@@ -844,7 +852,7 @@ bool SharedMergeTreePartsUpdater::switchPartition(const CatchUpPlan::Partition &
             blocking_elapsed.emplace(ProfileEvents::SharedMergeTreeHandleBlockingPartsMicroseconds);
             ProfileEvents::increment(ProfileEvents::SharedMergeTreeHandleBlockingParts, partition.blocking_parts_removed);
         }
-        storage.switchSharedParts(to_add, partition.to_remove, partition.to_replace);
+        storage.switchSharedParts(to_add, partition.to_remove, &partition.to_replace);
         if (!partition.to_replace.empty())
         {
             std::lock_guard commits_lock(local_commits_mutex);
@@ -859,7 +867,13 @@ bool SharedMergeTreePartsUpdater::switchPartition(const CatchUpPlan::Partition &
 void SharedMergeTreePartsUpdater::finishCatchUp(const CatchUpPlan & plan, bool complete)
 {
     /// Every partition of this view is applied here: the whole view, up to its zxid (design 6.2, "不认识的名字").
-    if (complete && plan.snapshot.incomplete.empty() && plan.snapshot.listing_round != 0)
+    /// The listing of a round is known before its partitions are read, so a plan made in between has the number of the new round and
+    /// partitions of the old one: only a view whose partitions were all checked in this round or later is applied up to it.
+    const bool all_verified = std::ranges::all_of(plan.snapshot.partitions, [&](const auto & partition)
+    {
+        return partition.second.verified_round >= plan.snapshot.listing_round;
+    });
+    if (complete && all_verified && plan.snapshot.incomplete.empty() && plan.snapshot.listing_round != 0)
     {
         storage.finishRestoring(plan.snapshot.listing_round);
         std::lock_guard lock(applied_mutex);

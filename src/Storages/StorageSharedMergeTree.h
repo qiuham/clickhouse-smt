@@ -171,8 +171,9 @@ public:
     MutableDataPartPtr loadSharedPartObject(const String & part_name, const String & record, bool metadata_cache_updated = false,
         const std::map<String, String> * file_content_overrides = nullptr);
     /// Adds `to_add` (loaded from the shared tree) and makes `to_remove` Outdated, under one lock.
-    /// `to_replace`: the parts of an older instance of a partition; the new parts can have their names.
-    void switchSharedParts(MutableDataPartsVector & to_add, const DataPartsVector & to_remove, const DataPartsVector & to_replace = {});
+    /// `to_replace` (only the parts updater, which has just checked the state of the partition): the parts of an older instance of
+    /// the partition. The new parts can have their names, also the names of outdated ones.
+    void switchSharedParts(MutableDataPartsVector & to_add, const DataPartsVector & to_remove, const DataPartsVector * to_replace = nullptr);
     void forgetPartUnlocked(const DataPartPtr & part, DataPartsLock & parts_lock);
     /// Forgets (in memory only) the Outdated parts older than `old_parts_lifetime`.
     void forgetOldOutdatedParts();

@@ -285,6 +285,7 @@ SharedMergeTreeStartupResult SharedMergeTreeRestartingThread::tryStartup()
         storage.parts_updater.updateFromKeeper(/*force=*/ true, /*startup=*/ first_load);
         /// From now on reads are served from the local parts, even while the session is lost (design 5.11).
         storage.parts_loaded_once = true;
+        storage.mutations.noteRestored();
         /// As StorageReplicatedMergeTree after loadDataParts: the caches are prewarmed once, after the first load of the parts
         /// (not again on a new session).
         if (first_load)

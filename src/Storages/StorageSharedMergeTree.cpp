@@ -2034,7 +2034,7 @@ void StorageSharedMergeTree::forgetPartUnlocked(const DataPartPtr & part, DataPa
 }
 
 void StorageSharedMergeTree::switchSharedParts(
-    MutableDataPartsVector & to_add, const DataPartsVector & to_remove, const DataPartsVector & to_replace)
+    MutableDataPartsVector & to_add, const DataPartsVector & to_remove, const DataPartsVector * to_replace)
 {
     /// All at once: a reader sees the partition either before or after the switch.
     MergeTreeData::Transaction transaction(*this, NO_TRANSACTION_RAW);
@@ -2047,15 +2047,19 @@ void StorageSharedMergeTree::switchSharedParts(
     {
         /// In the same critical section as the new parts: no reader sees the partition without either.
         DataPartsVector old_parts;
-        for (const auto & part : to_replace)
-            if (part->getState() == DataPartState::Active)
-                old_parts.push_back(part);
+        if (to_replace)
+            for (const auto & part : *to_replace)
+                if (part->getState() == DataPartState::Active)
+                    old_parts.push_back(part);
         if (!old_parts.empty())
         {
             LOG_INFO(log, "A partition was removed and created again, replacing {} parts: {}", old_parts.size(), fmt::join(getPartsNames(old_parts), ", "));
             removePartsFromWorkingSet(nullptr, old_parts, /*clear_without_timeout=*/ true, parts_lock);
             for (const auto & part : old_parts)
+            {
                 forgetPartUnlocked(part, parts_lock);
+                invalidateMetadataCache(fs::path(relative_data_path) / part->name, /*recursive=*/ true);
+            }
         }
         for (auto & part : to_add)
         {
@@ -2064,7 +2068,7 @@ void StorageSharedMergeTree::switchSharedParts(
             if (auto outdated = getPartIfExistsUnlocked(part->info, {DataPartState::Outdated}, parts_lock))
             {
                 /// Covered here by a newer part: not wanted back. Otherwise it is a part of an older instance of the partition.
-                if (getActiveContainingPart(part->info, DataPartState::Active, parts_lock))
+                if (!to_replace || getActiveContainingPart(part->info, DataPartState::Active, parts_lock))
                     continue;
                 forgetPartUnlocked(outdated, parts_lock);
             }
@@ -2111,9 +2115,13 @@ void StorageSharedMergeTree::switchSharedParts(
 
 void StorageSharedMergeTree::startRestoring()
 {
+    /// Only a round that starts now or later sees the parts that replaced the old ones. The round first, then the number of
+    /// restorings: whoever sees the new number (getStorageSnapshot) sees the round too, or the end of the restoring.
+    const UInt64 until = parts_updater.getLastRound() + 1;
+    UInt64 known = restoring_until_round.load();
+    while (known < until && !restoring_until_round.compare_exchange_weak(known, until))
+        ;
     ++restorings_started;
-    /// Only a round that starts now or later sees the parts that replaced the old ones.
-    restoring_until_round = parts_updater.getLastRound() + 1;
 }
 
 void StorageSharedMergeTree::finishRestoring(UInt64 applied_round)

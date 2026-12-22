@@ -229,6 +229,8 @@ QueryPipeline StorageSharedMergeTree::updateLightweight(const MutationCommands &
 bool StorageSharedMergeTree::retryLightweightUpdateOnce(
     const MutationCommands & commands, const ContextPtr & query_context, LightweightUpdateHolder & holder)
 {
+    /// The settings may have changed since the statement began.
+    assertNotReadonly();
     auto zookeeper = holder.zookeeper;
 
     /// 1. New block numbers and the instances of the original partitions, in the same order as the first attempt (agy M2).
@@ -280,12 +282,14 @@ bool StorageSharedMergeTree::retryLightweightUpdateOnce(
             return false;
     }
 
+    /// Its own query context without a cache (as MergeTreeCommitOrderSource): the current structure and parts, not those the query
+    /// remembers. The cache is read from the query context, not from the copy.
     auto context_copy = Context::createCopy(query_context);
+    context_copy->makeQueryContext();
+    context_copy->setQueryMetadataCache(nullptr);
     auto partitions = std::make_shared<PartitionIdToMaxBlock>(holder.block_numbers.begin(), holder.block_numbers.end());
     context_copy->setPartitionIdToMaxBlock(getStorageID().uuid, std::move(partitions));
     context_copy->setSetting("max_parallel_replicas", Field(1));
-    /// The current structure and parts, not those the query remembers (as MergeTreeCommitOrderSource).
-    context_copy->setQueryMetadataCache(nullptr);
     auto [pipeline, patch_metadata] = updateLightweightImpl(commands, context_copy, &holder.metadata_version);
     auto sink = std::make_shared<SharedMergeTreeSinkPatch>(*this, std::move(patch_metadata), std::move(holder), commands, context_copy, /*allow_retry=*/ true);
     pipeline.complete(std::move(sink));

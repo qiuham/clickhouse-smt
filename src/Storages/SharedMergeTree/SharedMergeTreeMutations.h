@@ -78,6 +78,8 @@ public:
     [[nodiscard]] bool applyStructure(const zkutil::ZooKeeperPtr & zookeeper);
     /// A new Keeper session: what this replica published about itself is gone with the old session.
     void invalidateSession();
+    /// The replica is active in the new session and has the current parts.
+    void noteRestored() { was_away = false; }
     /// During startup, proves the local .sql version or replaces it with a reachable target before activation. Waiting for the
     /// database and a real failure are distinct; no unproven local layout is marked with the old replica version.
     SharedMergeTreeStartupResult restoreMetadataVersionAfterRestart(
@@ -202,7 +204,8 @@ private:
 
     mutable std::mutex mutex;
     std::map<String, StatusPtr> by_znode;
-    /// Set for a new session: ALTER entries may have come and gone while this replica was away.
+    /// From a new session until the parts are loaded in it: ALTER entries may have come and gone unseen while this replica was away,
+    /// and still do before it is active.
     std::atomic<bool> was_away {false};
     /// The entries to execute: not killed, in the current instance of the partition.
     ByPartition by_partition;

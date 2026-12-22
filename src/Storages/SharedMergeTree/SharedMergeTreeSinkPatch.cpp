@@ -196,11 +196,14 @@ void SharedMergeTreeSinkPatch::onFinish()
         return parse<Int32>(holder.zookeeper->get(fs::path(storage.replica_path) / "metadata_version", &replica_metadata_stat));
     };
     /// Whether the structure of this replica advanced past the calculation since the last read. A new node instance belongs to
-    /// a different replica and is not a refreshed guard.
+    /// a different replica: this one is not in the table any more.
     auto structure_changed = [&]
     {
         const int64_t previous_czxid = replica_metadata_stat.czxid;
-        return read_replica_metadata_version() > holder.metadata_version || replica_metadata_stat.czxid != previous_czxid;
+        const Int32 version = read_replica_metadata_version();
+        if (replica_metadata_stat.czxid != previous_czxid)
+            throw Exception(ErrorCodes::ABORTED, "The replica was removed and created again during the lightweight update; it was not committed");
+        return version > holder.metadata_version;
     };
     /// The ALTER entries needed to read the patch are kept (as in SharedMergeTreeSink).
     Coordination::Stat history_stat;

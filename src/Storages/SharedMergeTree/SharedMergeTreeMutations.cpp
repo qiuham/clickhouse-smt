@@ -436,8 +436,6 @@ void SharedMergeTreeMutations::updateImpl(const zkutil::ZooKeeperPtr & zookeeper
             storage.parts_updater.trigger();
         }
     }
-    was_away = false;
-
     {
         std::lock_guard lock(mutex);
         for (const auto & [name, status] : read_again)
