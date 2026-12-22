@@ -314,4 +314,4 @@ F16 节（openai 建议）：两次 ATTACH 都断言退出码 0；第二次后 s
 | 故障点 | `src/Common/FailPoint.cpp` 恢复 0 改动。注册测试复用 `smt_sleep_in_constructor`，补丁复用 `smt_add_part_sleep_after_add_before_commit` | 补丁暂停时新增“盘有 patch、表无记录”的命中断言，注册时核 CREATE 确在运行 |
 | 测试 | `fixfull_test.sh` 增加纯结构中间版 v2/H3、本地 v0 不匹配 v_stop、L=v_stop 的读写、M4 0/1 预算、kc 退出码与表/本次启动日志限定；窗口 1 的 RENAME 原值改为非默认哨兵。step8 保持第 17 节语义 | 受限调度池、真实 CAS 故障注入和 CheckStat 重读仍 ≤ 的确定性覆盖另列未覆盖，不用固定 sleep 冒充 |
 
-测试：待本轮最终编译和运行后填写。全量 run_all.sh、全量 stateless 未跑。
+测试（smt pod，二进制 sha256 开头 `56e4f7042a968ec0`，2026-12-21 北京时间下午）：fixfull 116/0，step2 112/0，step11 50/0；官方 stateless 受影响测试 25 OK、0 FAIL。step4–step10、step12 当时在重跑，结果没有取回（之后 coder 连不上），不算通过。全量 run_all.sh、全量 stateless 未跑。
