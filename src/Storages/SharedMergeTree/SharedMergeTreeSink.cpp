@@ -688,7 +688,7 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
         /// retry controller got an error.
         auto attempt = [&]
         {
-            std::optional<std::pair<Int32, Coordination::Stat>> replica_metadata;
+            std::optional<std::pair<SharedMergeTreeAlterHistory, Coordination::Stat>> alter_history;
             while (true)
             {
                 if (storage.is_readonly)
@@ -720,16 +720,16 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
                 }
 
                 const fs::path partition_path = table_path / "parts" / partition_id;
-                /// A part may be published only while this replica's structure has not advanced past the part. Together with
-                /// truncation reading every replica before the parts, this keeps the ALTER entries needed to read the part.
-                if (!replica_metadata)
+                /// The ALTERs made after the structure of this part was taken are applied to it by the reads and merges, so the part
+                /// may be published while their entries are kept (SharedMergeTreeAlterHistory).
+                if (!alter_history)
                 {
                     Coordination::Stat stat;
-                    Int32 version = parse<Int32>(zookeeper->get(fs::path(storage.replica_path) / "metadata_version", &stat));
-                    replica_metadata.emplace(version, stat);
+                    auto history = SharedMergeTreeAlterHistory::parse(zookeeper->get(table_path / "alter_history", &stat));
+                    alter_history.emplace(history, stat);
                 }
-                if (replica_metadata->first > part->getMetadataVersion())
-                    storage.throwStructureChangedDuringInsert();
+                if (alter_history->first.closed > part->getMetadataVersion())
+                    storage.throwStructureTooOld(part->getMetadataVersion(), alter_history->first);
 
                 Coordination::Requests ops;
                 /// The partition is still the instance the part was prepared for; checked first, so that a removed partition
@@ -741,10 +741,9 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
                 /// Notifications only, without versions (design 3.4).
                 ops.emplace_back(zkutil::makeSetRequest(partition_path, "", -1));
                 ops.emplace_back(zkutil::makeSetRequest(table_path / "virtual_parts", "", -1));
-                /// The replica structure version read above must not change before the part is published.
-                const size_t metadata_check_idx = ops.size();
+                const size_t history_check_idx = ops.size();
                 ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(
-                    fs::path(storage.replica_path) / "metadata_version", replica_metadata->second.version, replica_metadata->second.czxid));
+                    table_path / "alter_history", alter_history->second.version, alter_history->second.czxid));
                 const size_t deduplication_begin_idx = ops.size();
                 for (const auto & path : deduplication_paths)
                     ops.emplace_back(zkutil::makeCreateRequest(path, part->name, zkutil::CreateMode::Persistent));
@@ -871,20 +870,16 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
                     return;
                 }
 
-                if (failed_additional_idx == metadata_check_idx && outcome.code == Coordination::Error::ZBADVERSION)
+                if (failed_additional_idx == history_check_idx && outcome.code == Coordination::Error::ZBADVERSION)
                 {
-                    /// The multi was refused as a whole. Re-read only the guard: if it still allows this part, resend the same
-                    /// objects with the new node version; otherwise this uncommitted part is rolled back by the catch below.
-                    Coordination::Stat stat;
-                    Int32 version = parse<Int32>(zookeeper->get(fs::path(storage.replica_path) / "metadata_version", &stat));
-                    if (version > part->getMetadataVersion() || stat.czxid != replica_metadata->second.czxid)
-                        storage.throwStructureChangedDuringInsert();
-                    replica_metadata.emplace(version, stat);
+                    /// The multi was refused as a whole. Read the node again: if it still allows this part, the same objects are
+                    /// sent again; otherwise this uncommitted part is rolled back by the catch below.
+                    alter_history.reset();
                     if (++structure_guard_retries > settings[Setting::insert_keeper_max_retries])
                     {
                         retries_ctl.stopRetries();
                         retries_ctl.setUserError(Exception(ErrorCodes::UNEXPECTED_ZOOKEEPER_ERROR,
-                            "Cannot commit part {}: the replica structure version kept changing", part->name));
+                            "Cannot commit part {}: the history of the ALTERs kept changing", part->name));
                         return;
                     }
                     continue;

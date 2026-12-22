@@ -145,12 +145,15 @@ public:
 
     /// Removes the finished entries but the last `finished_mutations_to_keep` (called by OutdatedPartsQuorumThread, which knows
     /// that no inactive replica within the cutoff blocks the removal): only a continuous prefix of finished entries; an ALTER
-    /// entry stays while some part (active or outdated) or any registered replica, including an offline one, is at an older
-    /// structure version.
+    /// entry stays while some part (active or outdated) is at an older structure version. SharedMergeTreeAlterHistory keeps
+    /// new parts of such versions out.
     void truncate(const zkutil::ZooKeeperPtr & zookeeper);
 
     /// The instance of every partition known (also used by the reads of the table).
     std::map<String, int64_t> getPartitionInstances() const;
+
+    /// Whether an ALTER with commands is between the two structure versions (left < right).
+    bool hasStructureCommandsBetween(Int32 left, Int32 right) const;
 
     /// A snapshot of the mutations to execute (not killed, in the current instance of their partitions) for the merge
     /// predicate (design 5.7): as ReplicatedMergeTreeQueue::getCurrentMutationVersion / getNextMutationVersion

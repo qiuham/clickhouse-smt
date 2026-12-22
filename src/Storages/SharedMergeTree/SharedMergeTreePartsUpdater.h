@@ -153,6 +153,8 @@ private:
             MergeTreeData::DataPartsVector to_remove;
             /// Of `to_remove`: the parts covered by a drop range (blocking part) of the view, moved out of the active set here.
             size_t blocking_parts_removed = 0;
+            /// `state` is another instance of the partition than the one applied here before: `to_remove` are the parts of the old one.
+            bool another_instance = false;
         };
         VirtualParts::Snapshot snapshot;
         std::vector<Partition> partitions;

@@ -62,6 +62,7 @@ enum class LoadStatus : uint8_t;
   *   virtual_parts                     every multi that changes a part record sets it, to notify the other replicas
   *   deduplication_hashes              unified deduplication hashes of inserts (sync and async), value: the part name
   *   memo_ids/<bucket>/<memo id>       one per published insert or patch multi, value: the (first) part name; it decides an unknown outcome
+  *   alter_history                     up to which structure version the entries of the ALTERs may be gone (SharedMergeTreeAlterHistory)
   *   mutations, lightweight_updates, alter_partition_version, outdated_parts, condemned_parts, snapshot_parts,
   *   parts_update_leaders, merge_coordinator    used by merges, mutations, partition commands and part removal
   */
@@ -138,6 +139,8 @@ public:
     bool isTableReadOnly() const { return is_readonly; }
     /// The setting `table_readonly`: as StorageMergeTree, no foreground modifications and no merges or mutations.
     bool isReadonlyBySetting() const;
+    /// Whether an ALTER entry above the structure version of a local part is removed from Keeper.
+    bool isAlterHistoryRemovedForLocalParts() const;
     /// Neither the replica nor the table (the setting) is readonly.
     void assertNotReadonly() const;
     bool arePartsLoadedOnce() const { return parts_loaded_once; }
@@ -169,6 +172,8 @@ public:
         const std::map<String, String> * file_content_overrides = nullptr);
     /// Adds `to_add` (loaded from the shared tree) and makes `to_remove` Outdated, under one lock.
     void switchSharedParts(MutableDataPartsVector & to_add, const DataPartsVector & to_remove);
+    /// The parts of an older instance of a partition: forgotten by this replica before the parts of the new one are added.
+    void forgetPartsOfRemovedPartition(const DataPartsVector & parts, const MutableDataPartsVector & replaced_by);
     /// Forgets (in memory only) the Outdated parts older than `old_parts_lifetime`.
     void forgetOldOutdatedParts();
 
@@ -230,8 +235,9 @@ public:
     /// A CheckStat request that compares only the given fields (-1: not compared).
     static Coordination::RequestPtr makeCheckStatRequest(
         const String & path, int32_t version, int64_t czxid, int64_t ephemeral_owner = -1, int32_t cversion = -1);
-    /// The per-replica structure guard refused an INSERT or its lightweight-update patch before publishing it.
-    [[noreturn]] static void throwStructureChangedDuringInsert();
+    /// An INSERT or a patch of a lightweight update made with this structure version can not be published any more.
+    [[noreturn]] static void throwStructureChangedDuringUpdate();
+    [[noreturn]] static void throwStructureTooOld(Int32 metadata_version, const SharedMergeTreeAlterHistory & history);
 
     /// The value of parts/<partition>/<part name>: the attributes of the part (design 3.4; the text format is [推断]).
     struct PartRecord
@@ -564,6 +570,8 @@ private:
     int64_t replica_czxid = 0;
     /// The first full load of the parts finished: reads are allowed from then on.
     std::atomic<bool> parts_loaded_once {false};
+    /// The replica was away for so long that ALTER entries its parts need are gone: no reads until its parts are the current ones.
+    std::atomic<bool> restoring_after_absence {false};
 
     struct LockToRelease
     {

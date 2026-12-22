@@ -50,4 +50,21 @@ SharedMergeTreeMutationEntry SharedMergeTreeMutationEntry::parse(const String & 
     return res;
 }
 
+
+String SharedMergeTreeAlterHistory::toString() const
+{
+    WriteBufferFromOwnString out;
+    out << "format version: 1\n" << "closed: " << closed << "\n" << "removed: " << removed << "\n";
+    return out.str();
+}
+
+SharedMergeTreeAlterHistory SharedMergeTreeAlterHistory::parse(const String & value)
+{
+    SharedMergeTreeAlterHistory res;
+    ReadBufferFromString in(value);
+    in >> "format version: 1\n" >> "closed: " >> res.closed >> "\n" >> "removed: " >> res.removed >> "\n";
+    assertEOF(in);
+    return res;
+}
+
 }

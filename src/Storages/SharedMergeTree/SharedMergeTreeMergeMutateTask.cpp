@@ -384,9 +384,17 @@ void SharedMergeTreeMergeMutateTask::commit()
         ops.emplace_back(zkutil::makeRemoveRequest(source_path, intention_state.source_versions[i]));
     }
     StorageSharedMergeTree::PartRecord record;
-    /// A patch-patch merge runs with the synthetic patch metadata (version 0); the record must carry the table's metadata
-    /// version, or the ALTER truncation would block forever and old ALTERs would be re-applied to the patch (agy S2).
-    record.metadata_version = claimed->future_part->part_info.isPatch() ? metadata_snapshot->getMetadataVersion() : part->getMetadataVersion();
+    /// A merge of patches keeps their columns as they are (it runs with the synthetic patch metadata, version 0), so the result has
+    /// the structure version of its sources: the ALTERs above it are still to be applied when the patch is read. The predicate does
+    /// not merge patches with structure commands between them.
+    if (claimed->future_part->part_info.isPatch())
+    {
+        Int32 version = metadata_snapshot->getMetadataVersion();
+        for (const auto & source : claimed->future_part->parts)
+            version = std::min(version, source->getMetadataVersion());
+        part->setColumns(part->getColumns(), part->getSerializationInfos(), version);
+    }
+    record.metadata_version = part->getMetadataVersion();
     record.merged_by = intention.id;
     record.attempt = attempt;
     ops.emplace_back(zkutil::makeCreateRequest(partition_path / part->name, record.toString(), zkutil::CreateMode::Persistent));

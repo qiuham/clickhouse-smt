@@ -290,7 +290,7 @@ bool StorageSharedMergeTree::retryLightweightUpdateOnce(
     const Int32 first_metadata_version = holder.metadata_version;
     auto [pipeline, patch_metadata] = updateLightweightImpl(commands, context_copy, &holder.metadata_version);
     if (holder.metadata_version != first_metadata_version)
-        throwStructureChangedDuringInsert();
+        throwStructureChangedDuringUpdate();
     auto sink = std::make_shared<SharedMergeTreeSinkPatch>(*this, std::move(patch_metadata), std::move(holder), commands, context_copy, /*allow_retry=*/ true);
     pipeline.complete(std::move(sink));
     CompletedPipelineExecutor executor(pipeline);

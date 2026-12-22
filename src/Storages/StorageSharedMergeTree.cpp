@@ -487,10 +487,17 @@ Coordination::RequestPtr StorageSharedMergeTree::makeCheckStatRequest(
     return zkutil::makeCheckRequest(path, -1, /*not_exists=*/ false, stat);
 }
 
-void StorageSharedMergeTree::throwStructureChangedDuringInsert()
+void StorageSharedMergeTree::throwStructureChangedDuringUpdate()
 {
     throw Exception(ErrorCodes::ABORTED,
-        "The structure of the table changed during the insert; this part was not committed. You can retry this error");
+        "The structure of the table changed during the lightweight update; it was not committed. You can retry this error");
+}
+
+void StorageSharedMergeTree::throwStructureTooOld(Int32 metadata_version, const SharedMergeTreeAlterHistory & history)
+{
+    throw Exception(ErrorCodes::ABORTED,
+        "The structure of the table changed during the insert, and the changes since its version {} are not kept any more (version {}); "
+        "this part was not committed. You can retry this error", metadata_version, history.closed);
 }
 
 String StorageSharedMergeTree::createTableAndReplicaIfNotExist(const StorageMetadataPtr & metadata_snapshot)
@@ -550,6 +557,7 @@ String StorageSharedMergeTree::createTableAndReplicaIfNotExist(const StorageMeta
                 "parts", "virtual_parts", "deduplication_hashes", "memo_ids", "alter_partition_version", "outdated_parts",
                 "condemned_parts", "snapshot_parts", "parts_update_leaders", "merge_coordinator"})
             ops.emplace_back(zkutil::makeCreateRequest(table_path / node, "", zkutil::CreateMode::Persistent));
+        ops.emplace_back(zkutil::makeCreateRequest(table_path / "alter_history", SharedMergeTreeAlterHistory{}.toString(), zkutil::CreateMode::Persistent));
 
         Coordination::Responses responses;
         auto code = zookeeper->tryMulti(ops, responses);
@@ -1475,6 +1483,15 @@ void StorageSharedMergeTree::read(
         query_plan = std::move(*plan);
 }
 
+bool StorageSharedMergeTree::isAlterHistoryRemovedForLocalParts() const
+{
+    const auto history = SharedMergeTreeAlterHistory::parse(getZooKeeper()->get(fs::path(zookeeper_path) / "alter_history"));
+    for (const auto & part : getDataPartsVectorForInternalUsage({DataPartState::Active}, {DataPartKind::Regular, DataPartKind::Patch}))
+        if (part->getMetadataVersion() < history.removed)
+            return true;
+    return false;
+}
+
 bool StorageSharedMergeTree::isReadonlyBySetting() const
 {
     return (*getSettings())[MergeTreeSetting::table_readonly];
@@ -2057,6 +2074,31 @@ void StorageSharedMergeTree::switchSharedParts(MutableDataPartsVector & to_add, 
     }
 }
 
+void StorageSharedMergeTree::forgetPartsOfRemovedPartition(const DataPartsVector & parts, const MutableDataPartsVector & replaced_by)
+{
+    /// A new part can have the name of an old one, so the old ones leave the memory at once, also the outdated ones of these
+    /// names. No reads until the view is complete again (SharedMergeTreePartsUpdater::finishCatchUp).
+    restoring_after_absence = true;
+    DataPartsVector old_parts;
+    {
+        auto parts_lock = lockParts();
+        for (const auto & part : parts)
+            if (part->getState() == DataPartState::Active)
+                old_parts.push_back(part);
+        removePartsFromWorkingSet(nullptr, old_parts, /*clear_without_timeout=*/ true, parts_lock);
+        for (const auto & part : replaced_by)
+            if (auto outdated = getPartIfExistsUnlocked(part->info, {DataPartState::Outdated}, parts_lock); outdated
+                && std::ranges::find(old_parts, outdated) == old_parts.end())
+                old_parts.push_back(outdated);
+        for (const auto & part : old_parts)
+            modifyPartState(part, DataPartState::Deleting, parts_lock);
+    }
+    removePartsFinally(old_parts);
+    LOG_INFO(log, "A partition was removed and created again, {} old parts are forgotten", old_parts.size());
+    for (const auto & part : old_parts)
+        invalidateMetadataCache(fs::path(relative_data_path) / part->name, /*recursive=*/ true);
+}
+
 void StorageSharedMergeTree::forgetOldOutdatedParts()
 {
     /// As the cleanup threads of MergeTree and ReplicatedMergeTree: the primary keys and the caches of the outdated parts are
@@ -2132,7 +2174,10 @@ DataPartPtr StorageSharedMergeTree::tryLoadMissingPartForDistributedRead(const S
 
 MergeTreeData::MutationsSnapshotPtr StorageSharedMergeTree::getMutationsSnapshot(const IMutationsSnapshot::Params & params) const
 {
-    /// Patch parts come with design step 9.
+    if (restoring_after_absence)
+        throw Exception(ErrorCodes::ABORTED,
+            "The replica of table {} is being restored after a long absence, its parts are not up to date yet. You can retry this error",
+            getStorageID().getNameForLogs());
     return mutations.getSnapshot(params);
 }
 

@@ -41,4 +41,20 @@ struct SharedMergeTreeMutationEntry : public ReplicatedMergeTreeMutationEntry
 
 using SharedMergeTreeMutationEntryPtr = std::shared_ptr<const SharedMergeTreeMutationEntry>;
 
+
+/// The node `{table}/alter_history`: what is known about the ALTER entries removed from `mutations`. A part needs every ALTER
+/// entry above its structure version. The truncation first raises `closed`, then looks for the parts, then removes the entries,
+/// and every publish of a new part checks the node, so no part of a version below `closed` appears behind the truncation. It is
+/// one node of the table: whether a replica applied a structure, is online or came back does not matter.
+struct SharedMergeTreeAlterHistory
+{
+    /// No new part with a smaller structure version.
+    Int32 closed = 0;
+    /// The entries up to this structure version may be gone. Not above `closed`.
+    Int32 removed = 0;
+
+    String toString() const;
+    static SharedMergeTreeAlterHistory parse(const String & value);
+};
+
 }

@@ -77,7 +77,10 @@ class SharedMergeTreeMergePredicate final : public DistributedMergePredicate<Act
 public:
     SharedMergeTreeMergePredicate(StorageSharedMergeTree & storage, zkutil::ZooKeeperPtr zookeeper, std::optional<PartitionIdsHint> hint)
         : DistributedMergePredicate(std::move(hint))
+        , storage_mutations(storage.mutations)
     {
+        for (const auto & patch : storage.getPatchPartsVectorForInternalUsage())
+            patch_metadata_versions[patch->name] = patch->getMetadataVersion();
         /// 1. A copy of the current virtual parts.
         prev_virtual_parts = std::make_shared<ActiveDataPartSet>(buildVirtualParts(storage.parts_updater.getVirtualParts(), storage.format_version));
         /// 2. The committing block numbers (with the data: Op::Update locks must be told apart from NewPart / Mutation).
@@ -180,7 +183,25 @@ public:
         return canUsePartInMerges(part->name, part->info);
     }
 
+    std::expected<void, PreformattedMessage> canMergeParts(const PartProperties & left, const PartProperties & right) const override
+    {
+        /// The merged patch keeps the columns of the sources and one structure version: the same ALTERs must be ahead of both.
+        if (left.info.isPatch())
+        {
+            auto left_version = patch_metadata_versions.find(left.name);
+            auto right_version = patch_metadata_versions.find(right.name);
+            if (left_version == patch_metadata_versions.end() || right_version == patch_metadata_versions.end())
+                return std::unexpected(PreformattedMessage::create("The structure version of patch part {} or {} is not known", left.name, right.name));
+            const auto [min, max] = std::minmax(left_version->second, right_version->second);
+            if (min != max && storage_mutations.hasStructureCommandsBetween(min, max))
+                return std::unexpected(PreformattedMessage::create("Patch parts {} and {} have different structures", left.name, right.name));
+        }
+        return DistributedMergePredicate::canMergeParts(left, right);
+    }
+
 private:
+    const SharedMergeTreeMutations & storage_mutations;
+    std::map<String, Int32> patch_metadata_versions;
     std::shared_ptr<ActiveDataPartSet> prev_virtual_parts;
     std::shared_ptr<ActiveDataPartSet> virtual_parts;
     std::shared_ptr<CommittingBlocks> committing_blocks;

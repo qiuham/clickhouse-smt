@@ -199,9 +199,18 @@ void SharedMergeTreeSinkPatch::onFinish()
         const int64_t previous_czxid = replica_metadata_stat.czxid;
         return read_replica_metadata_version() > holder.metadata_version || replica_metadata_stat.czxid != previous_czxid;
     };
+    /// The ALTER entries needed to read the patch are kept (as in SharedMergeTreeSink).
+    Coordination::Stat history_stat;
+    auto check_alter_history = [&]
+    {
+        const auto history = SharedMergeTreeAlterHistory::parse(holder.zookeeper->get(table_path / "alter_history", &history_stat));
+        if (history.closed > holder.metadata_version)
+            storage.throwStructureTooOld(holder.metadata_version, history);
+    };
     fiu_do_on(FailPoints::smt_add_part_sleep_after_add_before_commit, { sleepForSeconds(5); });
     if (read_replica_metadata_version() > holder.metadata_version)
-        storage.throwStructureChangedDuringInsert();
+        storage.throwStructureChangedDuringUpdate();
+    check_alter_history();
 
     auto zookeeper = ZooKeeperWithFaultInjection::createInstance(0, 0, holder.zookeeper, "lightweight_update_publish", log);
     SharedMergeTreePublishMemo memo;
@@ -214,6 +223,7 @@ void SharedMergeTreeSinkPatch::onFinish()
     choose_memo_bucket();
 
     const size_t metadata_check_idx = 1;   /// Immediately after Check(alter_partition_version).
+    const size_t history_check_idx = 2;
     /// The Create requests of the first patch partitions, so a ZNODEEXISTS can be attributed to them (openai M2).
     std::vector<size_t> dir_create_indices;
     size_t memo_check_idx = 0;
@@ -225,6 +235,7 @@ void SharedMergeTreeSinkPatch::onFinish()
         ops.emplace_back(zkutil::makeCheckRequest(table_path / "alter_partition_version", holder.alter_partition_version));
         ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(
             fs::path(storage.replica_path) / "metadata_version", replica_metadata_stat.version, replica_metadata_stat.czxid));
+        ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(table_path / "alter_history", history_stat.version, history_stat.czxid));
         /// The Op::Update locks of the original partitions (all of them, also those that produced no patch), and the instance of
         /// every original partition (block_numbers czxid and parts czxid): a FORGET + rebuild after the calculation makes the
         /// publish fail (openai M2).
@@ -409,11 +420,12 @@ void SharedMergeTreeSinkPatch::onFinish()
             break;
         failed_idx = failed_request - outcome.first_additional_request_idx;
 
-        if (failed_idx == metadata_check_idx && code == Coordination::Error::ZBADVERSION)
+        if ((failed_idx == metadata_check_idx || failed_idx == history_check_idx) && code == Coordination::Error::ZBADVERSION)
         {
             /// Classify every refusal, including the first one with a zero retry budget and the last allowed retry.
             if (structure_changed())
-                storage.throwStructureChangedDuringInsert();
+                storage.throwStructureChangedDuringUpdate();
+            check_alter_history();
             if (++structure_guard_retries > context->getSettingsRef()[Setting::insert_keeper_max_retries])
                 break;
         }
@@ -456,7 +468,7 @@ void SharedMergeTreeSinkPatch::onFinish()
     }
     /// A partition conflict and a structure change may happen together. Never recompute the old UPDATE under newer columns.
     if (structure_changed())
-        storage.throwStructureChangedDuringInsert();
+        storage.throwStructureChangedDuringUpdate();
     undoParts();
     ++holder.version_retries;
     holder.single.reset();

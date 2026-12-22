@@ -242,6 +242,13 @@ SharedMergeTreeStartupResult SharedMergeTreeRestartingThread::tryStartup()
     {
         /// Every activation checks that this replica and the table in Keeper are the ones this table works with (an
         /// ATTACH without Keeper learns its shared directory here, design 5.1).
+        /// Away for longer than the others wait for it (`shared_merge_tree_inactive_replica_cutoff_seconds`): its parts were
+        /// replaced and the ALTER entries needed to read them were removed. Before anything here changes.
+        if (storage.parts_loaded_once && storage.isAlterHistoryRemovedForLocalParts())
+        {
+            LOG_WARNING(log, "The ALTER entries needed by the parts of this replica are removed, no reads until the parts are updated");
+            storage.restoring_after_absence = true;
+        }
         auto load_result = storage.loadReplicaFromKeeper(storage.getZooKeeper(), /*allow_structure_replace=*/ !first_time);
         if (!load_result)
         {

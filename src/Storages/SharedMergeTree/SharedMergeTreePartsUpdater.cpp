@@ -758,16 +758,33 @@ SharedMergeTreePartsUpdater::CatchUpPlan SharedMergeTreePartsUpdater::makePlan()
             }
         }
 
+        /// The partition was removed and created again since this replica applied it (it was away): its block numbers started again,
+        /// so a part of the same name is another part. The local parts go, except those committed here into the new instance.
+        if (entry.state)
+        {
+            std::lock_guard lock(applied_mutex);
+            auto applied = applied_partitions.find(partition_id);
+            entry.another_instance = applied != applied_partitions.end() && applied->second.czxid != entry.state->stat.czxid;
+        }
+        std::set<MergeTreeData::DataPartPtr> stale_parts;
+
         /// Not in Keeper any more: unless the part was committed here after this state of its partition was read. A drop range
         /// of the view wins over the protection of a local commit: the part is covered and leaves the active set.
         {
             std::lock_guard lock(local_commits_mutex);
             for (const auto & part : local_by_partition[partition_id])
             {
+                auto commit = local_commits.find(part->name);
+                if (entry.another_instance
+                    && (commit == local_commits.end() || commit->second.partition_czxid != entry.state->stat.czxid))
+                {
+                    stale_parts.insert(part);
+                    entry.to_remove.push_back(part);
+                    continue;
+                }
                 if (wanted.contains(part->name))
                     continue;
                 const bool covered_by_range = covered_by_drop_range(part->info);
-                auto commit = local_commits.find(part->name);
                 /// The range wins only within the same (or a newer) instance of the partition: a commit into a newer instance
                 /// than the state read here is not covered by a range of the older one.
                 const bool range_of_its_instance = covered_by_range
@@ -782,7 +799,7 @@ SharedMergeTreePartsUpdater::CatchUpPlan SharedMergeTreePartsUpdater::makePlan()
 
         for (const auto & [name, record] : wanted)
         {
-            if (storage.getActiveContainingPart(MergeTreePartInfo::fromPartName(name, format_version)))
+            if (auto part = storage.getActiveContainingPart(MergeTreePartInfo::fromPartName(name, format_version)); part && !stale_parts.contains(part))
                 continue;
             if (storage.getPartIfExists(name, {MergeTreeDataPartState::PreActive}))
             {
@@ -825,6 +842,8 @@ bool SharedMergeTreePartsUpdater::switchPartition(const CatchUpPlan::Partition &
             blocking_elapsed.emplace(ProfileEvents::SharedMergeTreeHandleBlockingPartsMicroseconds);
             ProfileEvents::increment(ProfileEvents::SharedMergeTreeHandleBlockingParts, partition.blocking_parts_removed);
         }
+        if (partition.another_instance)
+            storage.forgetPartsOfRemovedPartition(partition.to_remove, to_add);
         storage.switchSharedParts(to_add, partition.to_remove);
     }
     noteApplied(partition.partition_id, state);
@@ -836,6 +855,7 @@ void SharedMergeTreePartsUpdater::finishCatchUp(const CatchUpPlan & plan, bool c
     /// Every partition of this view is applied here: the whole view, up to its zxid (design 6.2, "不认识的名字").
     if (complete && plan.snapshot.incomplete.empty() && plan.snapshot.listing_round != 0)
     {
+        storage.restoring_after_absence = false;
         std::lock_guard lock(applied_mutex);
         applied_view_zxid = std::max(applied_view_zxid, plan.snapshot.listing_zxid);
         /// The whole view of the round is switched: the partition commands up to the version read before the listing are
