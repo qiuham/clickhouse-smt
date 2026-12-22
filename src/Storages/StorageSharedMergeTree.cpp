@@ -2606,6 +2606,15 @@ bool StorageSharedMergeTree::optimize(
             if (!view_refreshed)
                 refresh_view();
             view_refreshed = false;
+            /// As StorageReplicatedMergeTree::optimize: nothing to wait for. (A partition of the whole table that is dropped meanwhile
+            /// is done.)
+            if (partition_id && !getAnyPartInPartition(*partition_id, readLockParts()))
+            {
+                if (!partition)
+                    return true;
+                return handle_failure({SelectMergeFailure::Reason::CANNOT_SELECT,
+                    PreformattedMessage::create("there are no parts in partition {}", *partition_id)});
+            }
             {
                 auto claimed = merge_selecting_task.selectAndClaimForOptimize(
                     partition_id, final, skip_merged, deduplicate, deduplicate_by_columns, cleanup);
