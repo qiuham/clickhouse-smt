@@ -1133,18 +1133,6 @@ SharedMergeTreeStartupResult SharedMergeTreeMutations::restoreMetadataVersionAft
         if (storage.shutdown_called || storage.shutdown_prepared_called)
             return SharedMergeTreeStartupResult::Failed;
 
-        /// The first status is not a lifetime lock: recheck the same registered object immediately before alterTable may write .sql.
-        auto current_database = storage.getDatabaseStartupState();
-        if (current_database.database != database.database)
-        {
-            LOG_WARNING(log, "The database object changed before restoring structure version {}", target_version);
-            return SharedMergeTreeStartupResult::Failed;
-        }
-        if (current_database.status == LoadStatus::PENDING)
-            return SharedMergeTreeStartupResult::WaitDatabaseStartup;
-        if (current_database.status != LoadStatus::OK)
-            return SharedMergeTreeStartupResult::Failed;
-
         LOG_INFO(log, "Replacing the unproven local structure with reachable version {} (replica node {}, Keeper {})",
             target_version, replica_version, keeper_version);
         if (!applyStructureVersion(zookeeper, target_version, target_metadata, target_columns,

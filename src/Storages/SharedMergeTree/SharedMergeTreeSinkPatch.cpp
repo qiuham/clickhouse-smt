@@ -387,8 +387,9 @@ void SharedMergeTreeSinkPatch::onFinish()
         if (code == Coordination::Error::ZOK)
             return finish_committed(holder.zookeeper);
 
-        /// ZBADARGUMENTS: refused by the client before it was sent (bigger than `max_request_size`), as in SharedMergeTreeSink.
-        if (!Coordination::isUserError(code) && code != Coordination::Error::ZBADARGUMENTS)
+        /// Refused as in SharedMergeTreeSink: a user error in the responses of the server, or ZBADARGUMENTS (refused by the client
+        /// before it was sent, bigger than `max_request_size`).
+        if (code != Coordination::Error::ZBADARGUMENTS && (!Coordination::isUserError(code) || responses.empty()))
         {
             /// Unknown outcome (design 5.9): the fence, then the memo id decides. Not the patch records: a published patch may
             /// be merged and moved to `outdated_parts` before it is looked for here.

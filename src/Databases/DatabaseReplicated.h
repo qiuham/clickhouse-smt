@@ -3,6 +3,8 @@
 #include <atomic>
 #include <optional>
 
+#include "config.h"
+
 #include <Databases/DatabaseAtomic.h>
 #include <Databases/DatabaseReplicatedSettings.h>
 #include <Interpreters/Context_fwd.h>
