@@ -802,7 +802,9 @@ std::optional<PartitionCommandResultInfo> StorageSharedMergeTree::attachSharedPa
             for (size_t i = 0; i < entry_paths.size(); ++i)
             {
                 if (entries[i].error == Coordination::Error::ZNONODE)
-                    continue;
+                    throw Exception(ErrorCodes::ABORTED,
+                        "Mutation {} was removed while a part of an older structure was being attached. You can retry this error",
+                        entry_paths[i]);
                 if (entries[i].error != Coordination::Error::ZOK)
                     throw zkutil::KeeperException::fromPath(entries[i].error, entry_paths[i]);
                 const auto entry = SharedMergeTreeMutationEntry::parse(entries[i].data, fs::path(entry_paths[i]).filename());
