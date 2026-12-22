@@ -99,10 +99,6 @@ void ReduceBlockingPartsTask::cleanupEmptyPartitions()
     const fs::path table_path = storage.zookeeper_path;
     auto zookeeper = storage.getZooKeeper();
     const auto now = std::chrono::steady_clock::now();
-    /// The version of the `parts` root, checked in the removal multi: a concurrent first creation of a patch partition
-    /// (which also Sets `parts`) makes the removal fail and read again (design 5.9, agy M8).
-    Coordination::Stat parts_root_stat;
-    zookeeper->get(table_path / "parts", &parts_root_stat);
     for (const auto & [partition_id, partition] : storage.parts_updater.getVirtualParts())
     {
         if (!partition.records.empty())
@@ -135,8 +131,24 @@ void ReduceBlockingPartsTask::cleanupEmptyPartitions()
         if (now - seen.first_seen < lifetime)
             continue;
 
+        /// The patches of the partition go first, through outdated_parts (cleanupUnusedPatches, with the locked_by checks): its
+        /// block numbers are not reset while one is left. The version and the cversion of the `parts` root are checked in the
+        /// removal multi: a patch published meanwhile Sets the root, a new patch partition adds a child to it (design 5.9, agy M8).
+        Coordination::Stat parts_root_stat;
+        if (!isPatchPartitionId(partition_id))
+        {
+            if (auto patch = findNonEmptyPatchPartition(zookeeper, table_path, partition_id, parts_root_stat))
+            {
+                LOG_DEBUG(log, "The empty partition {} is not removed now: its patch partition {} is not empty", partition_id, *patch);
+                continue;
+            }
+        }
+        else
+            zookeeper->get(table_path / "parts", &parts_root_stat);
+
         Coordination::Requests ops;
-        ops.emplace_back(zkutil::makeCheckRequest(table_path / "parts", parts_root_stat.version));
+        ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(
+            table_path / "parts", parts_root_stat.version, /*czxid=*/ -1, /*ephemeral_owner=*/ -1, parts_root_stat.cversion));
         ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(table_path / "parts" / partition_id, parts_stat.version, parts_stat.czxid));
         ops.emplace_back(zkutil::makeRemoveRequest(table_path / "parts" / partition_id, -1));   /// A new record: ZNOTEMPTY.
         ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(table_path / "block_numbers" / partition_id, -1, block_numbers_stat.czxid));
@@ -304,6 +316,27 @@ bool ReduceBlockingPartsTask::clearCoveredPatches(const zkutil::ZooKeeperPtr & z
     }
 
     return false;   /// No covered intention and no covered patch: the range may go.
+}
+
+std::optional<String> ReduceBlockingPartsTask::findNonEmptyPatchPartition(
+    const zkutil::ZooKeeperPtr & zookeeper, const String & table_path, const String & partition_id, Coordination::Stat & parts_root_stat)
+{
+    const fs::path root = table_path;
+    const Strings parts_children = zookeeper->getChildren(root / "parts", &parts_root_stat);
+    const Strings block_numbers_children = zookeeper->getChildren(root / "block_numbers");
+    for (const auto & [dir, children] : {std::pair{"parts", &parts_children}, std::pair{"block_numbers", &block_numbers_children}})
+    {
+        for (const auto & child : *children)
+        {
+            if (!isPatchPartitionId(child) || getOriginalPartitionIdOfPatch(child) != partition_id)
+                continue;
+            const String path = root / dir / child;
+            Strings records;
+            if (zookeeper->tryGetChildren(path, records) == Coordination::Error::ZOK && !records.empty())
+                return path;
+        }
+    }
+    return std::nullopt;
 }
 
 void ReduceBlockingPartsTask::clearDeduplicationHashes(

@@ -2,6 +2,7 @@
 
 #include <Storages/StorageSharedMergeTree.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeInterserverEndpoints.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeAddress.h>
 #include <Interpreters/Context.h>
@@ -49,6 +50,9 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsBool remove_unused_patch_parts;
     extern const MergeTreeSettingsUInt64 cleanup_delay_period;
     extern const MergeTreeSettingsUInt64 cleanup_delay_period_random_add;
+    extern const MergeTreeSettingsUInt64 replicated_deduplication_window;
+    extern const MergeTreeSettingsUInt64 replicated_deduplication_window_seconds;
+    extern const MergeTreeSettingsInt64 shared_merge_tree_memo_ids_remove_timeout_seconds;
     extern const MergeTreeSettingsBool shared_merge_tree_enable_outdated_parts_check;
     extern const MergeTreeSettingsSeconds shared_merge_tree_inactive_replica_cutoff_seconds;
     extern const MergeTreeSettingsUInt64 shared_merge_tree_max_outdated_parts_to_process_at_once;
@@ -154,6 +158,8 @@ void OutdatedPartsQuorumThread::start()
 void OutdatedPartsQuorumThread::stop()
 {
     task->deactivate();
+    /// After deactivate(): the task does not run now.
+    cached_stats_for_deduplication_hashes.clear();
 }
 
 void OutdatedPartsQuorumThread::trigger()
@@ -163,6 +169,7 @@ void OutdatedPartsQuorumThread::trigger()
 
 void OutdatedPartsQuorumThread::run()
 {
+    auto component_guard = Coordination::setCurrentComponent("OutdatedPartsQuorumThread::run");
     if (!blocker.isCancelled())
     {
         try
@@ -393,6 +400,36 @@ void OutdatedPartsQuorumThread::runImpl()
             tryLogCurrentException(log, "Failed to remove unused patch parts");
         }
     }
+
+    /// The old deduplication hashes and memo ids, by the parts update leaders (as RMT clears the blocks in its cleanup thread
+    /// on the leader, "a loose condition": several cleaners at a time are safe). Each in its own try: one does not stop the other.
+    if (storage.parts_update_leader.isLeader())
+    {
+        try
+        {
+            ReplicatedMergeTreeCleanupThread::clearOldBlocks(storage.zookeeper_path, "deduplication_hashes", *zookeeper,
+                (*settings)[MergeTreeSetting::replicated_deduplication_window_seconds],
+                (*settings)[MergeTreeSetting::replicated_deduplication_window],
+                cached_stats_for_deduplication_hashes,
+                log);
+        }
+        catch (...)
+        {
+            tryLogCurrentException(log, "Failed to remove old deduplication hashes");
+        }
+        try
+        {
+            SharedMergeTreeSink::clearOldMemoIds(zookeeper, storage.zookeeper_path,
+                (*settings)[MergeTreeSetting::shared_merge_tree_memo_ids_remove_timeout_seconds],
+                storage.getContext()->getServerSettings()[ServerSetting::keeper_multiread_batch_size], log);
+        }
+        catch (...)
+        {
+            tryLogCurrentException(log, "Failed to remove old memo ids");
+        }
+    }
+    else
+        cached_stats_for_deduplication_hashes.clear();
 
     /// Off: the outdated records are not advanced (design 6.2 item 6, [推断]).
     if (!(*settings)[MergeTreeSetting::shared_merge_tree_enable_outdated_parts_check] || batches.empty())

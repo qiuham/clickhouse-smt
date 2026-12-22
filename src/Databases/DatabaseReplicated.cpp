@@ -1054,6 +1054,18 @@ void DatabaseReplicated::waitDatabaseStarted() const
         waitLoad(currentPoolOr(TablesLoaderForegroundPoolId), task);
 }
 
+#if CLICKHOUSE_CLOUD
+std::optional<LoadStatus> DatabaseReplicated::getDatabaseStartupStatus() const
+{
+    LoadTaskPtr task;
+    {
+        std::scoped_lock lock(mutex);
+        task = startup_replicated_database_task;
+    }
+    return DatabaseAtomic::getStartupTaskStatus(task);
+}
+#endif
+
 void DatabaseReplicated::stopLoading()
 {
     LoadTaskPtr stop_startup_replicated_database;

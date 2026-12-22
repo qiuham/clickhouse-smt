@@ -1,4 +1,7 @@
 #include <Processors/QueryPlan/ReadFromMergeTree.h>
+#if CLICKHOUSE_CLOUD
+#include <Processors/QueryPlan/ReadFromMergeTreeAtWorker.h>
+#endif
 #include <Processors/QueryPlan/ReadNothingStep.h>
 #include <base/sort.h>
 #include <Columns/ColumnConst.h>
@@ -2419,9 +2422,21 @@ Pipe ReadFromMergeTree::spreadMarkRangesAmongStreamsFinal(
             {
                 auto found_part = parts_by_name.find(part_desc.info.getPartNameV1());
                 if (found_part == parts_by_name.end())
+                {
+#if CLICKHOUSE_CLOUD
+                    /// Distributed parallel FINAL: the same on-demand load as the non-FINAL path above. 【推断】
+                    if (auto loaded_part = data.tryLoadMissingPartForDistributedRead(part_desc.info.getPartNameV1()))
+                    {
+                        RangesInDataPart lane_part(loaded_part);
+                        lane_part.ranges = part_desc.ranges;
+                        lane_parts.push_back(std::move(lane_part));
+                        continue;
+                    }
+#endif
                     throw Exception(ErrorCodes::NO_SUCH_DATA_PART,
                         "Distributed read: part {} selected by the coordinator is not available on this replica "
                         "(diverged by merge or replication lag); retry the query", part_desc.info.getPartNameV1());
+                }
                 RangesInDataPart lane_part = found_part->second;
                 lane_part.ranges = part_desc.ranges;
                 lane_parts.push_back(std::move(lane_part));
@@ -4996,9 +5011,23 @@ void ReadFromMergeTree::initializePipeline(QueryPipelineBuilder & pipeline, [[ma
             {
                 auto it = parts_by_name.find(part_desc.info.getPartNameV1());
                 if (it == parts_by_name.end())
+                {
+#if CLICKHOUSE_CLOUD
+                    /// A lagging SharedMergeTree replica loads the part on demand (its snapshot predates the part) and then
+                    /// reads it; every other storage, and a SharedMergeTree whose part is gone or changed, still fails and the
+                    /// query is retried. 【推断】 hook and entry point, see MergeTreeData.h.
+                    if (auto loaded_part = data.tryLoadMissingPartForDistributedRead(part_desc.info.getPartNameV1()))
+                    {
+                        RangesInDataPart part(loaded_part);
+                        part.ranges = part_desc.ranges;
+                        bucket_parts.push_back(std::move(part));
+                        continue;
+                    }
+#endif
                     throw Exception(ErrorCodes::NO_SUCH_DATA_PART,
                         "Distributed read: part {} selected by the coordinator is not available on this replica "
                         "(diverged by merge or replication lag); retry the query", part_desc.info.getPartNameV1());
+                }
                 RangesInDataPart part = std::move(it->second);
                 part.ranges = part_desc.ranges;
                 bucket_parts.push_back(std::move(part));
@@ -6575,7 +6604,8 @@ bool ReadFromMergeTree::supportsBucketedRead() const
     /// read, which ships them explicitly. The replica path and the non-shared full-replica fallback would
     /// apply them before FINAL, so a deferred-FINAL read can be bucketed only on the shared-storage worker.
     if (data.isSharedStorage()
-        && !context->getSettingsRef()[Setting::distributed_plan_prefer_replicas_over_workers])
+        && !context->getSettingsRef()[Setting::distributed_plan_prefer_replicas_over_workers]
+        && ReadFromMergeTreeAtWorker::canCreateFrom(*this))
         unsupported_deferred_filters = false;
 #endif
     return !query_info.input_order_info

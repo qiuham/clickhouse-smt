@@ -9,6 +9,8 @@
 namespace DB
 {
 
+enum class LoadStatus : uint8_t;
+
 /// All tables in DatabaseAtomic have persistent UUID and store data in
 /// /clickhouse_path/store/xxx/xxxyyyyy-yyyy-yyyy-yyyy-yyyyyyyyyyyy/
 /// where xxxyyyyy-yyyy-yyyy-yyyy-yyyyyyyyyyyy is UUID of the table.
@@ -66,6 +68,9 @@ public:
     LoadTaskPtr startupDatabaseAsync(AsyncLoader & async_loader, LoadJobSet startup_after, LoadingStrictnessLevel mode) override;
     void waitDatabaseStarted() const override;
     void stopLoading() override;
+#if CLICKHOUSE_CLOUD
+    [[nodiscard]] virtual std::optional<LoadStatus> getDatabaseStartupStatus() const;
+#endif
 
     /// Atomic database cannot be detached if there is detached table which still in use
     void assertCanBeDetached(bool cleanup) override;
@@ -80,6 +85,9 @@ public:
     void setDetachedTableNotInUseForce(const UUID & uuid) override;
 
 protected:
+#if CLICKHOUSE_CLOUD
+    static std::optional<LoadStatus> getStartupTaskStatus(const LoadTaskPtr & task);
+#endif
     void commitAlterTable(const StorageID & table_id, const String & table_metadata_tmp_path, const String & table_metadata_path, const String & statement, ContextPtr query_context) override;
     void commitCreateTable(const ASTCreateQuery & query, const StoragePtr & table,
                            const String & table_metadata_tmp_path, const String & table_metadata_path, ContextPtr query_context) override;

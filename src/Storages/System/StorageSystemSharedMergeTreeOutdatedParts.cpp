@@ -12,6 +12,7 @@
 #include <Storages/MergeTree/MergeTreePartInfo.h>
 #include <Storages/StorageProxy.h>
 #include <Storages/StorageSharedMergeTree.h>
+#include <Common/ZooKeeper/ZooKeeperCommon.h>
 
 
 namespace DB
@@ -33,6 +34,7 @@ ColumnsDescription StorageSystemSharedMergeTreeOutdatedParts::getColumnsDescript
 
 void StorageSystemSharedMergeTreeOutdatedParts::fillData(MutableColumns & res_columns, ContextPtr context, const ActionsDAG::Node *, std::vector<UInt8>) const
 {
+    auto component_guard = Coordination::setCurrentComponent("StorageSystemSharedMergeTreeOutdatedParts::fillData");
     forEachSharedMergeTree(context, [&](const String & database, const String & table, StorageSharedMergeTree & storage)
     {
         /// A table without Keeper now is left out (the others are shown).

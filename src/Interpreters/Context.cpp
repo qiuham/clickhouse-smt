@@ -494,6 +494,9 @@ namespace ErrorCodes
     extern const int SET_NON_GRANTED_ROLE;
     extern const int UNKNOWN_DISK;
     extern const int UNKNOWN_READ_METHOD;
+#if CLICKHOUSE_CLOUD
+    extern const int ABORTED;
+#endif
 }
 
 #define SHUTDOWN(log, desc, ptr, method) do             \
@@ -5819,24 +5822,24 @@ BackgroundSchedulePoolPtr Context::getDistributedSchedulePool() const
 }
 
 #if CLICKHOUSE_CLOUD
-SharedMergeTreeServerThread & Context::getPartsKillerThread() const
+std::shared_ptr<SharedMergeTreeServerThread> Context::getPartsKillerThread() const
 {
     std::lock_guard lock(shared->shared_merge_tree_threads_mutex);
     if (shared->shared_merge_tree_threads_shut_down)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "The server-wide threads of SharedMergeTree are asked for after the shutdown");
+        throw Exception(ErrorCodes::ABORTED, "The server-wide threads of SharedMergeTree are asked for after the shutdown");
     if (!shared->parts_killer_thread)
         shared->parts_killer_thread = PartsKillerThread::create();
-    return *shared->parts_killer_thread;
+    return shared->parts_killer_thread;
 }
 
-SharedMergeTreeServerThread & Context::getSnapshotCleanerThread() const
+std::shared_ptr<SharedMergeTreeServerThread> Context::getSnapshotCleanerThread() const
 {
     std::lock_guard lock(shared->shared_merge_tree_threads_mutex);
     if (shared->shared_merge_tree_threads_shut_down)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "The server-wide threads of SharedMergeTree are asked for after the shutdown");
+        throw Exception(ErrorCodes::ABORTED, "The server-wide threads of SharedMergeTree are asked for after the shutdown");
     if (!shared->snapshot_cleaner_thread)
         shared->snapshot_cleaner_thread = SnapshotCleanerThread::create();
-    return *shared->snapshot_cleaner_thread;
+    return shared->snapshot_cleaner_thread;
 }
 
 void Context::unregisterSharedMergeTreeTable(const StorageSharedMergeTree & table) const
@@ -6275,13 +6278,13 @@ Context::PooledZooKeeper Context::getPooledZooKeeper(const String & key) const
     if (max_connections == 0)
         return {getZooKeeper(), 0};
 
-    ConfigurationPtr zookeeper_config_copy;
-    {
-        std::lock_guard lock(shared->zookeeper_mutex);
-        zookeeper_config_copy = shared->zookeeper_config;
-    }
-
+    /// The main mutex is released only once the pool mutex is held (the order of reloadZooKeeperIfChanged): a config reload
+    /// cannot empty the slots between the copy of the old config and a slot built from it.
+    std::unique_lock zookeeper_lock(shared->zookeeper_mutex);
+    ConfigurationPtr zookeeper_config_copy = TSA_SUPPRESS_WARNING_FOR_READ(shared->zookeeper_config);   /// Under zookeeper_lock.
     std::lock_guard pool_lock(shared->zookeeper_pool_mutex);
+    zookeeper_lock.unlock();
+
     /// A deterministic binding of the table key to a slot: no per-table map, so no unbounded growth over CREATE/DROP.
     const size_t slot_index = std::hash<String>{}(key) % max_connections;
     if (shared->zookeeper_pool.size() <= slot_index)
@@ -6299,7 +6302,8 @@ Context::PooledZooKeeper Context::getPooledZooKeeper(const String & key) const
         /// initSession kill the others on their next checked multi (step 11).
         args.sessions_path = (fs::path(args.sessions_path) / ("pool_" + std::to_string(slot_index))).string();
         slot.zookeeper = zkutil::ZooKeeper::create(std::move(args), getZooKeeperLog(), getAggregatedZooKeeperLog());
-        slot.generation = 1;
+        /// Not reset to 1: a slot emptied by a config reload is rebuilt here, and the tables must see a new generation.
+        ++slot.generation;
         if (isServerCompletelyStarted())
             slot.zookeeper->setServerCompletelyStarted();
     }
@@ -6625,20 +6629,62 @@ void Context::reloadZooKeeperIfChanged(const ConfigurationPtr & config) const
     bool server_started = isServerCompletelyStarted();
 
     auto component_guard = Coordination::setCurrentComponent("Context::reloadZooKeeperIfChanged");
+    /// The old pooled sessions are finalized outside the locks (as the shutdown of the pool), also when the new main session
+    /// cannot be created: the pool must not stay on the old config.
+    std::vector<zkutil::ZooKeeperPtr> old_pooled_zookeepers;
+    SCOPE_EXIT({
+        for (auto & zk : old_pooled_zookeepers)
+        {
+            try
+            {
+                zk->finalize("Config changed");
+            }
+            catch (...)
+            {
+                tryLogCurrentException(shared->log, "Cannot finalize a pooled ZooKeeper session");
+            }
+        }
+    });
+
     std::lock_guard lock(shared->zookeeper_mutex);
     shared->zookeeper_config = config;
+    const String config_name = zkutil::getZooKeeperConfigName(*config);
 
-    reloadZooKeeperIfChangedImpl(
-        config,
-        ZooKeeperConnectionLog::default_zookeeper_name,
-        zkutil::getZooKeeperConfigName(*config),
-        shared->zookeeper,
-        getZooKeeperLog(),
-        getZooKeeperConnectionLog(),
-        getAggregatedZooKeeperLog(),
-        server_started,
-        getServerSettings()[ServerSetting::os_threads_nice_value_zookeeper_client_send_receive],
-        getServerSettings()[ServerSetting::enforce_keeper_component_tracking]);
+    /// The pooled slots are built from the same <zookeeper> section as the main session; only sessions_path differs (a per-slot
+    /// suffix), so a slot's own configChanged() is always true. The comparison of the main session decides for the pool too.
+    /// The emptied slots are rebuilt from the new config by the next getPooledZooKeeper (with a new generation).
+    const bool config_changed = !shared->zookeeper || shared->zookeeper->configChanged(*config, config_name);
+    if (config_changed)
+    {
+        std::lock_guard pool_lock(shared->zookeeper_pool_mutex);
+        for (auto & slot : shared->zookeeper_pool)
+            if (slot.zookeeper)
+                old_pooled_zookeepers.push_back(std::move(slot.zookeeper));
+    }
+
+    try
+    {
+        reloadZooKeeperIfChangedImpl(
+            config,
+            ZooKeeperConnectionLog::default_zookeeper_name,
+            config_name,
+            shared->zookeeper,
+            getZooKeeperLog(),
+            getZooKeeperConnectionLog(),
+            getAggregatedZooKeeperLog(),
+            server_started,
+            getServerSettings()[ServerSetting::os_threads_nice_value_zookeeper_client_send_receive],
+            getServerSettings()[ServerSetting::enforce_keeper_component_tracking]);
+    }
+    catch (...)
+    {
+        /// The new main session could not be created: the old one is finalized already and still has the old config (its
+        /// startNewSession() would reconnect there, and a later reload back to the old config would see "not changed" and
+        /// keep pooled sessions built from the new one). Without it, the next getZooKeeper() creates it from the accepted config.
+        if (config_changed)
+            shared->zookeeper.reset();
+        throw;
+    }
 }
 
 void Context::reloadAuxiliaryZooKeepersConfigIfChanged(const ConfigurationPtr & config)

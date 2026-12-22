@@ -54,9 +54,6 @@ SharedMergeTreePartsUpdateLeader::SharedMergeTreePartsUpdateLeader(StorageShared
     , log_name(storage.getStorageID().getFullTableName() + " (SharedMergeTreePartsUpdateLeader)")
     , log(getLogger(log_name))
 {
-    availability_zone = PlacementInfo::PlacementInfo::instance().getAvailabilityZone();
-    if (availability_zone.empty())
-        availability_zone = "default";
     task = storage.getContext()->getSchedulePool()->createTask(storage.getStorageID(), log_name, [this] { run(); });
     task->deactivate();
 }
@@ -109,6 +106,15 @@ void SharedMergeTreePartsUpdateLeader::start()
 {
     {
         std::lock_guard lock(mutex);
+        /// Read on the first start, not in the constructor: the constructor also runs where PlacementInfo is not loaded
+        /// (clickhouse-local), and the table must fail there with NO_ZOOKEEPER, not with a LOGICAL_ERROR. Written once, before
+        /// the task and the parts updater task start (the only readers: run() and findLeader() of non-forced rounds).
+        if (availability_zone.empty())
+        {
+            availability_zone = PlacementInfo::PlacementInfo::instance().getAvailabilityZone();
+            if (availability_zone.empty())
+                availability_zone = "default";
+        }
         started = true;
         serving = false;
         snapshot.reset();

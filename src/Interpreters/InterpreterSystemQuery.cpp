@@ -1477,9 +1477,22 @@ StoragePtr InterpreterSystemQuery::doRestartReplica(const StorageID & replica, C
 #if CLICKHOUSE_CLOUD
     /// SharedMergeTree restarts in place (design 5.11.8): partialShutdown + re-activate, no detach + attach. The query context
     /// (not system_context) is passed so the wait is cancellable (agy M1).
-    if (auto * shared = typeid_cast<StorageSharedMergeTree *>(table.get()))
+    /// castStorage, as for ReplicatedMergeTree below: a table of a lazy_load_tables database is a StorageTableProxy.
+    if (auto shared = castStorage<StorageSharedMergeTree>(table, DeferredTable::Load))
     {
-        shared->restartReplica(getContext());
+        try
+        {
+            shared->restartReplica(getContext());
+        }
+        catch (const Exception & e)
+        {
+            /// As the official branches above: RESTART REPLICAS (throw_on_error = false) skips a table that cannot be restarted,
+            /// here one that a concurrent DROP/DETACH is shutting down.
+            if (throw_on_error || e.code() != ErrorCodes::ABORTED)
+                throw;
+            LOG_WARNING(getLogger("InterpreterSystemQuery"), "Cannot RESTART REPLICA {}: {}", replica.getNameForLogs(), e.message());
+            return nullptr;
+        }
         return table;
     }
 #endif
@@ -2288,7 +2301,7 @@ void InterpreterSystemQuery::waitLoadingParts()
 
 #if CLICKHOUSE_CLOUD
     /// SharedMergeTree loads its parts through the parts updater, not the base async loader (design 7.1).
-    if (auto * shared = typeid_cast<StorageSharedMergeTree *>(table.get()))
+    if (auto shared = castStorage<StorageSharedMergeTree>(table, DeferredTable::Load))
     {
         shared->waitLoadingParts(getContext());
         return;

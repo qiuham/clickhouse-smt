@@ -124,7 +124,15 @@ bool BackupEntryWithChecksumCalculation::hasPrecalculatedChecksum() const
 
 bool BackupEntryWithChecksumCalculation::canCalculateChecksumFromRemotePath() const
 {
-    return isChecksumFromRemotePathAllowed() && !getFilePath().empty() && getDisk() && getDisk()->areBlobPathsRandom();
+    if (!(isChecksumFromRemotePathAllowed() && !getFilePath().empty() && getDisk() && getDisk()->areBlobPathsRandom()))
+        return false;
+#if CLICKHOUSE_CLOUD
+    /// [推断] A non-empty file stored inline in its metadata (a `blobs.list` part with
+    /// `shared_merge_tree_blobs_list_inline_file_max_bytes`) has no remote objects to hash: read its content instead.
+    if (getDisk()->getStorageObjects(getFilePath()).empty())
+        return false;
+#endif
+    return true;
 }
 
 

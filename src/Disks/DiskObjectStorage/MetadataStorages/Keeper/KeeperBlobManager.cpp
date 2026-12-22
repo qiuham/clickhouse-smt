@@ -35,6 +35,79 @@ namespace ErrorCodes
 namespace
 {
 constexpr UInt32 BATCH_FORMAT_VERSION = 1;
+constexpr UInt32 PENDING_COPY_RECORD_FORMAT_VERSION = 1;
+}
+
+String serializePendingCopyRecord(const String & state, const String & record_id, const StoredObjects & objects)
+{
+    WriteBufferFromOwnString out;
+    writeIntText(PENDING_COPY_RECORD_FORMAT_VERSION, out);
+    writeChar('\n', out);
+    writeEscapedString(PendingCopyRecord::TYPE, out);
+    writeChar('\n', out);
+    writeEscapedString(state, out);
+    writeChar('\n', out);
+    writeEscapedString(record_id, out);
+    writeChar('\n', out);
+    writeIntText(objects.size(), out);
+    writeChar('\n', out);
+    for (const auto & object : objects)
+    {
+        writeIntText(object.bytes_size, out);
+        writeChar('\t', out);
+        writeEscapedString(object.remote_path, out);
+        writeChar('\n', out);
+    }
+    return out.str();
+}
+
+PendingCopyRecord parsePendingCopyRecord(const String & data)
+{
+    ReadBufferFromString in(data);
+    UInt32 version = 0;
+    readIntText(version, in);
+    assertChar('\n', in);
+    if (version != PENDING_COPY_RECORD_FORMAT_VERSION)
+        throw Exception(ErrorCodes::UNKNOWN_FORMAT, "Unknown version {} of a pending copy record", version);
+
+    PendingCopyRecord record;
+    readEscapedString(record.type, in);
+    assertChar('\n', in);
+    if (record.type != PendingCopyRecord::TYPE)
+        throw Exception(ErrorCodes::UNKNOWN_FORMAT, "Unknown type {} of a pending copy record", record.type);
+    readEscapedString(record.state, in);
+    assertChar('\n', in);
+    if (record.state != PendingCopyRecord::STATE_PREPARED && record.state != PendingCopyRecord::STATE_ABORTED)
+        throw Exception(ErrorCodes::UNKNOWN_FORMAT, "Unknown state of a pending copy record");
+    readEscapedString(record.record_id, in);
+    assertChar('\n', in);
+    /// The id is the leaf of the node path (a UUID): no separator, nothing empty.
+    if (record.record_id.empty() || record.record_id.find_first_of("/\t\n") != String::npos)
+        throw Exception(ErrorCodes::UNKNOWN_FORMAT, "Bad record id of a pending copy record");
+
+    size_t count = 0;
+    readIntText(count, in);
+    assertChar('\n', in);
+
+    /// Each object takes at least 4 bytes (`size \t key \n` with a one-digit size and a non-empty key): a count larger than
+    /// that is a broken node, and must not reserve memory for it.
+    if (count > data.size() / 4)
+        throw Exception(ErrorCodes::UNKNOWN_FORMAT, "Pending copy record claims {} objects in {} bytes", count, data.size());
+
+    record.objects.reserve(count);
+    for (size_t i = 0; i < count; ++i)
+    {
+        StoredObject object;
+        readIntText(object.bytes_size, in);
+        assertChar('\t', in);
+        readEscapedString(object.remote_path, in);
+        assertChar('\n', in);
+        if (object.remote_path.empty())
+            throw Exception(ErrorCodes::UNKNOWN_FORMAT, "Empty object key in a pending copy record");
+        record.objects.push_back(std::move(object));
+    }
+    assertEOF(in);
+    return record;
 }
 
 Coordination::RequestPtr KeeperBlobManager::makeCheckStat(const String & path, int32_t version, int64_t czxid, int64_t ephemeral_owner)
@@ -50,6 +123,7 @@ KeeperBlobManager::KeeperBlobManager(const String & disk_root_path)
     : root(fs::path(disk_root_path) / "_blob_manager")
     , links_path(fs::path(root) / "links")
     , refcount_path(fs::path(root) / "refcount")
+    , pending_copies_path(fs::path(root) / "pending_copies")
     , dead_path(fs::path(root) / "dead")
     , log(getLogger("KeeperBlobManager"))
 {
@@ -68,7 +142,7 @@ String KeeperBlobManager::refcountPath(const String & remote_path) const
 void KeeperBlobManager::createNodes(zkutil::ZooKeeper & zookeeper) const
 {
     zookeeper.createAncestors(root);
-    for (const auto & path : {root, links_path, refcount_path, dead_path})
+    for (const auto & path : {root, links_path, refcount_path, pending_copies_path, dead_path})
         zookeeper.createIfNotExists(path, "");
 }
 
@@ -135,7 +209,10 @@ Strings KeeperBlobManager::listBatches(zkutil::ZooKeeper & zookeeper) const
 
 size_t KeeperBlobManager::multiReadBatch(const zkutil::ZooKeeper & zookeeper, size_t total, size_t path_bytes)
 {
-    size_t batch = Context::getGlobalContextInstance()->getServerSettings()[ServerSetting::keeper_multiread_batch_size];
+    size_t batch = total;
+    /// A standalone program (the garbage cleaner) has no global context: read everything in one batch then.
+    if (const auto context = Context::getGlobalContextInstance())
+        batch = context->getServerSettings()[ServerSetting::keeper_multiread_batch_size];
     if (batch == 0)
         batch = total;
     if (UInt64 limit = zookeeper.getArgs().max_request_size)
@@ -468,6 +545,98 @@ int64_t KeeperBlobManager::getDeadBlobsQueueEstimate(zkutil::ZooKeeper & zookeep
     if (!zookeeper.exists(dead_path, &stat))
         return 0;
     return static_cast<int64_t>(static_cast<double>(stat.numChildren) * objects_per_batch.load());
+}
+
+bool KeeperBlobManager::tryReclaimPendingCopyRecord(
+    zkutil::ZooKeeper & zookeeper, const String & record_path, const Coordination::Stat & stat, const StoredObjects & objects) const
+{
+    /// CheckStat + Remove + the dead-queue creates: exactly one reclaimer can win the node instance, and the objects are
+    /// enqueued in the same multi, so a reclaimer that wins never loses the objects it took ownership of.
+    Coordination::Requests requests;
+    requests.push_back(makeCheckStat(record_path, stat.version, stat.czxid));
+    requests.push_back(zkutil::makeRemoveRequest(record_path, -1));
+    addEnqueueRequests(objects, requests);
+
+    Coordination::Responses responses;
+    try
+    {
+        return zookeeper.tryMultiNoThrow(requests, responses) == Coordination::Error::ZOK;
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, "Cannot reclaim a pending copy record, will retry");
+        return false;
+    }
+}
+
+size_t KeeperBlobManager::reclaimTerminalPendingCopyRecords(
+    zkutil::ZooKeeper & zookeeper, const String & namespace_path, UInt64 min_age_seconds, const std::function<bool(const String &)> & in_flight_checker) const
+{
+    Strings children;
+    try
+    {
+        children = zookeeper.getChildren(namespace_path);
+    }
+    catch (const Coordination::Exception & e)
+    {
+        if (e.code == Coordination::Error::ZNONODE)
+            return 0;
+        throw;
+    }
+    if (children.empty())
+        return 0;
+
+    /// Keeper time: the mtime of the namespace node, set right now.
+    Coordination::Stat now_stat;
+    zookeeper.set(namespace_path, "", -1, &now_stat);
+    const Int64 min_age_ms = static_cast<Int64>(min_age_seconds) * 1000;
+
+    size_t reclaimed = 0;
+    const size_t read_batch = multiReadBatch(zookeeper, children.size(), namespace_path.size() + 64);
+    for (size_t begin = 0; begin < children.size(); begin += read_batch)
+    {
+        Strings paths;
+        for (size_t i = begin; i < std::min(children.size(), begin + read_batch); ++i)
+            paths.push_back(fs::path(namespace_path) / children[i]);
+
+        auto responses = zookeeper.tryGet(paths);
+        for (size_t i = 0; i < paths.size(); ++i)
+        {
+            if (responses[i].error != Coordination::Error::ZOK)
+                continue;
+            const auto & stat = responses[i].stat;
+
+            PendingCopyRecord record;
+            try
+            {
+                record = parsePendingCopyRecord(responses[i].data);
+            }
+            catch (...)
+            {
+                tryLogCurrentException(log, "Cannot parse a pending copy record, skipping it");
+                continue;
+            }
+            /// The record id must match the leaf of the node: a record moved to a wrong path is not consumed.
+            if (record.record_id != children[begin + i])
+                continue;
+
+            /// A record a transaction of this process still handles is left to it, whatever its state: an aborted one is being
+            /// finished by dropCopiedObjects() right now (it removes the objects itself, then the record).
+            if (in_flight_checker && in_flight_checker(paths[i]))
+                continue;
+            /// aborted is terminal; prepared becomes terminal only after the safe age.
+            /// The age and the in-flight set are scheduling only: the final proof is the CheckStat CAS below.
+            if (record.state == PendingCopyRecord::STATE_PREPARED && stat.ctime + min_age_ms > now_stat.mtime)
+                continue;
+
+            if (tryReclaimPendingCopyRecord(zookeeper, paths[i], stat, record.objects))
+                ++reclaimed;
+        }
+    }
+
+    if (reclaimed)
+        LOG_INFO(log, "Reclaimed {} pending copy records under {}", reclaimed, namespace_path);
+    return reclaimed;
 }
 
 }

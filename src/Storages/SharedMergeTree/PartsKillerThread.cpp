@@ -158,6 +158,7 @@ void SharedMergeTreeServerThread::finishRound(const StorageSharedMergeTree * key
 
 void SharedMergeTreeServerThread::schedule()
 {
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeServerThread::schedule");
     /// While the period is 0 the thread does nothing, and it goes on as soon as the period is not 0 (no restart).
     if (config.period() == 0)
     {
@@ -232,6 +233,9 @@ void SharedMergeTreeServerThread::schedule()
         {
             auto job = [part_job = std::move(part), round, end_part]() mutable
             {
+                /// The thread-local component does not follow the job into the pool (as StorageReplicatedMergeTree's
+                /// `local_component_guard`).
+                auto local_component_guard = Coordination::setCurrentComponent("SharedMergeTreeServerThread::job");
                 try
                 {
                     part_job();

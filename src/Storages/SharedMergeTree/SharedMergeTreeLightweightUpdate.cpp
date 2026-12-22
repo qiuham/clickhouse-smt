@@ -195,6 +195,16 @@ QueryPipeline StorageSharedMergeTree::updateLightweight(const MutationCommands &
     /// The snapshot of the shared storage taken before the wait may predate the writes that arrived during it.
     discardSharedStorageSnapshot(context_copy);
 
+    /// The calculation reads the local parts: make the local view current first, so a partition command that detached a source
+    /// meanwhile (its drop range) is seen and the update produces no patch for a source that is gone (design 5.9).
+    parts_updater.updateFromKeeper(/*force=*/ true);
+    mutations.update(zookeeper, {});
+
+    /// The calculation reads the local parts: make the local view current first, so a partition command that detached a source
+    /// meanwhile (its drop range) is seen and the update produces no patch for a source that is gone (design 5.9).
+    parts_updater.updateFromKeeper(/*force=*/ true);
+    mutations.update(zookeeper, {});
+
     /// The target version is read first (agy M2): the version whose partition-command boundaries the view must have applied
     /// before the calculation reads the local parts.
     Coordination::Stat target_alter_stat;
@@ -217,13 +227,9 @@ QueryPipeline StorageSharedMergeTree::updateLightweight(const MutationCommands &
     /// The version checked at the publish is the one the local view has actually applied, never a version re-read after the
     /// sync (it could be newer than the view) (agy M2).
     holder.alter_partition_version = applied_alter_partition_version.load();
-    {
-        Coordination::Stat metadata_stat;
-        zookeeper->get(fs::path(zookeeper_path) / "metadata", &metadata_stat);
-        holder.metadata_version = metadata_stat.version;
-    }
 
-    auto [pipeline, patch_metadata] = updateLightweightImpl(commands, context_copy);
+    auto [pipeline, patch_metadata] = updateLightweightImpl(commands, context_copy, &holder.metadata_version);
+    /// holder.metadata_version is the exact base-table snapshot used above, not the newest Keeper structure or patch structure.
 
     auto sink = std::make_shared<SharedMergeTreeSinkPatch>(*this, std::move(patch_metadata), std::move(holder), commands, context_copy);
     pipeline.complete(std::move(sink));
@@ -268,11 +274,8 @@ bool StorageSharedMergeTree::retryLightweightUpdateOnce(
     }
     mutations.update(zookeeper, {});
 
-    /// 4. The version checked at the publish is the one the local view has actually applied (agy M2).
+    /// 4. The versions checked at the publish are the ones the calculation actually used (agy M2).
     holder.alter_partition_version = applied_alter_partition_version.load();
-    Coordination::Stat metadata_stat;
-    zookeeper->get(fs::path(zookeeper_path) / "metadata", &metadata_stat);
-    holder.metadata_version = metadata_stat.version;
 
     /// 5. After the sync, the source partitions must still have a base part the update would touch (agy M2): all gone -> abort.
     {
@@ -292,7 +295,7 @@ bool StorageSharedMergeTree::retryLightweightUpdateOnce(
     context_copy->setPartitionIdToMaxBlock(getStorageID().uuid, std::move(partitions));
     context_copy->setSetting("max_parallel_replicas", Field(1));
     discardSharedStorageSnapshot(context_copy);
-    auto [pipeline, patch_metadata] = updateLightweightImpl(commands, context_copy);
+    auto [pipeline, patch_metadata] = updateLightweightImpl(commands, context_copy, &holder.metadata_version);
     auto sink = std::make_shared<SharedMergeTreeSinkPatch>(*this, std::move(patch_metadata), std::move(holder), commands, context_copy, /*allow_retry=*/ true);
     pipeline.complete(std::move(sink));
     CompletedPipelineExecutor executor(pipeline);

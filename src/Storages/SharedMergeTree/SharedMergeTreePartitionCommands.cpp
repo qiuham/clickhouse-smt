@@ -2,10 +2,12 @@
 
 #include <Storages/SharedMergeTree/OutdatedPartsQuorumThread.h>
 #include <Storages/SharedMergeTree/ReduceBlockingPartsTask.h>
+#include <Storages/MergeTree/ActiveDataPartSet.h>
 #include <Storages/MergeTree/EphemeralLockInZooKeeper.h>
 #include <Storages/MergeTree/MergeTreeCommittingBlock.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/PartitionCommands.h>
+#include <Storages/StorageProxy.h>
 #include <Disks/DiskCommitTransactionOptions.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
 #include <Interpreters/Context.h>
@@ -69,6 +71,7 @@ namespace ErrorCodes
 {
     extern const int ABORTED;
     extern const int BAD_ARGUMENTS;
+    extern const int CORRUPTED_DATA;
     extern const int CANNOT_FORGET_PARTITION;
     extern const int NOT_IMPLEMENTED;
     extern const int NO_SUCH_DATA_PART;
@@ -266,9 +269,11 @@ void abandonLocks(StorageSharedMergeTree & storage, const OutcomeCheck & check, 
 
 /// Sends the multi of a command (with the disk transaction if there is one; that transaction checks the session itself) and
 /// decides a lost answer. Returns ZOK or the user error of the multi (nothing applied: the caller reads again).
+/// `failed_op`, if given, is set to the index in `ops` of the request that refused the multi (a user error), when it is known.
 Coordination::Error commitCommand(
     StorageSharedMergeTree & storage, const String & what, const MetadataTransactionPtr & transaction,
-    const Coordination::Requests & ops, const OutcomeCheck & check, const std::function<void()> & mark_unlocked)
+    const Coordination::Requests & ops, const OutcomeCheck & check, const std::function<void()> & mark_unlocked,
+    std::optional<size_t> * failed_op = nullptr)
 {
     for (size_t attempt = 0;; ++attempt)
     {
@@ -288,12 +293,21 @@ Coordination::Error commitCommand(
             {
                 TransactionCommitOptionsVariant options = MetaInKeeperCommitOptions<ZooKeeperWithFaultInjection>{
                     .need_rollback_blobs = false, .may_retry = true, .zookeeper = keeper.get(), .additional_requests = ops};
-                code = getKeeperOutcome(transaction->tryCommit(options)).code;
+                auto outcome = getKeeperOutcome(transaction->tryCommit(options));
+                code = outcome.code;
+                if (failed_op && Coordination::isUserError(code) && !outcome.responses.empty())
+                {
+                    const size_t failed = zkutil::getFailedOpIndex(code, outcome.responses);
+                    if (failed >= outcome.first_additional_request_idx)
+                        *failed_op = failed - outcome.first_additional_request_idx;
+                }
             }
             else
             {
                 Coordination::Responses responses;
                 code = keeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
+                if (failed_op && Coordination::isUserError(code) && !responses.empty())
+                    *failed_op = zkutil::getFailedOpIndex(code, responses);
             }
         }
         catch (const Coordination::Exception & e)
@@ -426,11 +440,15 @@ struct SourcePart
 {
     String name;
     Coordination::Stat stat;
+    String record;   /// The record (its structure version goes into the detached copy, stateless fix plan item 15).
 };
 
 /// The active part records of the partition inside `range`, read from Keeper: no intentions, no ranges, and nothing a drop
 /// range that is not reduced yet covers (those parts are dropped already: they must not come back).
-std::vector<SourcePart> readSourceParts(const StorageSharedMergeTree & storage, const String & partition_id, const MergeTreePartInfo & range)
+/// std::nullopt: a record listed in this round was gone when it was read (a merge or a mutation consumed it); the caller reads
+/// again (its retry loop). A partition that is not there has no source (an empty list).
+std::optional<std::vector<SourcePart>> readSourceParts(
+    const StorageSharedMergeTree & storage, const String & partition_id, const MergeTreePartInfo & range)
 {
     std::vector<SourcePart> out;
     const fs::path partition_path = fs::path(storage.zookeeper_path) / "parts" / partition_id;
@@ -452,10 +470,18 @@ std::vector<SourcePart> readSourceParts(const StorageSharedMergeTree & storage, 
             && std::ranges::none_of(drop_ranges, [&](const auto & drop) { return drop.contains(*info); }))
             paths.push_back(partition_path / child);
     }
-    auto stats = zookeeper->exists(paths);
+    auto records = zookeeper->tryGet(paths);
     for (size_t i = 0; i < paths.size(); ++i)
-        if (stats[i].error == Coordination::Error::ZOK)
-            out.push_back({.name = fs::path(paths[i]).filename(), .stat = stats[i].stat});
+    {
+        if (records[i].error == Coordination::Error::ZNONODE)
+        {
+            LOG_INFO(commandsLog(), "Source part {} went away while it was read, reading the partition again", paths[i]);
+            return std::nullopt;
+        }
+        if (records[i].error != Coordination::Error::ZOK)
+            throw zkutil::KeeperException::fromPath(records[i].error, paths[i]);
+        out.push_back({.name = fs::path(paths[i]).filename(), .stat = records[i].stat, .record = records[i].data});
+    }
     return out;
 }
 
@@ -527,12 +553,15 @@ bool coveredByDropRange(const StorageSharedMergeTree & storage, const zkutil::Zo
     return false;
 }
 
-void hardlinkTreeImpl(IMetadataStorage & metadata, IMetadataTransaction & transaction, const fs::path & src, const fs::path & dst)
+void hardlinkTreeImpl(IMetadataStorage & metadata, IMetadataTransaction & transaction, const fs::path & src, const fs::path & dst,
+    const String & skip_file = {})
 {
     transaction.createDirectoryRecursive(dst);
     for (const auto & child : metadata.listDirectory(src))
     {
         const fs::path name = fs::path(child).filename();
+        if (!skip_file.empty() && name == skip_file)
+            continue;
         const fs::path src_child = src / name;
         if (metadata.existsDirectory(src_child))
             hardlinkTreeImpl(metadata, transaction, src_child, dst / name);
@@ -544,14 +573,50 @@ void hardlinkTreeImpl(IMetadataStorage & metadata, IMetadataTransaction & transa
 /// Hardlinks the part directory `src` to `dst` (paths on the shared disk) through the transaction, from the metadata of the
 /// shared tree (the part need not be loaded here; the cache of this server is refreshed first, as loadSharedPartObject does).
 /// Packed parts are refused (design 5.12: they are cloned whole).
-void hardlinkPart(IMetadataStorage & metadata, IMetadataTransaction & transaction, const fs::path & src, const fs::path & dst)
+void hardlinkPart(IMetadataStorage & metadata, IMetadataTransaction & transaction, const fs::path & src, const fs::path & dst,
+    const String & skip_file = {})
 {
     metadata.updateCache({src.string()}, /*recursive=*/ true, /*enforce_fresh=*/ false, nullptr);
     if (!metadata.existsDirectory(src) || metadata.isDirectoryEmpty(src))
         throw Exception(ErrorCodes::NO_SUCH_DATA_PART, "The directory of part {} is not in the shared tree", src.string());
     if (metadata.existsFile(src / "data.packed"))
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Packed part {} cannot be hardlinked by files", src.string());
-    hardlinkTreeImpl(metadata, transaction, src, dst);
+    hardlinkTreeImpl(metadata, transaction, src, dst, skip_file);
+}
+
+/// DETACH (stateless fix plan item 15): the part is hardlinked into detached/ without a `metadata_version.txt` of the source
+/// (a hard link to it would be changed below together with the source), and the structure version of its record is written
+/// there in the same disk transaction (the official file, METADATA_VERSION_FILE_NAME, as writeMetadataVersion writes it; it
+/// is not in checksums.txt). The shared parts keep their version only in Keeper; ATTACH reads the file back.
+void detachPart(IMetadataStorage & metadata, IMetadataTransaction & transaction, const fs::path & src, const fs::path & dst,
+    const String & record)
+{
+    hardlinkPart(metadata, transaction, src, dst, IMergeTreeDataPart::METADATA_VERSION_FILE_NAME);
+    const Int32 metadata_version = StorageSharedMergeTree::PartRecord::parse(record).metadata_version;
+    transaction.writeInlineDataToFile(dst / IMergeTreeDataPart::METADATA_VERSION_FILE_NAME, toString(metadata_version));
+}
+
+/// The structure version of a detached part (stateless fix plan item 15): `metadata_version.txt` strictly parsed (only
+/// digits, not above the table version), else CORRUPTED_DATA (the plan says BAD_DATA_PART, which is not an error code); no file (a very old detached part, a RESTORE): the table
+/// version (the fallback of MergeTreeData::loadPartAndFixMetadataImpl).
+Int32 detachedPartMetadataVersion(const DiskPtr & disk, const fs::path & source_dir, Int32 table_metadata_version)
+{
+    const fs::path file = source_dir / IMergeTreeDataPart::METADATA_VERSION_FILE_NAME;
+    if (!disk->existsFile(file))
+        return table_metadata_version;
+    String content;
+    {
+        auto in = disk->readFile(file, getReadSettings());
+        readStringUntilEOF(content, *in);
+    }
+    std::optional<Int32> version;
+    if (!content.empty() && content.size() <= 10 && std::ranges::all_of(content, [](char c) { return c >= '0' && c <= '9'; }))
+        if (UInt64 value = std::stoull(content); value <= static_cast<UInt64>(table_metadata_version))
+            version = static_cast<Int32>(value);
+    if (!version)
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "The structure version in {} is not valid for a table at version {}: '{}'",
+            file.string(), table_metadata_version, content);
+    return *version;
 }
 
 /// A name under `dir` that is not taken: `name`, else `name_tryN` (as IMergeTreeDataPart::getRelativePathForPrefix).
@@ -666,6 +731,113 @@ void addHashRemovals(const StorageSharedMergeTree & storage, const zkutil::ZooKe
 
 }
 
+std::optional<PartitionCommandResultInfo> StorageSharedMergeTree::attachSharedPart(
+    const String & what, const String & source_dir, const String & source_name, const String & partition_id,
+    const StorageMetadataPtr & metadata_snapshot)
+{
+    /// Every publisher (ATTACH, RESTORE) needs an active replica: a readonly one reports TABLE_IS_READ_ONLY (as RMT).
+    assertWritable(*this);
+    auto check_interrupted = makeCheckInterrupted(*this);
+    auto metadata = getSharedDisk()->getMetadataStorage();
+    const String shared_path = getSharedPathOnDisk();
+    for (size_t retry = 0; retry < MAX_RETRIES; ++retry)
+    {
+        check_interrupted();
+        /// Consumed by another ATTACH meanwhile (two replicas attaching the same directory, 02443): only one does it.
+        metadata->invalidateCache(source_dir);
+        if (!metadata->existsDirectory(source_dir))
+        {
+            LOG_INFO(log, "{}: the source directory {} is not there any more (consumed by another query)", what, source_dir);
+            return std::nullopt;
+        }
+        auto zookeeper = getZooKeeper();
+        auto alter_version = readAlterPartitionVersion(*this, zookeeper);
+        assertStructureVersion(*this, zookeeper, metadata_snapshot);
+        auto target = allocateNewPart(*this, partition_id, zookeeper);
+
+        /// One disk transaction: the source directory moved under the new name (its file records go as they are, so a
+        /// blobs.list part is published too), the record, the notifications, the lock.
+        auto transaction = metadata->createTransaction();
+        Int32 attach_metadata_version = 0;
+        try
+        {
+            metadata->updateCache({source_dir}, /*recursive=*/ true, /*enforce_fresh=*/ false, nullptr);
+            /// The part keeps the structure version it was detached with (official loadPartAndFixMetadataImpl: "Do not overwrite
+            /// metadata version from the table"); the file goes in the same disk transaction (stateless fix plan item 15).
+            attach_metadata_version = detachedPartMetadataVersion(getSharedDisk(), source_dir, metadata_snapshot->getMetadataVersion());
+            transaction->moveDirectory(source_dir, fs::path(shared_path) / target.name);
+            transaction->unlinkFile(fs::path(shared_path) / target.name / IMergeTreeDataPart::METADATA_VERSION_FILE_NAME,
+                /*if_exists=*/ true, /*should_remove_objects=*/ false);
+        }
+        catch (...)
+        {
+            metadata->invalidateCache(source_dir);
+            if (!metadata->existsDirectory(source_dir))
+            {
+                LOG_INFO(log, "{}: the source directory {} was consumed by another query meanwhile", what, source_dir);
+                return std::nullopt;
+            }
+            throw;
+        }
+
+        PartRecord record;
+        record.metadata_version = attach_metadata_version;
+        const String record_path = fs::path(zookeeper_path) / "parts" / partition_id / target.name;
+        OutcomeCheck check{.versioned = {alter_version}, .locks = {target.lock_ref}, .instances = {}, .proof_records = {record_path}};
+        Coordination::Requests ops;
+        ops.emplace_back(setVersioned(alter_version));
+        ops.emplace_back(checkStructureVersion(*this, metadata_snapshot));
+        /// An older part needs the ALTER entries above its version for its conversions: each one that exists now is checked
+        /// (instance and version) in the same multi, so the ALTER truncation (a versioned Remove) and this publish exclude each
+        /// other; one changed meanwhile (truncated or killed) stops the ATTACH (stateless fix plan item 15). An entry that is
+        /// already gone is a known limit, as for RMT.
+        const size_t alter_entries_begin = ops.size();
+        if (attach_metadata_version < metadata_snapshot->getMetadataVersion())
+        {
+            const fs::path mutations_path = fs::path(zookeeper_path) / "mutations";
+            Strings entry_paths;
+            for (const auto & name : zookeeper->getChildren(mutations_path))
+                entry_paths.push_back(mutations_path / name);
+            auto entries = zookeeper->tryGet(entry_paths);
+            for (size_t i = 0; i < entry_paths.size(); ++i)
+            {
+                if (entries[i].error == Coordination::Error::ZNONODE)
+                    continue;
+                if (entries[i].error != Coordination::Error::ZOK)
+                    throw zkutil::KeeperException::fromPath(entries[i].error, entry_paths[i]);
+                const auto entry = SharedMergeTreeMutationEntry::parse(entries[i].data, fs::path(entry_paths[i]).filename());
+                if (entry.alter_version > attach_metadata_version && entry.alter_version <= metadata_snapshot->getMetadataVersion())
+                    ops.emplace_back(makeCheckStatRequest(entry_paths[i], entries[i].stat.version, entries[i].stat.czxid));
+            }
+        }
+        const size_t alter_entries_end = ops.size();
+        check.addInstance(fs::path(zookeeper_path) / "block_numbers" / partition_id, target.partition_czxid, ops);
+        ops.emplace_back(zkutil::makeCreateRequest(record_path, record.toString(), zkutil::CreateMode::Persistent));
+        removeLock(ops, target.lock_ref);
+        notify(ops, *this, partition_id);
+
+        std::optional<size_t> failed_op;
+        auto code = commitCommand(*this, what, transaction, ops, check, [&]{ target.lock->assumeUnlocked(); }, &failed_op);
+        if (code != Coordination::Error::ZOK && failed_op && *failed_op >= alter_entries_begin && *failed_op < alter_entries_end)
+            throw Exception(ErrorCodes::ABORTED,
+                "{}: the structure change records changed while the part was being attached (version {}, {}): run it again",
+                what, attach_metadata_version, ops[*failed_op]->getPath());
+        if (code == Coordination::Error::ZOK)
+        {
+            target.lock->assumeUnlocked();
+            return PartitionCommandResultInfo{
+                .command_type = what, .partition_id = partition_id, .part_name = target.name, .old_part_name = source_name};
+        }
+        if (code == Coordination::Error::ZBADVERSION || code == Coordination::Error::ZNONODE || code == Coordination::Error::ZNODEEXISTS)
+        {
+            countRetry();   /// A conflict, or the source consumed by another ATTACH: the check above decides.
+            continue;
+        }
+        throw zkutil::KeeperException::fromPath(code, record_path);
+    }
+    throw Exception(ErrorCodes::ABORTED, "Cannot execute {}: another partition command is always in flight", what);
+}
+
 void StorageSharedMergeTree::syncPartsAfterPartitionCommand(bool cross_table_command, const String & partition_id)
 {
     /// After a command is applied: this replica sees it at once (design 5.12). The cross-table commands (MOVE/REPLACE/ATTACH)
@@ -764,7 +936,13 @@ void StorageSharedMergeTree::dropPartitionById(const String & partition_id, bool
         MetadataTransactionPtr transaction;
         if (detach)
         {
-            auto sources = readSourceParts(*this, partition_id, range.info);
+            auto read_sources = readSourceParts(*this, partition_id, range.info);
+            if (!read_sources)
+            {
+                countRetry();   /// A source was consumed meanwhile: read again (the range lock goes with `range`).
+                continue;
+            }
+            const auto & sources = *read_sources;
             const auto patch_versions = assertNoPatchesForSources(*this, partition_id, sources);
             /// A patch published by another replica between the check and this multi bumps parts/<orig> and parts (its publish
             /// does not change alter_partition_version): these Checks make the multi fail and be retried (agy M1).
@@ -780,8 +958,8 @@ void StorageSharedMergeTree::dropPartitionById(const String & partition_id, bool
                 {
                     ops.emplace_back(makeCheckStatRequest(
                         fs::path(zookeeper_path) / "parts" / partition_id / source.name, source.stat.version, source.stat.czxid));
-                    hardlinkPart(*metadata, *transaction, fs::path(shared_path) / source.name,
-                        detached / freeDirectoryName(*metadata, detached, source.name));
+                    detachPart(*metadata, *transaction, fs::path(shared_path) / source.name,
+                        detached / freeDirectoryName(*metadata, detached, source.name), source.record);
                 }
             }
         }
@@ -808,7 +986,7 @@ void StorageSharedMergeTree::dropPartitionById(const String & partition_id, bool
         }
         throw zkutil::KeeperException::fromPath(code, fs::path(zookeeper_path) / "alter_partition_version");
     }
-    throw Exception(ErrorCodes::ABORTED, "Cannot execute {}: another partition command is always in flight", what);
+    throw Exception(ErrorCodes::ABORTED, "Cannot execute {}: the partition kept changing (another partition command or a merge was always in flight)", what);
 }
 
 void StorageSharedMergeTree::truncate(const ASTPtr &, const StorageMetadataPtr &, ContextPtr, TableExclusiveLockHolder & table_holder)
@@ -914,11 +1092,12 @@ void StorageSharedMergeTree::dropPart(const String & part_name, bool detach, Con
         if (detach)
         {
             /// The source part must not have unapplied patch parts (design 5.9, 03100_lwu_22).
-            std::vector<SourcePart> one{{.name = part_name, .stat = record_stat}};
+            std::vector<SourcePart> one{{.name = part_name, .stat = record_stat, .record = responses[0].data}};
             patch_versions = assertNoPatchesForSources(*this, partition_id, one);
             transaction = metadata->createTransaction();
             const fs::path detached = fs::path(shared_path) / MergeTreeData::DETACHED_DIR_NAME;
-            hardlinkPart(*metadata, *transaction, fs::path(shared_path) / part_name, detached / freeDirectoryName(*metadata, detached, part_name));
+            detachPart(*metadata, *transaction, fs::path(shared_path) / part_name, detached / freeDirectoryName(*metadata, detached, part_name),
+                responses[0].data);
         }
 
         OutdatedPartsBatch batch{.partition_id = partition_id, .parts = {{.name = part_name, .record_czxid = record_stat.czxid}},
@@ -981,8 +1160,17 @@ void StorageSharedMergeTree::forgetPartition(const ASTPtr & partition, ContextPt
             throw Exception(ErrorCodes::CANNOT_FORGET_PARTITION, "Partition {} has no block numbers node", partition_id);
         if (!locks.empty())
             throw Exception(ErrorCodes::CANNOT_FORGET_PARTITION, "Partition {} has block number locks in flight", partition_id);
+        /// The patches of the partition are not removed here (they go through outdated_parts, with the locked_by checks): with
+        /// one left, a partition created again under the same name would get them applied to its new parts.
+        Coordination::Stat parts_root_stat;
+        if (auto patch = ReduceBlockingPartsTask::findNonEmptyPatchPartition(zookeeper, table_path, partition_id, parts_root_stat))
+            throw Exception(ErrorCodes::CANNOT_FORGET_PARTITION, "Partition {} has patch parts ({} is not empty)", partition_id, *patch);
 
         Coordination::Requests ops;
+        /// The version and the cversion of the `parts` root: no patch was published and no patch partition was created since the
+        /// check above.
+        ops.emplace_back(makeCheckStatRequest(table_path / "parts", parts_root_stat.version, /*czxid=*/ -1, /*ephemeral_owner=*/ -1,
+            parts_root_stat.cversion));
         ops.emplace_back(makeCheckStatRequest(table_path / "parts" / partition_id, -1, partition_stat.czxid));
         ops.emplace_back(zkutil::makeRemoveRequest(table_path / "parts" / partition_id, -1));
         ops.emplace_back(makeCheckStatRequest(table_path / "block_numbers" / partition_id, -1, block_numbers_stat.czxid));
@@ -998,10 +1186,10 @@ void StorageSharedMergeTree::forgetPartition(const ASTPtr & partition, ContextPt
             syncPartsAfterPartitionCommand(/*cross_table_command=*/ false, partition_id);
             return;
         }
-        if (code == Coordination::Error::ZNOTEMPTY)
+        if (code == Coordination::Error::ZNOTEMPTY || code == Coordination::Error::ZBADVERSION)
         {
             countRetry();
-            continue;   /// A part or a lock appeared: check again (and refuse).
+            continue;   /// A part, a lock or a patch appeared, or the `parts` root changed: check again (and refuse).
         }
         if (code == Coordination::Error::ZNONODE)
             throw Exception(ErrorCodes::CANNOT_FORGET_PARTITION, "Partition {} was removed meanwhile (forgotten by another replica)", partition_id);
@@ -1015,7 +1203,6 @@ PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::attachPartition");
     assertWritable(*this);
-    auto check_interrupted = makeCheckInterrupted(*this);
     const String shared_path = getSharedPathOnDisk();
     const fs::path detached_dir = fs::path(shared_path) / MergeTreeData::DETACHED_DIR_NAME;
     auto metadata = getSharedDisk()->getMetadataStorage();
@@ -1044,6 +1231,52 @@ PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
                 if (info.valid_name && info.prefix.empty() && !info.has_try_suffix && (all || info.getPartitionId() == partition_id))
                     names.push_back(name);
             }
+
+        /// As MergeTreeData::tryLoadPartsToAttach: a directory that intersects another one is renamed `ignored_`, one covered by
+        /// another is renamed `inactive_` (so a repeated ATTACH does not attach it again), and the covering ones are attached in
+        /// the order of their part info (needed by Replacing and the other special MergeTree variants).
+        auto move_aside = [&](const String & name, const String & prefix)
+        {
+            const fs::path source = detached_dir / name;
+            try
+            {
+                getSharedDisk()->moveDirectory(source, detached_dir / freeDirectoryName(*metadata, detached_dir, prefix + name));
+            }
+            catch (...)
+            {
+                /// Consumed by a concurrent ATTACH or DROP DETACHED: nothing to do. Still there: it stays a candidate, so the
+                /// covering part must not be attached over it.
+                metadata->invalidateCache(source);
+                if (metadata->existsDirectory(source))
+                    throw;
+                LOG_INFO(log, "Detached part {} is not there any more (taken by another query)", name);
+            }
+        };
+        ActiveDataPartSet active_parts(format_version);
+        for (const auto & name : names)
+        {
+            String reason;
+            if (active_parts.tryAdd(name, &reason) == ActiveDataPartSet::AddPartOutcome::HasIntersectingPart)
+            {
+                LOG_WARNING(log, "Ignoring detached part {} because it intersects another detached part: {}", name, reason);
+                move_aside(name, "ignored_");
+            }
+        }
+        std::erase_if(names, [&](const String & name) { return active_parts.getContainingPart(name).empty(); });
+        std::sort(names.begin(), names.end(), [&](const String & a, const String & b)
+        {
+            return MergeTreePartInfo::fromPartName(active_parts.getContainingPart(a), format_version)
+                < MergeTreePartInfo::fromPartName(active_parts.getContainingPart(b), format_version);
+        });
+        std::erase_if(names, [&](const String & name)
+        {
+            const String containing_part = active_parts.getContainingPart(name);
+            if (containing_part == name)
+                return false;
+            LOG_DEBUG(log, "Found containing part {} for part {}", containing_part, name);
+            move_aside(name, "inactive_");
+            return true;
+        });
     }
 
     PartitionCommandsResultInfo result;
@@ -1051,78 +1284,16 @@ PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
     {
         const auto info = MergeTreePartInfo::fromPartName(detached_name, format_version);
         const String partition_id = info.getPartitionId();
-        const fs::path source_dir = detached_dir / detached_name;
         const String what = "ATTACH PART " + detached_name;
-
-        bool done = false;
-        for (size_t retry = 0; retry < MAX_RETRIES && !done; ++retry)
+        auto published = attachSharedPart(what, detached_dir / detached_name, detached_name, partition_id, metadata_snapshot);
+        if (!published)
         {
-            check_interrupted();
-            /// Consumed by another ATTACH meanwhile (two replicas attaching the same directory, 02443): only one does it.
-            metadata->invalidateCache(source_dir);
-            if (!metadata->existsDirectory(source_dir))
-            {
-                if (command.part && retry == 0)
-                    throw Exception(ErrorCodes::NO_SUCH_DATA_PART, "Detached part {} does not exist", detached_name);
-                LOG_INFO(log, "Detached part {} is not there any more (attached by another query)", detached_name);
-                done = true;
-                break;
-            }
-            auto zookeeper = getZooKeeper();
-            auto alter_version = readAlterPartitionVersion(*this, zookeeper);
-            assertStructureVersion(*this, zookeeper, metadata_snapshot);
-            auto target = allocateNewPart(*this, partition_id, zookeeper);
-
-            /// One disk transaction: the detached directory moved under the new name (its file records go as they are, so a
-            /// packed part is attached too), the record, the lock. A concurrent ATTACH of it then finds no source.
-            auto transaction = metadata->createTransaction();
-            try
-            {
-                metadata->updateCache({source_dir.string()}, /*recursive=*/ true, /*enforce_fresh=*/ false, nullptr);
-                transaction->moveDirectory(source_dir, fs::path(shared_path) / target.name);
-            }
-            catch (...)
-            {
-                metadata->invalidateCache(source_dir);
-                if (!metadata->existsDirectory(source_dir))
-                {
-                    LOG_INFO(log, "Detached part {} was attached by another query meanwhile", detached_name);
-                    done = true;
-                    break;
-                }
-                throw;
-            }
-
-            PartRecord record;
-            record.metadata_version = metadata_snapshot->getMetadataVersion();
-            const String record_path = fs::path(zookeeper_path) / "parts" / partition_id / target.name;
-            OutcomeCheck check{.versioned = {alter_version}, .locks = {target.lock_ref}, .instances = {}, .proof_records = {record_path}};
-            Coordination::Requests ops;
-            ops.emplace_back(setVersioned(alter_version));
-            ops.emplace_back(checkStructureVersion(*this, metadata_snapshot));
-            check.addInstance(fs::path(zookeeper_path) / "block_numbers" / partition_id, target.partition_czxid, ops);
-            ops.emplace_back(zkutil::makeCreateRequest(record_path, record.toString(), zkutil::CreateMode::Persistent));
-            removeLock(ops, target.lock_ref);
-            notify(ops, *this, partition_id);
-
-            auto code = commitCommand(*this, what, transaction, ops, check, [&]{ target.lock->assumeUnlocked(); });
-            if (code == Coordination::Error::ZOK)
-            {
-                target.lock->assumeUnlocked();
-                result.push_back(PartitionCommandResultInfo{
-                    .command_type = "ATTACH PART", .partition_id = partition_id, .part_name = target.name, .old_part_name = detached_name});
-                done = true;
-                break;
-            }
-            if (code == Coordination::Error::ZBADVERSION || code == Coordination::Error::ZNONODE || code == Coordination::Error::ZNODEEXISTS)
-            {
-                countRetry();   /// A conflict, or the entry consumed by another ATTACH: the check above decides.
-                continue;
-            }
-            throw zkutil::KeeperException::fromPath(code, record_path);
+            if (command.part)
+                throw Exception(ErrorCodes::NO_SUCH_DATA_PART, "Detached part {} does not exist", detached_name);
+            LOG_INFO(log, "Detached part {} is not there any more (attached by another query)", detached_name);
+            continue;
         }
-        if (!done)
-            throw Exception(ErrorCodes::ABORTED, "Cannot execute {}: another partition command is always in flight", what);
+        result.push_back(std::move(*published));
     }
     if (!result.empty())
         syncPartsAfterPartitionCommand(/*cross_table_command=*/ false, "");
@@ -1132,7 +1303,7 @@ PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
 void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_table, const ASTPtr & partition, bool replace, ContextPtr query_context)
 {
     const String what = replace ? "REPLACE PARTITION" : "ATTACH PARTITION FROM";
-    auto source = std::dynamic_pointer_cast<StorageSharedMergeTree>(source_table);
+    auto source = castStorage<StorageSharedMergeTree>(source_table, DeferredTable::Load);
     if (!source)
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The source table of {} is not a SharedMergeTree table", what);
 
@@ -1147,7 +1318,7 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
     assertWritable(*this);
     /// The source parts are read from the shared tree of the source: it must be initialized (an uninitialized source would
     /// resolve `fs::path("") / part.name` to the root of the shared disk and `allPartitions()` to NO_ZOOKEEPER).
-    if (source->getSharedPathOnDisk().empty())
+    if (source->getSharedPathOnDisk().empty() || !source->arePartsLoadedOnce())
         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Source table {} is not initialized", source->getStorageID().getNameForLogs());
 
     if (isPartitionAll(partition))
@@ -1180,7 +1351,13 @@ void StorageSharedMergeTree::replacePartitionFromById(
 
         /// The source parts as they are in Keeper (their files are read from the shared tree: no local object needed). An empty
         /// source: REPLACE refuses it unless allowed (R:9303-9316, 04238), ATTACH FROM has nothing to do.
-        auto sources = readSourceParts(source, partition_id, whole_partition);
+        auto read_sources = readSourceParts(source, partition_id, whole_partition);
+        if (!read_sources)
+        {
+            countRetry();   /// A source was consumed meanwhile: read again.
+            continue;
+        }
+        const auto & sources = *read_sources;
         const auto patch_versions = assertNoPatchesForSources(source, partition_id, sources);
         if (sources.empty())
         {
@@ -1271,13 +1448,13 @@ void StorageSharedMergeTree::replacePartitionFromById(
         }
         throw zkutil::KeeperException::fromPath(code, fs::path(zookeeper_path) / "alter_partition_version");
     }
-    throw Exception(ErrorCodes::ABORTED, "Cannot execute {}: another partition command is always in flight", what);
+    throw Exception(ErrorCodes::ABORTED, "Cannot execute {}: the partition kept changing (another partition command or a merge was always in flight)", what);
 }
 
 void StorageSharedMergeTree::movePartitionToTable(const StoragePtr & dest_table, const ASTPtr & partition, ContextPtr query_context)
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::movePartitionToTable");
-    auto dest = std::dynamic_pointer_cast<StorageSharedMergeTree>(dest_table);
+    auto dest = castStorage<StorageSharedMergeTree>(dest_table, DeferredTable::Load);
     if (!dest)
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The destination table of MOVE PARTITION is not a SharedMergeTree table");
 
@@ -1288,6 +1465,9 @@ void StorageSharedMergeTree::movePartitionToTable(const StoragePtr & dest_table,
     auto metadata_snapshot = getInMemoryMetadataPtr(query_context, false);
     auto dest_metadata_snapshot = dest_table->getInMemoryMetadataPtr(query_context, false);
     dest->checkStructureAndGetMergeTreeData(*this, metadata_snapshot, dest_metadata_snapshot);
+    /// The same back pressure as for the inserts into the destination (as RMT and MergeTree, stateless fix plan item 13b),
+    /// before anything is linked or published.
+    dest->delayInsertOrThrowIfNeeded(nullptr, query_context, true);
     assertSameSharedDisk(*this, *dest);
     assertWritable(*this);
     assertWritable(*dest);
@@ -1313,7 +1493,13 @@ void StorageSharedMergeTree::movePartitionToTable(const StoragePtr & dest_table,
         waitForInRangeLocks(*this, partition_id, range.info, check_interrupted);
 
         /// Only the parts below the delimiting number move: writes after the command started stay (O3-4).
-        auto sources = readSourceParts(*this, partition_id, range.info);
+        auto read_sources = readSourceParts(*this, partition_id, range.info);
+        if (!read_sources)
+        {
+            countRetry();   /// A source was consumed meanwhile: read again (the range lock goes with `range`).
+            continue;
+        }
+        const auto & sources = *read_sources;
         const auto patch_versions = assertNoPatchesForSources(*this, partition_id, sources);
 
         auto transaction = metadata->createTransaction();
@@ -1377,7 +1563,7 @@ void StorageSharedMergeTree::movePartitionToTable(const StoragePtr & dest_table,
         }
         throw zkutil::KeeperException::fromPath(code, fs::path(zookeeper_path) / "alter_partition_version");
     }
-    throw Exception(ErrorCodes::ABORTED, "Cannot execute {}: another partition command is always in flight", what);
+    throw Exception(ErrorCodes::ABORTED, "Cannot execute {}: the partition kept changing (another partition command or a merge was always in flight)", what);
 }
 
 }

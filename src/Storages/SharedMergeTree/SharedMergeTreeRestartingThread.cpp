@@ -6,7 +6,9 @@
 #include <Interpreters/Context.h>
 #include <Core/BackgroundSchedulePool.h>
 #include <Core/ServerUUID.h>
+#include <IO/SharedThreadPools.h>
 #include <Common/CurrentMetrics.h>
+#include <Common/AsyncLoader.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
@@ -77,9 +79,10 @@ int64_t SharedMergeTreeRestartingThread::restart()
     try
     {
         partialShutdown();
-        if (!runImpl())
+        auto result = runImpl(/*user_restart=*/ true);
+        if (result != SharedMergeTreeStartupResult::Started)
         {
-            /// The background task retries (run() schedules after a failure backoff); the caller waits for the new generation.
+            /// The background task retries (100 ms for a database wait, otherwise the normal failure backoff).
             task->scheduleAfter(100);
             return 0;
         }
@@ -106,10 +109,16 @@ void SharedMergeTreeRestartingThread::run()
     std::lock_guard lock(restart_mutex);
     try
     {
-        if (runImpl())
+        const auto result = runImpl();
+        if (result == SharedMergeTreeStartupResult::Started)
         {
             consecutive_check_failures = 0;
             task->scheduleAfter(check_period_ms);
+        }
+        else if (result == SharedMergeTreeStartupResult::WaitDatabaseStartup)
+        {
+            /// No Keeper I/O and no failure backoff while the database startup is still pending.
+            task->scheduleAfter(100);
         }
         else
         {
@@ -127,21 +136,35 @@ void SharedMergeTreeRestartingThread::run()
 
     if (first_time)
     {
-        if (storage.is_readonly && !std::exchange(storage.is_readonly_metric_set, true))
+        if (storage.is_readonly && !storage.is_readonly_metric_set.exchange(true))
             CurrentMetrics::add(CurrentMetrics::ReadonlyReplica);
         storage.startup_event.set();
         first_time = false;
     }
 }
 
-bool SharedMergeTreeRestartingThread::runImpl()
+SharedMergeTreeStartupResult SharedMergeTreeRestartingThread::runImpl(bool user_restart)
 {
+    if (waiting_for_database_startup)
+    {
+        /// Before any session work or Keeper read: the library wait is short and does not consume a schedule slot while blocking.
+        auto database = storage.getDatabaseStartupState();
+        if (database.status == LoadStatus::PENDING)
+            return SharedMergeTreeStartupResult::WaitDatabaseStartup;
+        waiting_for_database_startup = false;
+        if (database.status != LoadStatus::OK)
+        {
+            LOG_WARNING(log, "Cannot restore the table structure: the database is missing, stopped, failed, canceled or unsupported");
+            return SharedMergeTreeStartupResult::Failed;
+        }
+    }
+
     const bool forced = session_lost.exchange(false);
     /// Raw stored session check (not getZooKeeper(), which itself detects pooled generation changes).
     auto current_zookeeper = storage.tryGetZooKeeper();
     const bool expired = !current_zookeeper || current_zookeeper->expired();
     if (!storage.is_readonly && !forced && !expired)
-        return true;
+        return SharedMergeTreeStartupResult::Started;
 
     if (first_time)
         LOG_DEBUG(log, "Activating replica.");
@@ -150,6 +173,8 @@ bool SharedMergeTreeRestartingThread::runImpl()
         LOG_WARNING(log, "The table session was renewed; restarting the replica. Switching to the new session.");
         partialShutdown();
     }
+    else if (user_restart)
+        LOG_DEBUG(log, "Activating replica (SYSTEM RESTART REPLICA).");   /// As the new instance of RMT (stateless fix plan item 9).
     else if (storage.is_readonly)
         LOG_WARNING(log, "Table was in readonly mode. Will try to activate it.");
     else
@@ -161,6 +186,9 @@ bool SharedMergeTreeRestartingThread::runImpl()
     try
     {
         storage.setZooKeeper();
+        /// A loss noted since the exchange above was of the session replaced now: no second restart for it. A later expiry of
+        /// the new session is still seen as `expired` by the next run.
+        session_lost = false;
         storage.replica_set.invalidate();   /// The watches of the old session are gone.
         storage.mutations.invalidateSession();   /// The published structure version of the old session may not be written.
         storage.applied_alter_partition_version = 0;   /// The applied partition-command version is per session (design 5.9).
@@ -182,14 +210,15 @@ bool SharedMergeTreeRestartingThread::runImpl()
     catch (const Coordination::Exception &)
     {
         tryLogCurrentException(log, "Failed to establish a new ZK connection. Will try again");
-        return false;
+        return SharedMergeTreeStartupResult::Failed;
     }
 
     if (need_stop)
-        return false;
+        return SharedMergeTreeStartupResult::Failed;
 
-    if (!tryStartup())
-        return false;
+    const auto startup_result = tryStartup();
+    if (startup_result != SharedMergeTreeStartupResult::Started)
+        return startup_result;
 
     setNotReadonly();
 
@@ -203,17 +232,25 @@ bool SharedMergeTreeRestartingThread::runImpl()
     storage.outdated_parts_quorum_thread.start();
 
     LOG_DEBUG(log, "Table started successfully");
-    return true;
+    return SharedMergeTreeStartupResult::Started;
 }
 
-bool SharedMergeTreeRestartingThread::tryStartup()
+SharedMergeTreeStartupResult SharedMergeTreeRestartingThread::tryStartup()
 {
     LOG_DEBUG(log, "Trying to start replica up");
     try
     {
         /// Every activation checks that this replica and the table in Keeper are the ones this table works with (an
         /// ATTACH without Keeper learns its shared directory here, design 5.1).
-        storage.initializeSharedDirectory(storage.loadReplicaFromKeeper(storage.getZooKeeper()), /*table_is_visible=*/ true);
+        auto load_result = storage.loadReplicaFromKeeper(storage.getZooKeeper(), /*allow_structure_replace=*/ !first_time);
+        if (!load_result)
+        {
+            waiting_for_database_startup = load_result.error() == SharedMergeTreeStartupResult::WaitDatabaseStartup;
+            return load_result.error();
+        }
+        waiting_for_database_startup = false;
+        auto path_on_disk = std::move(*load_result);
+        storage.initializeSharedDirectory(path_on_disk, /*table_is_visible=*/ true);
 
         /// The structure is caught up before the parts are loaded (an ALTER happened while this replica was away, design 5.7),
         /// so the new parts are loaded with the new structure, not read briefly with the old one. On the first activation
@@ -235,9 +272,14 @@ bool SharedMergeTreeRestartingThread::tryStartup()
         activateReplica();
 
         /// A new session first sees the whole current set of parts, then it accepts writes (design 5.11).
+        const bool first_load = !storage.parts_loaded_once;
         storage.parts_updater.updateFromKeeper(/*force=*/ true);
         /// From now on reads are served from the local parts, even while the session is lost (design 5.11).
         storage.parts_loaded_once = true;
+        /// As StorageReplicatedMergeTree after loadDataParts: the caches are prewarmed once, after the first load of the parts
+        /// (not again on a new session).
+        if (first_load)
+            storage.prewarmCaches(getActivePartsLoadingThreadPool().get(), storage.getCachesToPrewarm(0));
         /// The parts-update leader election and the replica set refresh task start after the first complete view (step 11).
         storage.parts_update_leader.start();
         storage.replica_set.start();
@@ -245,7 +287,7 @@ bool SharedMergeTreeRestartingThread::tryStartup()
         storage.parts_updater.trigger();
 
         storage.partial_shutdown_event.reset();
-        return true;
+        return SharedMergeTreeStartupResult::Started;
     }
     catch (...)
     {
@@ -258,14 +300,14 @@ bool SharedMergeTreeRestartingThread::tryStartup()
         catch (const Coordination::Exception & e)
         {
             LOG_ERROR(log, "Couldn't start the replica (table will be in readonly mode): {}", e.message());
-            return false;
+            return SharedMergeTreeStartupResult::Failed;
         }
         catch (const Exception & e)
         {
             if (e.code() != ErrorCodes::REPLICA_IS_ALREADY_ACTIVE)
                 throw;
             LOG_ERROR(log, "Couldn't start the replica (table will be in readonly mode): {}", e.message());
-            return false;
+            return SharedMergeTreeStartupResult::Failed;
         }
     }
 }
@@ -365,14 +407,14 @@ void SharedMergeTreeRestartingThread::setReadonly(bool on_shutdown)
         return;
     }
 
-    if (on_shutdown && std::exchange(storage.is_readonly_metric_set, false))
+    if (on_shutdown && storage.is_readonly_metric_set.exchange(false))
         CurrentMetrics::sub(CurrentMetrics::ReadonlyReplica);
 }
 
 void SharedMergeTreeRestartingThread::setNotReadonly()
 {
     bool old_val = true;
-    if (storage.is_readonly.compare_exchange_strong(old_val, false) && std::exchange(storage.is_readonly_metric_set, false))
+    if (storage.is_readonly.compare_exchange_strong(old_val, false) && storage.is_readonly_metric_set.exchange(false))
         CurrentMetrics::sub(CurrentMetrics::ReadonlyReplica);
     storage.readonly_start_time.store(0, std::memory_order_relaxed);
 }

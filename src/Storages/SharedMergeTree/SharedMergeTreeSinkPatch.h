@@ -29,6 +29,7 @@ public:
         MutationCommands commands_,
         ContextPtr context_,
         bool allow_retry_ = true);
+    ~SharedMergeTreeSinkPatch() override;
 
     String getName() const override { return "SharedMergeTreeSinkPatch"; }
 

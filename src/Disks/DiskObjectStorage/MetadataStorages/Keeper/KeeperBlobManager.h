@@ -7,12 +7,39 @@
 
 #include <atomic>
 #include <deque>
+#include <functional>
 #include <unordered_map>
 #include <map>
 #include <mutex>
 
 namespace DB
 {
+
+/// A pending copy record: the pure disk-layer register of the object copies that a
+/// MetadataStorageFromKeeperTransaction makes for a cross-format hard link (`copyObjects`, design 4.5).
+/// The node lives at `_blob_manager/pending_copies/<ServerUUID>/<escaped disk name>/<record id>`; the value
+/// carries the (key, size) list and the state machine:
+///   prepared -> committed  by the commit multi (CheckStat + Remove, together with publishing the part);
+///   prepared -> aborted   by the cancellation path (CheckStat + Set(aborted)); only then may the S3 copies go;
+///   prepared/aborted -> dead   by a reclaimer (CheckStat + Remove + Create(dead/<n>)).
+/// The three transitions are mutually exclusive on the same node instance (version, czxid).
+struct PendingCopyRecord
+{
+    static constexpr std::string_view STATE_PREPARED = "prepared";
+    static constexpr std::string_view STATE_ABORTED = "aborted";
+    static constexpr std::string_view TYPE = "copy";
+
+    String type = String(TYPE);
+    String state = String(STATE_PREPARED);
+    /// The record id, equal to the leaf of the node path.
+    String record_id;
+    StoredObjects objects;
+};
+
+/// The record value: version, type, state, record id, count, then one `size \t escaped-key` per object.
+String serializePendingCopyRecord(const String & state, const String & record_id, const StoredObjects & objects);
+/// Throws UNKNOWN_FORMAT on a foreign version or type.
+PendingCopyRecord parsePendingCopyRecord(const String & data);
 
 /// The subtree `<disk prefix>/_blob_manager` of a disk with metadata in Keeper. It is shared by all servers that mount the disk.
 ///
@@ -22,6 +49,7 @@ namespace DB
 ///   refcount/<key>    The number of `blobs.list` parts that share the object `<key>`; created only for objects shared by two or more
 ///                     (CurrentMetrics::SharedMergeTreeBlobRefCounterNodes counts them; ProfileEvents::
 ///                     SharedMergeTreeBlobRefCounterSharedBlobs counts the increments). No node means one owner.
+///   pending_copies/<ServerUUID>/<disk>/<id>   the pending copy records (see PendingCopyRecord).
 ///   dead/<n>          A batch of objects that nobody references any more, enqueued in the same multi that dropped the last reference.
 ///                     The enqueue time is the `ctime` of the node.
 ///   dead/<n>/lock     Ephemeral: the BlobKillerThread of one server is removing the batch.
@@ -36,6 +64,24 @@ public:
     String linkPath(const String & link_id) const;
     String refcountPath(const String & remote_path) const;
     const String & refcountRoot() const { return refcount_path; }
+    /// The `pending_copies` directory (`_blob_manager/pending_copies`).
+    const String & pendingCopiesRoot() const { return pending_copies_path; }
+
+    /// Atomically consumes one pending copy record: CheckStat(record, version, czxid) + Remove(record) + Create(dead/<n>)
+    /// with the real sizes. Returns whether the multi won; a lost race or a Keeper error returns false and leaves the record.
+    /// Never throws.
+    bool tryReclaimPendingCopyRecord(
+        zkutil::ZooKeeper & zookeeper, const String & record_path, const Coordination::Stat & stat, const StoredObjects & objects) const;
+
+    /// Reclaims the terminal pending copy records that are direct children of `namespace_path` (a directory of record nodes).
+    /// `aborted` records are terminal; `prepared` records are terminal only when they are older than `min_age_seconds` (by
+    /// Keeper mtime) and not reported in-flight by `in_flight_checker` (may be empty). Returns the number of records reclaimed.
+    /// Never throws.
+    size_t reclaimTerminalPendingCopyRecords(
+        zkutil::ZooKeeper & zookeeper,
+        const String & namespace_path,
+        UInt64 min_age_seconds,
+        const std::function<bool(const String &)> & in_flight_checker) const;
 
     /// Requests that put `objects` into the dead queue (one node per `MAX_OBJECTS_IN_BATCH` objects).
     void addEnqueueRequests(const StoredObjects & objects, Coordination::Requests & requests) const;
@@ -106,6 +152,7 @@ private:
     const String root;
     const String links_path;
     const String refcount_path;
+    const String pending_copies_path;
     const String dead_path;
 
     mutable std::mutex mutex;

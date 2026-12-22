@@ -74,6 +74,7 @@ constexpr UInt64 DEFAULT_DELETED_OBJECTS_DELAY_SEC = 60;
 constexpr UInt64 DEFAULT_CLEANUP_INTERVAL_SEC = 30;
 constexpr UInt64 DEFAULT_OLD_TRANSACTIONS_DELAY_SEC = 60;
 constexpr std::string_view BLOB_MANAGER_NODE = "_blob_manager";
+constexpr std::string_view PENDING_COPIES_NODE = "pending_copies";
 constexpr std::string_view TRANSACTIONS_NODE = "_transactions";
 
 bool isServiceNode(std::string_view name)
@@ -212,6 +213,9 @@ MetadataStorageFromKeeper::MetadataStorageFromKeeper(
     /// (another disk with the same prefix, an alias for example, has its own), see pending_transactions.
     , transactions_path(joinKeeperPath(
           joinKeeperPath(joinKeeperPath(root, String(TRANSACTIONS_NODE)), toString(ServerUUID::get())), escapeForFileName(name_)))
+    , pending_copies_path(joinKeeperPath(
+          joinKeeperPath(joinKeeperPath(joinKeeperPath(root, String(BLOB_MANAGER_NODE)), String(PENDING_COPIES_NODE)), toString(ServerUUID::get())),
+          escapeForFileName(name_)))
     , blob_manager(root)
     , log(getLogger(fmt::format("MetadataStorageFromKeeper({})", name_)))
 {
@@ -258,6 +262,8 @@ void MetadataStorageFromKeeper::startup()
         blob_manager.createNodes(*zookeeper);
         zookeeper->createAncestors(transactions_path);
         zookeeper->createIfNotExists(transactions_path, "");
+        zookeeper->createAncestors(pending_copies_path);
+        zookeeper->createIfNotExists(pending_copies_path, "");
 
         Coordination::Stat stat;
         if (!zookeeper->exists(transactions_path, &stat))
@@ -291,6 +297,7 @@ void MetadataStorageFromKeeper::backgroundCleanup()
     {
         tryLogCurrentException(log, "Cannot clean up old transaction records");
     }
+    cleanupPendingCopies();
     cleanup_task->scheduleAfter(cleanup_interval_sec * 1000);
 }
 
@@ -621,6 +628,47 @@ void MetadataStorageFromKeeper::cleanupOldTransactions()
 
     if (removed)
         LOG_INFO(log, "Removed {} old transaction records", removed);
+}
+
+void MetadataStorageFromKeeper::addInFlightCopyRecord(const String & record_path)
+{
+    std::lock_guard lock(in_flight_copy_records_mutex);
+    in_flight_copy_records.insert(record_path);
+}
+
+void MetadataStorageFromKeeper::forgetInFlightCopyRecord(const String & record_path) noexcept
+{
+    try
+    {
+        std::lock_guard lock(in_flight_copy_records_mutex);
+        in_flight_copy_records.erase(record_path);
+    }
+    catch (...)
+    {
+        logCurrentExceptionNoThrow(log, "Cannot forget an in-flight pending copy record");
+    }
+}
+
+void MetadataStorageFromKeeper::cleanupPendingCopies() noexcept
+{
+    if (!cleanup_enabled)
+        return;
+    try
+    {
+        auto zookeeper = getZooKeeper();
+        const UInt64 min_age_sec = std::max<UInt64>(
+            old_transactions_delay_sec.load(), 2 * zookeeper->getSessionTimeoutMS() / 1000);
+        auto in_flight_checker = [this](const String & path)
+        {
+            std::lock_guard lock(in_flight_copy_records_mutex);
+            return in_flight_copy_records.contains(path);
+        };
+        blob_manager.reclaimTerminalPendingCopyRecords(*zookeeper, pending_copies_path, min_age_sec, in_flight_checker);
+    }
+    catch (...)
+    {
+        logCurrentExceptionNoThrow(log, "Cannot clean up pending copy records");
+    }
 }
 
 void MetadataStorageFromKeeper::invalidateAfterCommit(const Strings & created, const Strings & changed, const Strings & removed) noexcept
@@ -1239,6 +1287,9 @@ MetadataStorageFromKeeperTransaction::~MetadataStorageFromKeeperTransaction()
     /// Copies of a commit that is known not to have happened (or was never sent) are not referenced by anything.
     if (!keep_copied_objects)
         dropCopiedObjects();
+    /// Whatever happened, this process is no longer waiting for the record (it is removed by a commit, aborted or left
+    /// prepared for the reclaimer). Forget it so the background cleanup does not hold it back as in flight.
+    storage.forgetInFlightCopyRecord(copy_record_path);
 }
 
 String MetadataStorageFromKeeperTransaction::listNodePath(const String & part_keeper_path)
@@ -1284,31 +1335,226 @@ StoredObjects MetadataStorageFromKeeperTransaction::copyObjects(const StoredObje
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Copies of one transaction on disk {} go to two object storages", storage.name);
     copied_objects_storage = object_storage;
 
+    /// The keys are generated and registered in the pending copy record before the S3 copies: if the process dies during the
+    /// copy, the keys are already tracked. A failure to write the record must not copy anything (the caller aborts the
+    /// transaction, and the record of the previous round is cleaned up by dropCopiedObjects()).
     StoredObjects copies;
+    copies.reserve(objects.size());
     for (const auto & object : objects)
+        copies.emplace_back(storage.key_generator->generate().serialize(), path_to, object.bytes_size);
+
+    StoredObjects record_objects = copied_objects;
+    record_objects.insert(record_objects.end(), copies.begin(), copies.end());
+    writePendingCopyRecord(record_objects);
+
+    for (size_t i = 0; i < copies.size(); ++i)
     {
-        StoredObject copy(storage.key_generator->generate().serialize(), path_to, object.bytes_size);
         /// Registered before the copy: a copy that fails half way is removed as well.
-        copied_objects.push_back(copy);
-        written_objects.insert(copy.remote_path);
-        object_storage->copyObject(object, copy, storage.global_context->getReadSettings(), storage.global_context->getWriteSettings());
-        copies.push_back(std::move(copy));
+        copied_objects.push_back(copies[i]);
+        written_objects.insert(copies[i].remote_path);
+        object_storage->copyObject(objects[i], copies[i], storage.global_context->getReadSettings(), storage.global_context->getWriteSettings());
     }
     return copies;
 }
 
+void MetadataStorageFromKeeperTransaction::writePendingCopyRecord(const StoredObjects & record_objects)
+{
+    auto zk = storage.getZooKeeper();
+
+    if (copy_record_path.empty())
+    {
+        const String record_id = toString(UUIDHelpers::generateV4());
+        const String path = joinKeeperPath(storage.pendingCopiesPath(), record_id);
+        const String data = serializePendingCopyRecord(String(PendingCopyRecord::STATE_PREPARED), record_id, record_objects);
+        /// In flight before the node exists: the background reclaimer must never see our fresh record out of the set.
+        storage.addInFlightCopyRecord(path);
+        try
+        {
+            zk->create(path, data, zkutil::CreateMode::Persistent);
+            /// The version is 0 after a create; the czxid is what the commit multi and the reclaimer check.
+            if (!zk->exists(path, &copy_record_stat))
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "The pending copy record {} disappeared right after its creation", path);
+        }
+        catch (...)
+        {
+            /// No copy is made. If the create did happen (an unknown outcome), the record lists keys that were never copied:
+            /// the reclaimer takes it after the safe age, and removing objects that do not exist is harmless.
+            storage.forgetInFlightCopyRecord(path);
+            throw;
+        }
+        copy_record_path = path;
+        return;
+    }
+
+    const String record_id = fs::path(copy_record_path).filename();
+    const String data = serializePendingCopyRecord(String(PendingCopyRecord::STATE_PREPARED), record_id, record_objects);
+    /// CAS on the version of the last write: a record changed under us (a reclaimer won) fails the update and no copy is made.
+    zk->set(copy_record_path, data, copy_record_stat.version, &copy_record_stat);
+}
+
 void MetadataStorageFromKeeperTransaction::dropCopiedObjects() noexcept
 {
-    if (copied_objects.empty() || !copied_objects_storage)
+    if (copied_objects.empty() && copy_record_path.empty())
         return;
-    try
+
+    /// The record must go from `prepared` to `aborted` (its terminal state) before the S3 copies may be removed: only then can
+    /// a commit multi that was already in flight no longer publish the objects. The CAS on the record instance this
+    /// transaction wrote (czxid) and on the version just read is the proof of ownership.
+    ///
+    /// Three outcomes, kept apart:
+    ///   Won      - our abort is in Keeper. The objects to remove are the ones the record lists (read under the CAS), not the
+    ///              in-memory list: the record is the complete set by construction (written before every copy).
+    ///   Terminal - the record is known consumed: no node (a commit or a reclaimer removed it), or another instance. The
+    ///              objects belong to whoever consumed it; this path gives up its responsibility.
+    ///   Unknown  - Keeper could not be read, the abort reply was lost and cannot be read back, or the record cannot be
+    ///              parsed. Nothing is removed and the record is left as it is: a prepared record is reclaimed after the safe
+    ///              age, an aborted one at once, both by the CAS of the reclaimer (a commit that already won removed it).
+    enum class Abort : uint8_t { Won, Terminal, Unknown };
+    Abort abort = Abort::Unknown;
+    StoredObjects record_objects;
+    Coordination::Stat aborted_stat;
+
+    if (copy_record_path.empty())
     {
-        copied_objects_storage->removeObjectsIfExist(copied_objects);
+        /// Copies without a record cannot happen (the record is written before the first copy); never remove objects then.
+        abort = Abort::Unknown;
     }
-    catch (...)
+    else
     {
-        logCurrentExceptionNoThrow(storage.log, "Cannot remove the object copies of a disk transaction that was not committed");
+        try
+        {
+            auto zk = storage.getZooKeeper();
+            /// Reads the record; Terminal if it is gone or is another instance, nullopt (with the record) otherwise.
+            auto read_record = [&](String & data, Coordination::Stat & stat) -> std::optional<Abort>
+            {
+                if (!zk->tryGet(copy_record_path, data, &stat))
+                    return Abort::Terminal;
+                if (stat.czxid != copy_record_stat.czxid)
+                    return Abort::Terminal;
+                return std::nullopt;
+            };
+
+            String data;
+            Coordination::Stat stat;
+            if (auto known = read_record(data, stat))
+            {
+                abort = *known;
+            }
+            else
+            {
+                auto record = parsePendingCopyRecord(data);
+                if (record.state == PendingCopyRecord::STATE_ABORTED)
+                {
+                    /// Only this transaction aborts its record: an aborted record of ours is our own earlier abort.
+                    abort = Abort::Won;
+                    record_objects = std::move(record.objects);
+                    aborted_stat = stat;
+                }
+                else
+                {
+                    const String aborted = serializePendingCopyRecord(
+                        String(PendingCopyRecord::STATE_ABORTED), record.record_id, record.objects);
+                    Coordination::Requests requests{
+                        KeeperBlobManager::makeCheckStat(copy_record_path, stat.version, stat.czxid),
+                        zkutil::makeSetRequest(copy_record_path, aborted, -1)};
+                    Coordination::Responses responses;
+                    const auto code = zk->tryMultiNoThrow(requests, responses);
+                    if (code == Coordination::Error::ZOK)
+                    {
+                        abort = Abort::Won;
+                        record_objects = std::move(record.objects);
+                        aborted_stat = dynamic_cast<const Coordination::SetResponse &>(*responses.at(1)).stat;
+                    }
+                    else
+                    {
+                        /// Refused (a commit or a reclaimer changed the record) or a lost reply: read the record back to
+                        /// tell which. A read failure throws and ends as Unknown.
+                        zk = storage.getZooKeeper();
+                        if (auto known_after = read_record(data, stat))
+                        {
+                            abort = *known_after;
+                        }
+                        else
+                        {
+                            auto after = parsePendingCopyRecord(data);
+                            if (after.state == PendingCopyRecord::STATE_ABORTED)
+                            {
+                                abort = Abort::Won;
+                                record_objects = std::move(after.objects);
+                                aborted_stat = stat;
+                            }
+                            /// Still prepared: our abort did not apply; Unknown (the reclaimer decides after the safe age).
+                        }
+                    }
+                }
+            }
+        }
+        catch (...)
+        {
+            abort = Abort::Unknown;
+            logCurrentExceptionNoThrow(storage.log, "Cannot abort the pending copy record of a disk transaction that was not committed");
+        }
     }
+
+    if (abort == Abort::Won && !copied_objects_storage && !record_objects.empty())
+    {
+        /// Cannot happen (the object storage is set before the record is written); keep the aborted record for the reclaimer.
+        abort = Abort::Unknown;
+    }
+
+    if (abort == Abort::Won)
+    {
+        bool removed = true;
+        if (!record_objects.empty())
+        {
+            try
+            {
+                copied_objects_storage->removeObjectsIfExist(record_objects);
+            }
+            catch (...)
+            {
+                removed = false;
+                logCurrentExceptionNoThrow(storage.log, "Cannot remove the object copies of a disk transaction that was not committed");
+            }
+        }
+
+        /// Only after every object of the record is removed may the aborted record go, and only the instance we aborted
+        /// (version and czxid). A failure keeps it for the reclaimer, which moves the objects into dead (removing them again is
+        /// harmless).
+        if (removed)
+        {
+            try
+            {
+                Coordination::Requests requests{
+                    KeeperBlobManager::makeCheckStat(copy_record_path, aborted_stat.version, aborted_stat.czxid),
+                    zkutil::makeRemoveRequest(copy_record_path, -1)};
+                Coordination::Responses responses;
+                const auto code = storage.getZooKeeper()->tryMultiNoThrow(requests, responses);
+                if (code == Coordination::Error::ZOK)
+                    LOG_INFO(storage.log, "Aborted the pending copy record {}: removed its {} object copies", copy_record_path, record_objects.size());
+                else
+                    LOG_WARNING(storage.log, "Cannot remove the aborted pending copy record {} ({}), the reclaimer will", copy_record_path, code);
+            }
+            catch (...)
+            {
+                logCurrentExceptionNoThrow(storage.log, "Cannot remove the aborted pending copy record, the reclaimer will");
+            }
+        }
+    }
+    else if (abort == Abort::Unknown && !copy_record_path.empty())
+    {
+        try
+        {
+            LOG_WARNING(storage.log, "The pending copy record {} is left for the reclaimer: its abort outcome is unknown", copy_record_path);
+        }
+        catch (...) // NOLINT(bugprone-empty-catch): the log line is dropped
+        {
+        }
+    }
+
+    /// Whatever the outcome, this transaction is done with the record: the reclaimer may take it from now on.
+    storage.forgetInFlightCopyRecord(copy_record_path);
+    copy_record_path.clear();
     copied_objects.clear();
 }
 
@@ -2191,6 +2437,15 @@ Coordination::Requests MetadataStorageFromKeeperTransaction::buildRequests(size_
             sets.push_back(zkutil::makeSetRequest(keeper_path, *node.data, -1));
         if ((!existed || replaced) && exists)
             creates.emplace_back(depth(keeper_path), zkutil::makeCreateRequest(keeper_path, *node.data, zkutil::CreateMode::Persistent));
+    }
+
+    /// The pending copy record of a commit with copied objects: it must still be the instance this transaction wrote
+    /// (`prepared`, the same version and czxid), and it is removed in the same multi that publishes the part. A reclaimer or an
+    /// abort that won the record first makes this CheckStat fail, so the commit cannot publish objects that were removed.
+    if (!copy_record_path.empty())
+    {
+        checks.push_back(KeeperBlobManager::makeCheckStat(copy_record_path, copy_record_stat.version, copy_record_stat.czxid));
+        removes.emplace_back(depth(copy_record_path), zkutil::makeRemoveRequest(copy_record_path, -1));
     }
 
     /// Children are removed before their parents and created after them.

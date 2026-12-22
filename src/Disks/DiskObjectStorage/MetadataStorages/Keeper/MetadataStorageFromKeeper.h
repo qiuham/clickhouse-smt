@@ -62,6 +62,11 @@ public:
     /// `<root>/<normalized path>`; the root directory of the disk is `root` itself. The service nodes are not files of the disk.
     String keeperPath(const String & path) const;
 
+    /// The namespace of the pending copy records of this disk instance:
+    /// `<root>/_blob_manager/pending_copies/<ServerUUID>/<escaped disk name>`. Only this instance writes records here;
+    /// another disk with the same prefix (an alias) has another namespace. The background cleanup reclaims only this namespace.
+    const String & pendingCopiesPath() const { return pending_copies_path; }
+
     /// Lists the subtree under `path` fresh (bypassing the cache), children before their parents, each entry as
     /// `(path, is_directory)`. Used by the parts remover to delete a part directory in batches when it is too big for one
     /// multi; "a directory is a node with an empty value" is the layout of this storage, kept here and not in the table layer.
@@ -182,6 +187,14 @@ private:
     /// max(old_transactions_delay_sec, 2 x session timeout) by Keeper time (`metadata_background_cleanup`).
     void backgroundCleanup();
     void cleanupOldTransactions();
+    /// Background task: reclaims the terminal pending copy records of this disk instance (aborted records, and prepared
+    /// records past the safe age that no transaction of this process is waiting on) into the dead queue. Never throws.
+    void cleanupPendingCopies() noexcept;
+
+    /// The pending copy records this process is waiting for: a transaction adds its record when it writes it and forgets it
+    /// in its destructor. Scheduling only: the final proof that a record may be reclaimed is its CAS (see cleanupPendingCopies).
+    void addInFlightCopyRecord(const String & record_path);
+    void forgetInFlightCopyRecord(const String & record_path) noexcept;
 
     /// Forgets what the cache has for the nodes a commit created, changed and removed; drops the whole cache if that fails.
     /// Never throws.
@@ -254,6 +267,13 @@ private:
     std::unordered_set<String> pending_transactions;
     /// The instance of `transactions_path` checked at startup; -1 before.
     std::atomic<Int64> transactions_path_czxid{-1};
+
+    /// The pending copy records of this disk instance (`_blob_manager/pending_copies/<ServerUUID>/<disk>`).
+    const String pending_copies_path;
+    /// The pending copy records this process is waiting for (a transaction registers its record when it writes it, forgets it
+    /// in its destructor). Scheduling only, guarded by the mutex; the reclaimer checks it under the lock.
+    std::mutex in_flight_copy_records_mutex;
+    std::unordered_set<String> in_flight_copy_records;
 
     /// Mutable: hasPendingRemovalBlobs() is const in IMetadataStorage and updates what the manager remembers.
     mutable KeeperBlobManager blob_manager;
@@ -454,6 +474,16 @@ private:
     StoredObjects copied_objects;
     ObjectStoragePtr copied_objects_storage;
     bool keep_copied_objects = false;
+
+    /// The pending copy record of this transaction (empty if it has made no copies). Written before the first S3 copy and
+    /// updated by later copyObjects() calls; the commit multi removes it (CheckStat + Remove), dropCopiedObjects() transitions
+    /// it to aborted. `copy_record_stat` is the (version, czxid) of the last write, used for the CheckStat.
+    String copy_record_path;
+    Coordination::Stat copy_record_stat;
+
+    /// Writes (creates or updates) the pending copy record with `record_objects` before the S3 copies are made; throws on
+    /// failure, in which case no copy is made. Updates `copy_record_path` and `copy_record_stat`.
+    void writePendingCopyRecord(const StoredObjects & record_objects);
 
     std::vector<std::function<void()>> operations;
     bool replaying = false;

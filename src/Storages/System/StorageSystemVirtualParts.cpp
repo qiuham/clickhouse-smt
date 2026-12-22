@@ -50,6 +50,7 @@ void StorageSystemVirtualParts::fillData(MutableColumns & res_columns, ContextPt
                 const bool is_part = info && !info->isFakeDropRangePart();
                 const bool local = is_part && storage.getPartIfExists(name, {MergeTreeDataPartState::Active});
                 Int32 metadata_version = 0;
+                Int64 mutation_version = 0;
                 Array source_parts;
                 String assigned_replica;
                 try
@@ -62,6 +63,7 @@ void StorageSystemVirtualParts::fillData(MutableColumns & res_columns, ContextPt
                         for (const auto & source : intention.sources)
                             source_parts.push_back(source.name);
                         assigned_replica = intention.replica;
+                        mutation_version = intention.mutation_version;
                     }
                 }
                 catch (...) // NOLINT(bugprone-empty-catch)
@@ -78,7 +80,7 @@ void StorageSystemVirtualParts::fillData(MutableColumns & res_columns, ContextPt
                 res_columns[i++]->insert(is_part ? (local ? "Active" : "Loading") : "");
                 res_columns[i++]->insert(source_parts);
                 res_columns[i++]->insert(assigned_replica);
-                res_columns[i++]->insert(Int64(0));
+                res_columns[i++]->insert(mutation_version);
                 res_columns[i++]->insert(metadata_version);
                 res_columns[i++]->insert(static_cast<UInt32>(record.stat.ctime / 1000));
                 res_columns[i++]->insert(partition.stat.version);

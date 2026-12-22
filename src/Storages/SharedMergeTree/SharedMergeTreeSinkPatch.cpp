@@ -6,6 +6,7 @@
 #include <Storages/MergeTree/MergeTreeCommittingBlock.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/PartLog.h>
+#include <Core/Settings.h>
 #include <Disks/DiskCommitTransactionOptions.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
 #include <Common/ZooKeeper/KeeperException.h>
@@ -13,6 +14,7 @@
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Common/FailPoint.h>
 #include <Common/logger_useful.h>
+#include <base/sleep.h>
 
 #include <boost/algorithm/string/predicate.hpp>
 
@@ -21,6 +23,11 @@
 
 namespace DB
 {
+
+namespace Setting
+{
+    extern const SettingsUInt64 insert_keeper_max_retries;
+}
 
 namespace ErrorCodes
 {
@@ -33,6 +40,7 @@ namespace FailPoints
 {
     extern const char smt_commit_write_zk_fail_before_op[];
     extern const char smt_commit_write_zk_fail_after_op[];
+    extern const char smt_add_part_sleep_after_add_before_commit[];
 }
 
 SharedMergeTreeSinkPatch::SharedMergeTreeSinkPatch(
@@ -51,6 +59,13 @@ SharedMergeTreeSinkPatch::SharedMergeTreeSinkPatch(
     , allow_retry(allow_retry_)
     , log(getLogger(storage.getLogName() + " (SharedMergeTreeSinkPatch)"))
 {
+}
+
+SharedMergeTreeSinkPatch::~SharedMergeTreeSinkPatch()
+{
+    /// The holder releases its Keeper locks (as ~ReplicatedMergeTreeSinkPatch).
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSinkPatch::~SharedMergeTreeSinkPatch");
+    holder.reset();
 }
 
 void SharedMergeTreeSinkPatch::consume(Chunk & chunk)
@@ -167,14 +182,46 @@ void SharedMergeTreeSinkPatch::onFinish()
 
     /// 2. One table-level multi: the patch records, the notifications, the removal of all the block number locks (Op::Update
     /// of the original partitions and the patch partitions), and the checks of the versions read for the calculation
-    /// (alter_partition_version, metadata), design 5.9. The Create requests of the first patch partitions are recorded in
-    /// `dir_create_indices` so a ZNODEEXISTS can be attributed to them (openai M2).
+    /// (alter_partition_version and this replica's structure version), design 5.9. The Create requests of the first patch
+    /// partitions are recorded in `dir_create_indices` so a ZNODEEXISTS can be attributed to them (openai M2).
+    auto remove_uncommitted_parts = [&]
+    {
+        for (auto & part_to_commit : parts_to_commit)
+            if (part_to_commit.temp_part && part_to_commit.temp_part->part)
+                part_to_commit.temp_part->part->getDataPartStorage().removeSharedRecursive(false);
+    };
+    auto abort_for_structure_change = [&]
+    {
+        remove_uncommitted_parts();
+        storage.throwStructureChangedDuringInsert();
+    };
+
+    Coordination::Stat replica_metadata_stat;
+    auto read_replica_metadata_version = [&]
+    {
+        try
+        {
+            return parse<Int32>(holder.zookeeper->get(fs::path(storage.replica_path) / "metadata_version", &replica_metadata_stat));
+        }
+        catch (...)
+        {
+            /// No multi was sent (or the preceding one was definitely refused): these objects are certainly uncommitted.
+            remove_uncommitted_parts();
+            throw;
+        }
+    };
+    fiu_do_on(FailPoints::smt_add_part_sleep_after_add_before_commit, { sleepForSeconds(5); });
+    if (read_replica_metadata_version() > holder.metadata_version)
+        abort_for_structure_change();
+
+    const size_t metadata_check_idx = 1;   /// Immediately after Check(alter_partition_version).
     auto build_ops = [&](std::vector<size_t> & dir_create_indices)
     {
         Coordination::Requests ops;
         /// A concurrent partition command (DETACH/MOVE/REPLACE) or ALTER after the calculation makes the publish fail.
         ops.emplace_back(zkutil::makeCheckRequest(table_path / "alter_partition_version", holder.alter_partition_version));
-        ops.emplace_back(zkutil::makeCheckRequest(table_path / "metadata", holder.metadata_version));
+        ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(
+            fs::path(storage.replica_path) / "metadata_version", replica_metadata_stat.version, replica_metadata_stat.czxid));
         /// The Op::Update locks of the original partitions (all of them, also those that produced no patch), and the instance of
         /// every original partition (block_numbers czxid and parts czxid): a FORGET + rebuild after the calculation makes the
         /// publish fail (openai M2).
@@ -273,31 +320,57 @@ void SharedMergeTreeSinkPatch::onFinish()
     fiu_do_on(FailPoints::smt_commit_write_zk_fail_before_op, { zookeeper->forceFailureBeforeOperation(); });
     fiu_do_on(FailPoints::smt_commit_write_zk_fail_after_op, { zookeeper->forceFailureAfterOperation(); });
     /// No-throw: a hardware error (lost response, session loss) is the result-unknown outcome below, not an exception.
-    auto code = zookeeper->tryMultiNoThrow(ops, responses, /*check_session_valid=*/ true);
-    /// A bounded retry for concurrent first-creation races of the patch partition directories (agy S1): a concurrent update
-    /// may create one of the first directories between the existence check in step 1 and this multi (nothing was applied: the
-    /// multi is atomic). Only the ones that now really exist get their CheckStat and lose their Create (agy M7, openai M2).
-    for (size_t retry = 0;
-         retry < published.size() && code == Coordination::Error::ZNODEEXISTS && !responses.empty()
-             && std::ranges::any_of(dir_create_indices, [&](size_t i) { return i == zkutil::getFailedOpIndex(code, responses); });
-         ++retry)
+    auto code = Coordination::Error::ZOK;
+    auto send_with_directory_retries = [&]
     {
-        for (auto & p : published)
+        responses.clear();
+        code = zookeeper->tryMultiNoThrow(ops, responses, /*check_session_valid=*/ true);
+        /// A bounded retry for concurrent first-creation races of the patch partition directories (agy S1): a concurrent update
+        /// may create one of the first directories between the existence check in step 1 and this multi (nothing was applied: the
+        /// multi is atomic). Only the ones that now really exist get their CheckStat and lose their Create (agy M7, openai M2).
+        for (size_t retry = 0;
+             retry < published.size() && code == Coordination::Error::ZNODEEXISTS && !responses.empty()
+                 && std::ranges::any_of(dir_create_indices, [&](size_t i) { return i == zkutil::getFailedOpIndex(code, responses); });
+             ++retry)
         {
-            if (p.patch_partition_exists)
-                continue;
-            Coordination::Stat stat;
-            if (holder.zookeeper->exists(table_path / "parts" / p.part->patch_partition_id, &stat))
+            for (auto & p : published)
             {
-                p.patch_partition_czxid = stat.czxid;
-                p.patch_partition_exists = true;
+                if (p.patch_partition_exists)
+                    continue;
+                Coordination::Stat stat;
+                if (holder.zookeeper->exists(table_path / "parts" / p.part->patch_partition_id, &stat))
+                {
+                    p.patch_partition_czxid = stat.czxid;
+                    p.patch_partition_exists = true;
+                }
             }
+            dir_create_indices.clear();
+            ops = build_ops(dir_create_indices);
+            check_size(ops);
+            responses.clear();
+            code = zookeeper->tryMultiNoThrow(ops, responses, /*check_session_valid=*/ true);
         }
+    };
+    send_with_directory_retries();
+
+    /// Only a failed per-replica structure CheckStat is resent this way. The multi was not applied, so the same committed
+    /// patch objects and the same attempt id are kept; a structure version beyond the patch aborts without recomputing it.
+    size_t structure_guard_retries = 0;
+    while (code == Coordination::Error::ZBADVERSION && !responses.empty()
+        && zkutil::getFailedOpIndex(code, responses) == metadata_check_idx)
+    {
+        /// Classify every refusal, including the first one with a zero retry budget and the last allowed retry. A new node
+        /// instance belongs to a different replica and must not be accepted as a refreshed guard.
+        const int64_t previous_czxid = replica_metadata_stat.czxid;
+        const Int32 current_version = read_replica_metadata_version();
+        if (current_version > holder.metadata_version || replica_metadata_stat.czxid != previous_czxid)
+            abort_for_structure_change();
+        if (++structure_guard_retries > context->getSettingsRef()[Setting::insert_keeper_max_retries])
+            break;
         dir_create_indices.clear();
         ops = build_ops(dir_create_indices);
         check_size(ops);
-        responses.clear();
-        code = zookeeper->tryMultiNoThrow(ops, responses, /*check_session_valid=*/ true);
+        send_with_directory_retries();
     }
     if (code == Coordination::Error::ZOK)
     {
@@ -408,16 +481,17 @@ void SharedMergeTreeSinkPatch::onFinish()
             "Cannot determine whether the lightweight update was committed: the patch records do not all match this attempt");
     }
     /// A user error: the multi was not applied. Classify by the failed request (agy M3.3): only the first request, the
-    /// Check(alter_partition_version, V), means a concurrent partition command and a re-computation; a metadata conflict or
-    /// an over-large multi fails at once.
+    /// Check(alter_partition_version, V), means a concurrent partition command and a re-computation; an exhausted structure
+    /// guard conflict or an over-large multi fails at once.
     const size_t failed_idx = responses.empty() ? ops.size() : zkutil::getFailedOpIndex(code, responses);
     const bool version_conflict = failed_idx == 0;
-    for (auto & part_to_commit : parts_to_commit)
-        if (part_to_commit.temp_part && part_to_commit.temp_part->part)
-            part_to_commit.temp_part->part->getDataPartStorage().removeSharedRecursive(false);
+    remove_uncommitted_parts();
     parts_to_commit.clear();
     if (!version_conflict || !allow_retry || holder.version_retries >= 3)
         zkutil::KeeperMultiException::check(code, ops, responses);   /// A source gone, a metadata conflict or exhausted: fail.
+    /// A partition conflict and a structure change may happen together. Never recompute the old UPDATE under newer columns.
+    if (read_replica_metadata_version() > holder.metadata_version)
+        storage.throwStructureChangedDuringInsert();
     ++holder.version_retries;
     holder.single.reset();
     holder.all.reset();

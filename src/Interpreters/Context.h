@@ -1254,8 +1254,9 @@ public:
     std::shared_ptr<StatelessWorkersProvider> getStatelessWorkersProvider() const;
     /// The server-wide threads of SharedMergeTree (PartsKillerThread, SnapshotCleanerThread): created when the first table asks
     /// for them, stopped and destroyed by the shutdown of the server (as the schedule pools).
-    SharedMergeTreeServerThread & getPartsKillerThread() const;
-    SharedMergeTreeServerThread & getSnapshotCleanerThread() const;
+    /// Shared ownership: the server shutdown moves them out and destroys them, a caller keeps them alive while it uses them.
+    std::shared_ptr<SharedMergeTreeServerThread> getPartsKillerThread() const;
+    std::shared_ptr<SharedMergeTreeServerThread> getSnapshotCleanerThread() const;
     /// Removes the table from both server-wide threads if they are still there. Never throws: after the threads are shut down
     /// (or were never created) it is a no-op, so the shutdown of a delayed table is never interrupted.
     void unregisterSharedMergeTreeTable(const class StorageSharedMergeTree & table) const;
@@ -1540,7 +1541,8 @@ public:
     std::shared_ptr<zkutil::ZooKeeper> getZooKeeper() const;
     /// The server-level lazy pool of ZooKeeper sessions (official setting `max_zookeeper_pooled_connections`, step 11).
     /// `key` (the table's Keeper path) is bound to one fixed slot; the returned generation changes when the session of that
-    /// slot expired and was renewed (the caller must drop what it cached from the old session and fence again).
+    /// slot expired and was renewed, or a config reload changed the <zookeeper> section and the slot was rebuilt from the new
+    /// config (the caller must drop what it cached from the old session and fence again).
     struct PooledZooKeeper
     {
         std::shared_ptr<zkutil::ZooKeeper> zookeeper;

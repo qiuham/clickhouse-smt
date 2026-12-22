@@ -136,6 +136,9 @@ public:
     void beforeLoadingMetadata(ContextMutablePtr context_, LoadingStrictnessLevel mode) override;
 
     LoadTaskPtr startupDatabaseAsync(AsyncLoader & async_loader, LoadJobSet startup_after, LoadingStrictnessLevel mode) override;
+#if CLICKHOUSE_CLOUD
+    std::optional<LoadStatus> getDatabaseStartupStatus() const override;
+#endif
 
     void shutdown() override;
 

@@ -2,6 +2,7 @@
 
 #include <Storages/StorageSharedMergeTree.h>
 #include <Storages/MergeTree/Compaction/CompactionStatistics.h>
+#include <Storages/MergeTree/MergeTreeMarksLoader.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Core/Settings.h>
 #include <Interpreters/Context.h>
@@ -12,6 +13,7 @@
 #include <IO/WriteBufferFromString.h>
 #include <Common/FailPoint.h>
 #include <Common/ProfileEvents.h>
+#include <Common/ProfileEventsScope.h>
 #include <Common/ThreadGroupSwitcher.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
@@ -69,6 +71,9 @@ SharedMergeTreeMergeMutateTask::SharedMergeTreeMergeMutateTask(
 
 SharedMergeTreeMergeMutateTask::~SharedMergeTreeMergeMutateTask()
 {
+    /// The claimed intention may be released here (Keeper), as in ~MergeFromLogEntryTask.
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeMergeMutateTask::~SharedMergeTreeMergeMutateTask");
+    unregisterPartInProgress();
     --storage.running_merges;
 }
 
@@ -95,19 +100,51 @@ void SharedMergeTreeMergeMutateTask::onCompleted()
 
 void SharedMergeTreeMergeMutateTask::cancel() noexcept
 {
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeMergeMutateTask::cancel");
     if (merge_task)
         merge_task->cancel();
     merge_task.reset();
     if (mutate_task)
         mutate_task->cancel();
     mutate_task.reset();
+    unregisterPartInProgress();
     /// The intention is released by its holder.
     claimed.reset();
+}
+
+void SharedMergeTreeMergeMutateTask::unregisterPartInProgress() noexcept
+{
+    if (!part_in_progress)
+        return;
+    storage.mutations.removePartInProgress(*part_in_progress);
+    part_in_progress.reset();
+    /// A killed entry is finished once no part mutation of it runs here (SharedMergeTreeMutations::updateImpl): the next
+    /// round of the updater sees it now, not after its idle period (also after a cancel).
+    try
+    {
+        storage.parts_updater.trigger();
+    }
+    catch (...)
+    {
+        tryLogCurrentException(storage.log.load(), "Cannot trigger the parts updater after a part mutation ended");
+    }
+}
+
+void SharedMergeTreeMergeMutateTask::writePartLog(const ExecutionStatus & status, const MergeTreeData::DataPartPtr & part)
+{
+    /// One record per task (the failure paths of the commit write it themselves; executeStep writes it for the others).
+    part_log_written = true;
+    auto profile_counters_snapshot = std::make_shared<ProfileEvents::Counters::Snapshot>(profile_counters.getPartiallyAtomicSnapshot());
+    storage.writePartLog(claimed->state.intention.isMutation() ? PartLogElement::MUTATE_PART : PartLogElement::MERGE_PARTS, status,
+        stopwatch->elapsed(), claimed->future_part->name, part, claimed->future_part->parts, merge_list_entry.get(),
+        std::move(profile_counters_snapshot), mutation_ids, projections_merge_time);
 }
 
 bool SharedMergeTreeMergeMutateTask::executeStep()
 {
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeMergeMutateTask::executeStep");
+    /// The metrics of this task go to profile_counters (as MergePlainMergeTreeTask, ReplicatedMergeMutateTaskBase).
+    ProfileEventsScope profile_events_scope(&profile_counters);
     std::optional<ThreadGroupSwitcher> switcher;
     if (merge_list_entry)
         switcher.emplace((*merge_list_entry)->thread_group, ThreadName::MERGE_MUTATE, /*allow_existing_group*/ true);
@@ -135,6 +172,19 @@ bool SharedMergeTreeMergeMutateTask::executeStep()
     }
     catch (const Exception & e)
     {
+        /// A failure after prepare() is written to `part_log` before it reaches the caller (as ReplicatedMergeMutateTaskBase;
+        /// 04341 needs the failed MutatePart record queued before the error reaches the client), once per task.
+        if (claimed && stopwatch && state != State::NEED_PREPARE && !part_log_written)
+        {
+            try
+            {
+                writePartLog(ExecutionStatus::fromCurrentException("", true), nullptr);
+            }
+            catch (...)
+            {
+                tryLogCurrentException(storage.log.load(), "Cannot write the part_log record of a failed merge or mutation");
+            }
+        }
         /// The failure of a part mutation stays in the memory of this replica (system.mutations, design 5.7); a mutation that
         /// was given up (killed, changed, cancelled) is not a failure.
         if (claimed && claimed->state.intention.isMutation() && e.code() != ErrorCodes::ABORTED)
@@ -157,6 +207,34 @@ void SharedMergeTreeMergeMutateTask::prepare()
 
     auto metadata_handle = storage.getInMemoryMetadataPtr(storage.getContext(), false);
     metadata_snapshot = metadata_handle;
+
+    /// As MergeFromLogEntryTask::prepare and ReplicatedMergeTreeQueue::shouldExecuteLogEntry (MUTATE_PART): a source part made
+    /// with a newer structure than this replica has is not merged or mutated here until this replica applies that structure.
+    /// The versions are the ones of the source records read with the intention (the commit checks the same records), or of
+    /// the local part if a record was not read. The commit does not check `metadata` (design 5.7 item 6): with this rule the
+    /// result version (this snapshot) is not lower than any source version.
+    {
+        const Int32 table_metadata_version = metadata_snapshot->getMetadataVersion();
+        for (size_t i = 0; i < intention.sources.size(); ++i)
+        {
+            std::optional<Int32> part_metadata_version;
+            if (i < claimed->state.source_records.size() && !claimed->state.source_records[i].empty())
+                part_metadata_version = StorageSharedMergeTree::PartRecord::parse(claimed->state.source_records[i]).metadata_version;
+            else
+                for (const auto & part : future_part->parts)
+                    if (part->name == intention.sources[i].name)
+                        part_metadata_version = part->getMetadataVersion();
+            if (part_metadata_version && *part_metadata_version > table_metadata_version)
+            {
+                LOG_DEBUG(storage.log.load(), "Source part metadata version {} is newer then the table metadata version {}. ALTER_METADATA is still in progress.",
+                    *part_metadata_version, table_metadata_version);
+                not_committed_reason = NotCommittedReason::StructureChanged;
+                throw Exception(ErrorCodes::ABORTED, "Not executing {}: source part {} metadata version {} is newer than the table metadata version {}",
+                    future_part->name, intention.sources[i].name, *part_metadata_version, table_metadata_version);
+            }
+        }
+    }
+
     if (intention.isMutation())
     {
         /// The data part of ALTER k runs with the structure of version k exactly (ReplicatedMergeTreeAltersSequence).
@@ -179,6 +257,11 @@ void SharedMergeTreeMergeMutateTask::prepare()
         mutate_task = storage.merger_mutator.mutatePartToTemporaryPart(
             future_part, metadata_snapshot, std::make_shared<MutationCommands>(std::move(commands->commands)), merge_list_entry.get(),
             time(nullptr), task_context, NO_TRANSACTION_PTR, std::move(reservation), table_lock_holder);
+        /// Executing from here (plan item 19): the source part and the version it is mutated to (RMT: source_parts.at(0)).
+        const auto & source_info = future_part->parts.front()->info;
+        part_in_progress = storage.mutations.addPartInProgress(
+            source_info.getPartitionId(), future_part->parts.front()->name, source_info.getDataVersion(), intention.mutation_version,
+            mutation_partition_instance, mutation_ids);
         return;
     }
     table_lock_holder = storage.lockForShare(RWLockImpl::NO_QUERY, storage.getContext()->getSettingsRef()[Setting::lock_acquire_timeout]);
@@ -215,15 +298,21 @@ void SharedMergeTreeMergeMutateTask::commit()
     const auto & intention = intention_state.intention;
     const bool is_mutation = intention.isMutation();
     MergeTreeData::MutableDataPartPtr part = is_mutation ? mutate_task->getFuture().get() : merge_task->getFuture().get();
+    /// As MergeFromLogEntryTask::finalize: the marks the merge kept in memory go into the caches, here only once the local part
+    /// is the published result under its final name (see the end of this function).
+    PlainMarksByName cached_marks;
+    PlainMarksByName cached_index_marks;
+    if (merge_task)
+    {
+        projections_merge_time = merge_task->grabProjectionsMergeTime();
+        cached_marks = merge_task->releaseCachedMarks();
+        cached_index_marks = merge_task->releaseCachedIndexMarks();
+    }
     part->is_prewarmed = true;
     merge_task.reset();
     mutate_task.reset();
 
-    auto write_part_log = [&](const ExecutionStatus & status)
-    {
-        storage.writePartLog(is_mutation ? PartLogElement::MUTATE_PART : PartLogElement::MERGE_PARTS, status, stopwatch->elapsed(),
-            claimed->future_part->name, part, claimed->future_part->parts, merge_list_entry.get(), nullptr, mutation_ids, {});
-    };
+    auto write_part_log = [&](const ExecutionStatus & status) { writePartLog(status, part); };
 
     /// Never over an existing directory (a directory of an older part with this name can still be in the shared tree, or the
     /// executor that took this merge over has already published it). Nothing was sent before the commit below, so on any
@@ -245,6 +334,7 @@ void SharedMergeTreeMergeMutateTask::commit()
         {
             /// Taken over and published by another executor (or an old directory): this merge is not needed (design 5.5).
             fail_before_send(ErrorCodes::ABORTED, "the result directory already exists");
+            not_committed_reason = NotCommittedReason::AlreadyCovered;
             throw Exception(ErrorCodes::ABORTED, "Merge {} was not committed: the result directory already exists ({})",
                 part->name, e.message());
         }
@@ -269,6 +359,7 @@ void SharedMergeTreeMergeMutateTask::commit()
     if (!added)
     {
         fail_before_send(ErrorCodes::ABORTED, "the result is already covered by an active part");
+        not_committed_reason = NotCommittedReason::AlreadyCovered;
         throw Exception(ErrorCodes::ABORTED, "Merge {} was not committed: the result is already covered by an active part", part->name);
     }
 
@@ -317,13 +408,10 @@ void SharedMergeTreeMergeMutateTask::commit()
             batch.min_metadata_version.reset();
         batch.addCreateRequests(table_path, OutdatedPartsBatch::useCompactFormat(storage), ops);
     }
-    /// A merge or a data mutation (alter_version == -1) publishes the structure it was made with; an ALTER mutation
-    /// (alter_version != -1) must not: the table metadata may already be at a newer version while its data stage is still
-    /// running (design 5.7, ReplicatedMergeTreeAltersSequence), and the entry versions checked below protect it (an unfinished
-    /// ALTER is never truncated). The result carries `metadata_version = alter_version` (the structure the part was made with).
-    const size_t metadata_check_idx = (!is_mutation || intention.alter_version == -1) ? ops.size() : std::numeric_limits<size_t>::max();
-    if (!is_mutation || intention.alter_version == -1)
-        ops.emplace_back(zkutil::makeCheckRequest(table_path / "metadata", metadata_snapshot->getMetadataVersion()));
+    /// No check of `{table}/metadata` (as RMT merges and mutations): the result carries the structure version it was made with
+    /// (the snapshot of prepare(), never lower than a source version, see the rule there), the sources leave in the same multi
+    /// into an `outdated_parts` batch with their minimum version, and the ALTER truncation holds back while a record it listed
+    /// is gone before it was read (SharedMergeTreeMutations::truncate). An ALTER mutation is protected by its entry versions.
     /// A part mutation: the entries it applies are still the versions it read (a KILL changes the version), in the same
     /// instance of the partition (design 5.7).
     const size_t mutation_check_idx = ops.size();
@@ -349,6 +437,7 @@ void SharedMergeTreeMergeMutateTask::commit()
     enum class Outcome : uint8_t { Committed, CommittedByRead, NotCommitted, Unknown };
     Outcome outcome = Outcome::Unknown;
     String failure_reason;
+    bool intention_lost = false;
     bool may_be_sent = false;
 
     /// Reads the result record and the intention after a send that may have happened (a new session: the old one is fenced).
@@ -441,12 +530,13 @@ void SharedMergeTreeMergeMutateTask::commit()
                 if (failed >= send_outcome.first_additional_request_idx)
                 {
                     const size_t failed_additional = failed - send_outcome.first_additional_request_idx;
-                    if (failed_additional == metadata_check_idx)
-                        failure_reason = "the structure of the table changed";
-                    else if (failed_additional >= mutation_check_idx && failed_additional < mutation_check_end)
+                    if (failed_additional >= mutation_check_idx && failed_additional < mutation_check_end)
                         failure_reason = "a mutation entry was killed or truncated, or the partition is another instance";
                     else if (failed_additional >= intention_check_idx && failed_additional < intention_check_idx + 2)
+                    {
                         failure_reason = "the intention was taken over or removed";
+                        intention_lost = true;
+                    }
                     else
                         failure_reason += ", path " + ops.at(failed_additional)->getPath();
                 }
@@ -469,6 +559,8 @@ void SharedMergeTreeMergeMutateTask::commit()
         if (failure_reason.empty())
             failure_reason = "it could not be sent in " + std::to_string(MAX_COMMIT_ATTEMPTS) + " attempts";
         write_part_log(ExecutionStatus(ErrorCodes::ABORTED, failure_reason));
+        if (intention_lost)
+            not_committed_reason = NotCommittedReason::IntentionLost;
         throw Exception(ErrorCodes::ABORTED, "Merge {} was not committed: {}", part->name, failure_reason);
     }
 
@@ -516,17 +608,41 @@ void SharedMergeTreeMergeMutateTask::commit()
     }
     else
     {
+        bool local_part_committed = false;
         try
         {
             transaction.commit();
+            local_part_committed = true;
         }
         catch (...)
         {
             tryLogCurrentException(storage.log.load(), "Local commit of a published merge failed, loading it from the shared tree");
             use_shared_part();
         }
+        /// Merges only: MutateFromLogEntryTask does not fill the caches either.
+        if (local_part_committed && !is_mutation)
+        {
+            /// As MergeFromLogEntryTask::finalize (after the rename: the key of a cache entry is the final name). The merge is
+            /// published already: a failure here does not change its outcome or its part log.
+            try
+            {
+                auto prewarm_caches = storage.getCachesToPrewarm(part->getBytesUncompressedOnDisk());
+                if (prewarm_caches.mark_cache)
+                    addMarksToCache(*part, cached_marks, prewarm_caches.mark_cache.get());
+                if (prewarm_caches.index_mark_cache)
+                    addMarksToCache(*part, cached_index_marks, prewarm_caches.index_mark_cache.get());
+                if (prewarm_caches.primary_index_cache)
+                    part->moveIndexToCache(*prewarm_caches.primary_index_cache);
+            }
+            catch (...)
+            {
+                tryLogCurrentException(storage.log.load(), "Cannot put the caches of merged part " + part->name);
+            }
+        }
     }
     write_part_log({});
+    /// The result is in the local set (or loading from the shared tree): the part is not in progress any more.
+    unregisterPartInProgress();
     LOG_DEBUG(storage.log.load(), "Merged {} parts into {}", intention.sources.size(), part->name);
 }
 

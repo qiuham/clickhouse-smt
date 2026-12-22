@@ -12,6 +12,14 @@ namespace DB
 
 class StorageSharedMergeTree;
 
+/// Result of one activation attempt. Waiting for the database is neither a successfully started replica nor a Keeper failure.
+enum class SharedMergeTreeStartupResult : uint8_t
+{
+    Started,
+    WaitDatabaseStartup,
+    Failed,
+};
+
 /** Activates the replica of a SharedMergeTree table and keeps it active (as ReplicatedMergeTreeRestartingThread does for RMT):
   *   runImpl -> tryStartup -> activateReplica -> setNotReadonly.
   * Activation creates `replicas/<r>/is_active`, sets `host` and `replicas` in one multi, then updates the parts from Keeper,
@@ -36,9 +44,10 @@ public:
     void noteSessionLost();
 
 private:
-    /// Returns whether the replica is active.
-    bool runImpl();
-    bool tryStartup();
+    /// Returns whether the replica is active. `user_restart`: SYSTEM RESTART REPLICA made the table readonly itself (the
+    /// activation is logged at the Debug level, as the activation of a new RMT instance).
+    SharedMergeTreeStartupResult runImpl(bool user_restart = false);
+    SharedMergeTreeStartupResult tryStartup();
     void activateReplica();
     void partialShutdown(bool part_of_full_shutdown = false);
     void setReadonly(bool on_shutdown = false);
@@ -60,6 +69,7 @@ private:
     /// at a time.
     std::mutex restart_mutex;
     bool first_time = true;
+    bool waiting_for_database_startup = false;
 };
 
 }

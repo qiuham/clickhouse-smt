@@ -6,6 +6,10 @@
 #include <Storages/MergeTree/MutateTask.h>
 #include <Storages/MergeTree/MergeList.h>
 #include <Storages/TableLockHolder.h>
+#include <Common/ProfileEvents.h>
+
+#include <map>
+#include <optional>
 
 
 namespace DB
@@ -38,9 +42,22 @@ public:
     String getQueryId() const override;
     void cancel() noexcept override;
 
+    /// Why the last exception of this task left the result surely not committed, for the synchronous OPTIMIZE (stateless fix
+    /// plan item 14): set only right before the throws below, never from an error code or a message. `None` for any other
+    /// exception (an unknown outcome included).
+    enum class NotCommittedReason : uint8_t
+    {
+        None,
+        IntentionLost,      /// The commit multi failed on the check of this task's own intention (taken over or removed).
+        AlreadyCovered,     /// The result directory exists or the result is covered by an active part (published by another executor).
+        StructureChanged,   /// A source part is newer than the structure of this replica (prepare(), as MergeFromLogEntryTask).
+    };
+    NotCommittedReason getNotCommittedReason() const { return not_committed_reason; }
+
 private:
     void prepare();
     void commit();
+    void writePartLog(const ExecutionStatus & status, const MergeTreeData::DataPartPtr & part);
 
     enum class State : uint8_t
     {
@@ -69,6 +86,16 @@ private:
     Strings mutation_ids;
     int64_t mutation_partition_instance = 0;
     std::unique_ptr<Stopwatch> stopwatch;
+    /// As MergePlainMergeTreeTask / ReplicatedMergeMutateTaskBase: the counters of this task (ProfileEventsScope in
+    /// executeStep) and the projection merge times, written to `part_log`; one `part_log` record per task.
+    ProfileEvents::Counters profile_counters;
+    std::map<String, UInt64> projections_merge_time;
+    bool part_log_written = false;
+    NotCommittedReason not_committed_reason = NotCommittedReason::None;
+    /// A part mutation in progress here (system.mutations parts_in_progress_names, plan item 19): registered when prepare()
+    /// succeeds, unregistered once on any exit (the commit unregisters it after the result is in the local set).
+    std::optional<UInt64> part_in_progress;
+    void unregisterPartInProgress() noexcept;
 };
 
 }

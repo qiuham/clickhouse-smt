@@ -136,6 +136,7 @@ std::vector<OutdatedPartQuestion> SharedMergeTreeOutdatedPartsEndpoint::parseQue
 
 void SharedMergeTreeOutdatedPartsEndpoint::processQuery(const HTMLForm & params, ReadBufferPtr body, WriteBuffer & out, HTTPServerResponse &)
 {
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeOutdatedPartsEndpoint::processQuery");
     if (blocker.isCancelled())
         throw Exception(ErrorCodes::ABORTED, "The table is shutting down");
     fiu_do_on(FailPoints::smt_outdated_parts_exception_response,
@@ -272,6 +273,7 @@ MergeAssignmentResponse SharedMergeTreeMergeCoordinatorEndpoint::readResponse(Re
 
 void SharedMergeTreeMergeCoordinatorEndpoint::processQuery(const HTMLForm & params, ReadBufferPtr body, WriteBuffer & out, HTTPServerResponse &)
 {
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeMergeCoordinatorEndpoint::processQuery");
     if (blocker.isCancelled())
         throw Exception(ErrorCodes::ABORTED, "The table is shutting down");
     if (params.get("protocol_version", "") != MERGE_ASSIGNMENT_PROTOCOL_VERSION)
@@ -334,6 +336,7 @@ std::vector<WaitForPartsQuestion> SharedMergeTreeWaitForPartsEndpoint::parseQues
 
 void SharedMergeTreeWaitForPartsEndpoint::processQuery(const HTMLForm & params, ReadBufferPtr body, WriteBuffer & out, HTTPServerResponse &)
 {
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeWaitForPartsEndpoint::processQuery");
     if (blocker.isCancelled() || storage.isTableReadOnly())
         throw Exception(ErrorCodes::ABORTED, "The table is shutting down");
     if (params.get("protocol_version", "") != WAIT_FOR_PARTS_PROTOCOL_VERSION)
@@ -388,6 +391,7 @@ bool SharedMergeTreeWaitForPartsEndpoint::ask(
     int64_t target_view_zxid,
     const std::vector<WaitForPartsQuestion> & questions)
 {
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeWaitForPartsEndpoint::ask");
     auto in = postInterserverRequest(storage, getEndpointId(replica_path), address, WAIT_FOR_PARTS_PROTOCOL_VERSION, serializeRequest(target_view_zxid, questions));
 
     String answer;
@@ -468,6 +472,7 @@ MetadataStorageFromKeeper * getKeeperMetadataStorage(const StorageSharedMergeTre
 
 void SharedMergeTreePartsUpdateLeaderEndpoint::processQuery(const HTMLForm & params, ReadBufferPtr body, WriteBuffer & out, HTTPServerResponse &)
 {
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreePartsUpdateLeaderEndpoint::processQuery");
     if (blocker.isCancelled())
         throw Exception(ErrorCodes::ABORTED, "The table is shutting down");
     if (params.get("protocol_version", "") != PARTS_UPDATE_LEADER_PROTOCOL_VERSION)
@@ -576,6 +581,7 @@ VirtualPartsSnapshotResponse SharedMergeTreePartsUpdateLeaderEndpoint::ask(
 
 void SharedMergeTreeMetadataCacheHintEndpoint::processQuery(const HTMLForm & params, ReadBufferPtr body, WriteBuffer & out, HTTPServerResponse &)
 {
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeMetadataCacheHintEndpoint::processQuery");
     if (blocker.isCancelled())
         throw Exception(ErrorCodes::ABORTED, "The table is shutting down");
     if (params.get("protocol_version", "") != METADATA_HINT_PROTOCOL_VERSION)
@@ -633,6 +639,7 @@ std::optional<String> SharedMergeTreeMetadataCacheHintEndpoint::ask(
 
 void SharedMergeTreeDataPartsFetchEndpoint::processQuery(const HTMLForm & params, ReadBufferPtr body, WriteBuffer & out, HTTPServerResponse &)
 {
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeDataPartsFetchEndpoint::processQuery");
     if (blocker.isCancelled())
         throw Exception(ErrorCodes::ABORTED, "The table is shutting down");
     if (params.get("protocol_version", "") != PART_FETCH_PROTOCOL_VERSION)

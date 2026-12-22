@@ -903,6 +903,75 @@ MergeTreeData::MutableDataPartPtr SharedMergeTreePartsUpdater::loadPart(
     return storage.loadSharedPartObject(name, record, metadata_cache_updated, nullptr);
 }
 
+MergeTreeData::DataPartPtr SharedMergeTreePartsUpdater::loadPartForDistributedRead(
+    const String & partition_id, const String & name, const String & record, int64_t record_czxid)
+{
+    const CatchUpPlan::PartToLoad part{name, record, record_czxid};
+    /// A plan id for a load that does not belong to a catch-up plan: the next id, so it is never older than a plan of the
+    /// background (only a plan at least as new may drop a fetch it wanted).
+    UInt64 plan_id;
+    {
+        std::lock_guard lock(plan_mutex);
+        plan_id = ++last_plan_id;
+    }
+
+    /// The loaded part goes into the working set at once; then the entry in `fetches` is forgotten (as after a catch-up
+    /// switch), so no extra reference keeps the part alive once it is outdated (isSharedPtrUnique, the outdated parts quorum).
+    auto switch_in = [&](const MergeTreeData::MutableDataPartPtr & loaded) -> MergeTreeData::DataPartPtr
+    {
+        MergeTreeData::MutableDataPartsVector to_add{loaded};
+        storage.switchSharedParts(to_add, {});
+        forgetLoaded({part});
+        if (auto active = storage.getPartIfExists(name, {MergeTreeDataPartState::Active}))
+            return active;
+        return nullptr;   /// Not active (covered meanwhile): the coordinator's part is not readable here, retry.
+    };
+
+    /// A wait for a concurrent load is bounded: the query fails with a retryable error rather than hanging.
+    constexpr auto max_wait = std::chrono::seconds(60);
+    const auto deadline = std::chrono::steady_clock::now() + max_wait;
+    for (;;)
+    {
+        if (storage.shutdown_called || fetches_blocker.isCancelled())
+            return nullptr;
+        auto acquired = acquire(part, plan_id, /*take=*/ true, "disk");
+        switch (acquired.state)
+        {
+            case Acquired::State::Owner:
+            {
+                auto loaded = loadPart(partition_id, name, record, record_czxid, /*startup=*/ false);
+                acquired.guard->finish(loaded);
+                if (!loaded)
+                    return nullptr;
+                return switch_in(loaded);
+            }
+            case Acquired::State::Loaded:
+            {
+                if (!acquired.part)
+                    return nullptr;
+                return switch_in(acquired.part);
+            }
+            case Acquired::State::Busy:
+            {
+                /// The background (or another distributed read) is loading it: wait until it is loaded or given up, then
+                /// take it again.
+                if (std::chrono::steady_clock::now() >= deadline)
+                    return nullptr;
+                std::unique_lock lock(fetches_mutex);
+                fetch_finished.wait_for(lock, std::chrono::seconds(1), [&]
+                {
+                    auto it = fetches.find(name);
+                    return it == fetches.end() || !it->second.loading;
+                });
+                continue;
+            }
+            case Acquired::State::Stale:
+            case Acquired::State::NotLoaded:
+                return nullptr;
+        }
+    }
+}
+
 SharedMergeTreePartsUpdater::CatchUpResult SharedMergeTreePartsUpdater::scheduleCatchUp(BackgroundJobsAssignee & assignee)
 {
     CatchUpResult result;
@@ -928,7 +997,7 @@ SharedMergeTreePartsUpdater::CatchUpResult SharedMergeTreePartsUpdater::schedule
         {
             /// The metadata of a new part is loaded by the fetches executor, `shared_merge_tree_parts_load_batch_size` jobs at
             /// a time ("Amount of fetch parts metadata jobs to schedule at once"); the partition switches when all are here.
-            const bool take = !executor_full && result.scheduled_loads < load_batch;
+            const bool take = !executor_full && result.scheduled_loads < load_batch && !fetches_blocker.isCancelled();
             auto acquired = acquire(part, plan.id, take, fetch_source);
             if (acquired.state == Acquired::State::Loaded)
             {
@@ -942,6 +1011,9 @@ SharedMergeTreePartsUpdater::CatchUpResult SharedMergeTreePartsUpdater::schedule
             const String partition_id = partition.partition_id;
             auto job = [this, part, partition_id, guard = std::move(acquired.guard)]() -> bool
             {
+                /// The thread-local component does not follow the job into the fetches executor (as `local_component_guard`
+                /// of StorageReplicatedMergeTree).
+                auto local_component_guard = Coordination::setCurrentComponent("SharedMergeTreePartsUpdater::loadPart");
                 try
                 {
                     guard->finish(loadPart(partition_id, part.name, part.value, part.record_czxid, /*startup=*/ false));

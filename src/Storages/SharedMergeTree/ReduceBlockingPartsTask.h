@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <mutex>
+#include <optional>
 
 
 namespace DB
@@ -32,6 +33,14 @@ public:
 
     /// Reduces the ranges of one partition synchronously (FORGET PARTITION, design 5.12).
     bool reducePartition(const String & partition_id);
+
+    /// The patch partitions of `partition_id` (`parts/patch-*-<p>` and `block_numbers/patch-*-<p>`): returns the path of one that
+    /// is not empty (a patch part, an intention or a block number lock), if any. `parts_root_stat` is the stat of `parts` read
+    /// with its children, before the patch partitions: a multi that checks its version and cversion fails if a patch was
+    /// published or a patch partition was created after the check (FORGET PARTITION and the automatic cleanup must not reset
+    /// the block numbers of a partition whose old patches would then apply to the new parts).
+    static std::optional<String> findNonEmptyPatchPartition(
+        const zkutil::ZooKeeperPtr & zookeeper, const String & table_path, const String & partition_id, Coordination::Stat & parts_root_stat);
 
     /// Removes the deduplication hashes of the partition whose part (the value) is inside `range`, in batches.
     static void clearDeduplicationHashes(const StorageSharedMergeTree & storage, const String & partition_id, const MergeTreePartInfo & range);

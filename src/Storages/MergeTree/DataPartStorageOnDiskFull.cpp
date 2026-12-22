@@ -2,6 +2,9 @@
 
 #include <Disks/IDiskTransaction.h>
 #include <Disks/SingleDiskVolume.h>
+#if CLICKHOUSE_CLOUD
+#include <Disks/DiskObjectStorage/MetadataStorages/Keeper/MetadataStorageFromKeeper.h>
+#endif
 #include <IO/PackedFilesReader.h>
 #include <IO/ReadBufferFromFileBase.h>
 #include <IO/ReadHelpers.h>
@@ -287,6 +290,46 @@ void DataPartStorageOnDiskFull::undoTransaction()
 
     transaction->undo();
     transaction.reset();
+}
+
+MutableDataPartStoragePtr DataPartStorageOnDiskFull::freeze(
+    const std::string & to,
+    const std::string & dir_path,
+    const ReadSettings & read_settings,
+    const WriteSettings & write_settings,
+    std::function<void(const DiskPtr &)> save_metadata_callback,
+    const ClonePartParams & params) const
+{
+    auto disk = volume->getDisk();
+
+    /// Only the Keeper metadata storage shares the `shadow` directory between replicas; any other disk (local, a plain
+    /// object-storage disk) keeps the base behavior. The metadata type is checked before `getMetadataStorage()`: a local
+    /// disk does not implement that method. A caller that already passed an external transaction owns its commit.
+    if (params.external_transaction
+        || disk->getDataSourceDescription().metadata_type != MetadataStorageType::Keeper
+        || !dynamic_cast<MetadataStorageFromKeeper *>(disk->getMetadataStorage().get()))
+        return DataPartStorageOnDiskBase::freeze(to, dir_path, read_settings, write_settings, std::move(save_metadata_callback), params);
+
+    auto transaction = disk->createTransaction();
+    ClonePartParams wrapped_params = params;
+    wrapped_params.external_transaction = transaction;
+
+    /// The base freeze writes the target directory through the transaction (Backup.cpp:163 has no CleanupOnFail on that
+    /// branch), so a failure leaves nothing published and nothing to remove from the shared shadow. The metadata callback runs
+    /// only after the commit: before it the target directory does not exist yet.
+    auto frozen_storage = DataPartStorageOnDiskBase::freeze(
+        to, dir_path, read_settings, write_settings, /* save_metadata_callback= */ {}, wrapped_params);
+
+    /// No extra undo here: DiskObjectStorageTransaction::commit() undoes by itself when it throws, and the Keeper metadata storage
+    /// throws from commit() only when the multi surely did not commit, or when the outcome is unknown and the transaction wrote no
+    /// new objects (its proof record decides otherwise). The shared shadow is never removed recursively (another replica may
+    /// have written into it). The object copies of a failed cross-format freeze are aborted by the metadata transaction.
+    transaction->commit();
+
+    if (save_metadata_callback)
+        save_metadata_callback(disk);
+
+    return frozen_storage;
 }
 #endif
 

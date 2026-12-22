@@ -38,6 +38,7 @@ namespace Setting
     extern const SettingsBool materialize_ttl_after_modify;
     extern const SettingsBool allow_suspicious_primary_key;
     extern const SettingsInt64 replication_wait_for_inactive_replica_timeout;
+    extern const SettingsSeconds lock_acquire_timeout;
 }
 
 namespace MergeTreeSetting
@@ -142,6 +143,8 @@ void StorageSharedMergeTree::checkAlterIsPossible(const AlterCommands & commands
     /// One shared disk: a TTL that moves parts has nowhere to move them (design 5.8).
     auto metadata_handle = getInMemoryMetadataPtr(local_context, false);
     StorageInMemoryMetadata future_metadata = *metadata_handle;
+    /// As MergeTreeData::checkAlterIsPossible: the auto-added statistics are not applied over (AlterCommands.cpp ADD_STATISTICS).
+    removeImplicitStatistics(future_metadata.columns);
     commands.apply(future_metadata, local_context, (*getSettings())[MergeTreeSetting::share_nested_offsets]);
     if (!future_metadata.table_ttl.move_ttl.empty())
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "TTL ... TO DISK / TO VOLUME is not supported by {}: it has one shared disk", getName());
@@ -347,7 +350,10 @@ void StorageSharedMergeTree::mutate(const MutationCommands & commands, ContextPt
     }
     LOG_TRACE(log, "Created mutation with ID {} (data versions: {})", znode_name, entry.getBlockNumbersForLogs());
 
+    /// The new entry is in the local view before the next query (as RMT pulls the log right away; stateless fix plan item 12).
+    mutations.update(getZooKeeper(), {});
     merge_selecting_task.trigger();
+    merge_worker.triggerFast();   /// Way B too (as onActionLockRemove; stateless fix plan section 22).
     parts_updater.trigger();
     const UInt64 sync = query_context->getSettingsRef()[Setting::mutations_sync];
     if (sync)
@@ -360,6 +366,8 @@ CancellationCode StorageSharedMergeTree::killMutation(const String & mutation_id
     assertWritableForAlter();
     LOG_INFO(log, "Killing mutation {}", mutation_id);
     auto code = mutations.kill(getZooKeeper(), mutation_id);
+    /// The kill is in the local view before the next query (stateless fix plan item 12).
+    mutations.update(getZooKeeper(), {});
     parts_updater.trigger();
     return code;
 }
@@ -418,17 +426,31 @@ void StorageSharedMergeTree::alter(const AlterCommands & commands, ContextPtr qu
 
     std::optional<String> mutation_znode;
     Int32 new_metadata_version = 0;
+    /// The structure this ALTER was prepared against (future_metadata, the commands of the interpreter).
+    const Int32 entry_metadata_version = metadata_snapshot->getMetadataVersion();
+    /// The mutations to wait for are those up to the last unfinished one seen first (as StorageMergeTree::alter, :547-586, where
+    /// the versions are monotonic over the table): every unfinished one up to that cutoff is waited for, one by one (a SMT
+    /// mutation is done per partition, so the last one being done does not imply the earlier ones are; agy code review 4 M1);
+    /// a mutation created while waiting (after the cutoff) is not (the same window as StorageMergeTree).
+    std::optional<String> wait_cutoff;
     while (true)
     {
-        if (shutdown_called || partial_shutdown_event.tryWait(0))
+        if (shutdown_called || shutdown_prepared_called || partial_shutdown_event.tryWait(0))
             throw Exception(ErrorCodes::ABORTED, "Cannot assign alter because shutdown called");
         auto zookeeper = getZooKeeper();
+        /// The version of `mutations` first, then the local list (stateless fix plan item 21): a mutation created after this
+        /// read makes the multi below fail (Set or Check of `mutations` with this version), and the wait is decided again.
+        Int64 max_sequence = -1;
+        Int64 min_sequence = -1;
+        const int32_t mutations_version = readMutationsVersion(zookeeper, max_sequence, min_sequence);
         mutations.update(zookeeper, {});
         for (const auto & command : commands)
             if (command.isDropOrRename())
                 checkDropOrRenameCommandDoesntAffectInProgressMutations(command, getUnfinishedMutationCommands(), query_context);
 
-        auto current_metadata = getInMemoryMetadataPtr(query_context, false);
+        /// Not from the query cache: a round after a wait or a failed multi must see the structure, settings and comment the
+        /// table has now (the cache keeps the first snapshot of the query).
+        auto current_metadata = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
         ReplicatedMergeTreeTableMetadata future_metadata_in_zk(*this, current_metadata);
         if (astToString(future_metadata.sorting_key.definition_ast) != astToString(current_metadata->sorting_key.definition_ast))
             future_metadata_in_zk.sorting_key = astToString(extractKeyExpressionList(future_metadata.sorting_key.definition_ast));
@@ -460,16 +482,74 @@ void StorageSharedMergeTree::alter(const AlterCommands & commands, ContextPtr qu
             (*old_settings)[MergeTreeSetting::share_nested_offsets]);
         const bool have_mutation = !mutation_commands.empty();
 
+        /// As StorageMergeTree::alter (stateless fix plan item 21): an ALTER with a barrier (RENAME) waits for the last unfinished
+        /// mutation before it changes the structure, any other ALTER waits for an unfinished RENAME; otherwise an earlier data
+        /// mutation would run with the new structure and lose a renamed column. The alter lock is released while waiting (the
+        /// local application of a structure version takes it, and an earlier ALTER mutation needs that version to run).
+        const bool is_barrier = have_mutation && mutation_commands.containBarrierCommand();
+        if (!wait_cutoff)
+            wait_cutoff = mutations.getLastUnfinished(/*barrier_only=*/ !is_barrier);
+        if (auto to_wait = wait_cutoff ? mutations.getLastUnfinished(/*barrier_only=*/ !is_barrier, wait_cutoff) : std::nullopt)
+        {
+            Coordination::Stat keeper_metadata_stat;
+            zookeeper->get(fs::path(zookeeper_path) / "metadata", &keeper_metadata_stat);
+            if (keeper_metadata_stat.version != current_metadata->getMetadataVersion())
+                throw Exception(ErrorCodes::CANNOT_ASSIGN_ALTER,
+                    "Metadata on replica is not up to date with common metadata in Zookeeper. "
+                    "It means that this replica still not applied some of previous alters."
+                    " Probably too many alters executing concurrently (highly not recommended). You can retry this error");
+            if (is_barrier)
+                LOG_DEBUG(log, "Cannot change metadata with barrier alter query, will wait for mutation {}", *to_wait);
+            else
+                LOG_DEBUG(log, "Cannot change metadata while rename mutation {} is not finished, will wait for it", *to_wait);
+            table_lock_holder.unlock();
+            mutations.waitForMutation(zookeeper, *to_wait, 1, query_context, /*wait_for_another_mutation=*/ true);
+            LOG_DEBUG(log, "Mutation {} finished", *to_wait);
+            table_lock_holder = lockForAlter(query_settings[Setting::lock_acquire_timeout]);
+            assertWritableForAlter();
+            /// The current metadata, not the query cache: an ALTER that ran meanwhile (also one that changed only the settings
+            /// or the comment, which this ALTER would otherwise overwrite with the values read before the wait) is a conflict,
+            /// as a concurrent ALTER in RMT.
+            auto metadata_after_wait = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
+            auto settings_to_str = [](ASTPtr query) -> String { return query ? query->formatIgnoringRedundantParentheses() : ""; };
+            if (metadata_after_wait->getMetadataVersion() != entry_metadata_version
+                || metadata_after_wait->comment != current_metadata->comment
+                || settings_to_str(metadata_after_wait->settings_changes) != settings_to_str(current_metadata->settings_changes))
+                throw Exception(ErrorCodes::CANNOT_ASSIGN_ALTER,
+                    "The structure, the settings or the comment of table {} changed while the ALTER waited for mutation {}. You can retry this error",
+                    table_id.getNameForLogs(), *to_wait);
+            continue;
+        }
+
+        /// As R:7051-7080 (stateless fix plan item 5): the settings and the comment of a mixed ALTER are local (not replicated),
+        /// set here before the shared structure; applying a structure version later keeps them (getNewMetadata copies the local
+        /// metadata).
+        auto ast_to_str = [](ASTPtr query) -> String { return query ? query->formatIgnoringRedundantParentheses() : ""; };
+        const bool settings_are_changed = ast_to_str(current_metadata->settings_changes) != ast_to_str(future_metadata.settings_changes);
+        const bool comment_is_changed = current_metadata->comment != future_metadata.comment;
+        if (settings_are_changed || comment_is_changed)
+        {
+            StorageInMemoryMetadata metadata_copy = *current_metadata;
+            if (settings_are_changed)
+                metadata_copy.settings_changes = future_metadata.settings_changes;
+            if (comment_is_changed)
+                metadata_copy.setComment(future_metadata.comment);
+            checkMetadataDoesNotExceedMaxQuerySize(table_id, metadata_copy, query_context);
+            if (settings_are_changed)
+                changeSettings(metadata_copy.settings_changes, table_lock_holder);
+            if (comment_is_changed)
+                setInMemoryMetadata(metadata_copy);
+            DatabaseCatalog::instance().getDatabase(table_id.database_name)->alterTable(query_context, table_id, metadata_copy, /*validate_new_create_query=*/true);
+        }
+
         SharedMergeTreeMutationEntry entry;
         std::optional<MutationBlockNumbers> block_numbers;
-        int32_t mutations_version = 0;
-        Int64 max_sequence = -1;
         size_t mutation_path_idx = 0;
-        if (have_mutation)
+        if (!have_mutation)
+            ops.emplace_back(zkutil::makeCheckRequest(fs::path(zookeeper_path) / "mutations", mutations_version));
+        else
         {
             delayMutationOrThrowIfNeeded(&partial_shutdown_event, query_context);
-            Int64 min_sequence = -1;
-            mutations_version = readMutationsVersion(zookeeper, max_sequence, min_sequence);
             entry.alter_version = new_metadata_version;
             entry.source_replica = replica_name;
             entry.commands = std::move(mutation_commands);
@@ -563,6 +643,7 @@ void StorageSharedMergeTree::alter(const AlterCommands & commands, ContextPtr qu
     if (mutation_znode)
     {
         merge_selecting_task.trigger();
+        merge_worker.triggerFast();   /// Way B too (stateless fix plan section 22).
         if (alter_sync >= 1)
             mutations.waitForMutation(zookeeper, *mutation_znode, alter_sync, query_context);
     }

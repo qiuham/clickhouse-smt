@@ -1140,6 +1140,15 @@ public:
     /// Returns true if the storage supports backup/restore for specific partitions.
     bool supportsBackupPartition() const override { return true; }
 
+#if CLICKHOUSE_CLOUD
+    /// Loads a part selected by a distributed read plan that this replica does not have yet (make_distributed_plan:
+    /// a lagging replica resolves the coordinator's part names against its own snapshot, see ReadFromMergeTree.cpp).
+    /// Returns the loaded part, or nullptr when the part cannot be loaded (it is gone, or its record changed); the caller
+    /// then reports NO_SUCH_DATA_PART so the query is retried. The default loads nothing: every storage that is not a
+    /// SharedMergeTree replica. 【推断】 The hook name and its two call sites are not visible in the open-source Cloud build.
+    virtual DataPartPtr tryLoadMissingPartForDistributedRead(const String &) const { return nullptr; }
+#endif
+
     /// Moves partition to specified Disk
     void movePartitionToDisk(const ASTPtr & partition, const String & name, bool moving_part, ContextPtr context);
 
@@ -2136,8 +2145,10 @@ protected:
         PatchPartMetadata patch_metadata;
     };
 
-    /// Builds a pipeline that reads the updated rows and the metadata of the new patch part.
-    LightweightUpdateResult updateLightweightImpl(const MutationCommands & commands, ContextPtr query_context);
+    /// Builds a pipeline that reads the updated rows and the metadata of the new patch part. If requested, returns the
+    /// base-table structure version actually used by the interpreter (not the synthetic patch structure).
+    LightweightUpdateResult updateLightweightImpl(
+        const MutationCommands & commands, ContextPtr query_context, Int32 * base_metadata_version = nullptr);
 
     static MutableDataPartPtr asMutableDeletingPart(const DataPartPtr & part);
 

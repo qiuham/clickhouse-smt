@@ -7,6 +7,7 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/ProcessList.h>
 #include <Core/ServerSettings.h>
+#include <Common/AsyncLoader.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
@@ -68,17 +69,17 @@ class SharedMergeTreeMutations::Snapshot final : public MergeTreeData::Mutations
 {
 public:
     using ByVersion = std::map<String, std::map<Int64, SharedMergeTreeMutationEntryPtr>>;
+    using AlterByVersion = std::map<Int32, SharedMergeTreeMutationEntryPtr>;
 
     Snapshot() = default;
-    Snapshot(Params params_, MutationCounters counters_, ByVersion by_partition_, MergeTreeData::DataPartsVector patches_)
-        : MutationsSnapshotBase(std::move(params_), std::move(counters_), std::move(patches_)), by_partition(std::move(by_partition_)) {}
+    Snapshot(Params params_, MutationCounters counters_, ByVersion by_partition_, AlterByVersion alters_, MergeTreeData::DataPartsVector patches_)
+        : MutationsSnapshotBase(std::move(params_), std::move(counters_), std::move(patches_))
+        , by_partition(std::move(by_partition_))
+        , alter_mutations_by_version(std::move(alters_)) {}
 
     MutationCommands getOnFlyMutationCommandsForPart(const MergeTreeData::DataPartPtr & part) const override
     {
-        auto in_partition = by_partition.find(part->info.getOriginalPartitionId());
-        if (in_partition == by_partition.end())
-            return {};
-
+        const String & partition_id = part->info.getOriginalPartitionId();
         const Int64 part_data_version = part->info.getDataVersion();
         const Int64 part_metadata_version = part->getMetadataVersion();
         bool seen_all_data_mutations = (!hasDataMutations() && !hasAlterMutations()) || part->info.isPatch();
@@ -86,8 +87,33 @@ public:
         if (seen_all_data_mutations && seen_all_metadata_mutations)
             return {};
 
+        struct EntryToApply
+        {
+            SharedMergeTreeMutationEntryPtr entry;
+            Int64 mutation_version = 0;
+        };
+        std::vector<EntryToApply> entries;
+        for (const auto & [alter_version, entry] : alter_mutations_by_version)
+        {
+            if (alter_version > params.metadata_version)
+                continue;
+            Int64 mutation_version = 0;
+            if (auto it = entry->block_numbers.find(partition_id); it != entry->block_numbers.end())
+                mutation_version = it->second;
+            entries.push_back({entry, mutation_version});
+        }
+        if (auto in_partition = by_partition.find(partition_id); in_partition != by_partition.end())
+            for (const auto & [mutation_version, entry] : in_partition->second)
+                entries.push_back({entry, mutation_version});
+
+        /// Data mutations and ALTERs still execute in their global mutation order. Their znode names order them; an alter
+        /// version and a partition block number are different domains and must never be compared with each other.
+        std::ranges::sort(entries, [](const auto & left, const auto & right)
+        {
+            return left.entry->znode_name > right.entry->znode_name;
+        });
         MutationCommands result;
-        for (const auto & [mutation_version, entry] : in_partition->second | std::views::reverse)
+        for (const auto & [entry, mutation_version] : entries)
         {
             if (seen_all_data_mutations && seen_all_metadata_mutations)
                 break;
@@ -123,11 +149,14 @@ public:
         for (const auto & [_, mutations] : by_partition)
             for (const auto & [version, entry] : mutations)
                 addColumnsChangedOnFly(entry->commands, res);
+        for (const auto & [version, entry] : alter_mutations_by_version)
+            addColumnsChangedOnFly(entry->commands, res);
         return res;
     }
 
 private:
     ByVersion by_partition;
+    AlterByVersion alter_mutations_by_version;
 };
 
 SharedMergeTreeMutations::SharedMergeTreeMutations(StorageSharedMergeTree & storage_)
@@ -142,10 +171,16 @@ bool SharedMergeTreeMutations::hasEntries() const
     return !by_partition.empty();
 }
 
-MutationCounters SharedMergeTreeMutations::getCounters() const
+MutationCounters SharedMergeTreeMutations::getCounters(Int32 min_local_part_metadata_version) const
 {
     std::lock_guard lock(mutex);
-    return counters;
+    MutationCounters result = counters;
+    /// A finished ALTER still changes the reading of the parts of this replica older than it (as RMT counts by the parts of
+    /// its own queue, ReplicatedMergeTreeQueue.cpp:2568,2632).
+    for (const auto & status : finished_alters_for_counters)
+        if (status->entry->alter_version > min_local_part_metadata_version)
+            incrementMutationsCounters(result, status->entry->commands);
+    return result;
 }
 
 int64_t SharedMergeTreeMutations::getPartitionInstance(const String & partition_id) const
@@ -174,10 +209,17 @@ void SharedMergeTreeMutations::rebuildLocked()
 {
     by_partition.clear();
     by_partition_for_reads.clear();
+    alter_mutations_by_version.clear();
     counters = {};
+    finished_alters_for_counters.clear();
     for (const auto & [_, status] : by_znode)
     {
         const auto & entry = *status->entry;
+        /// Structure conversions are table-wide: a new partition (including a FORGET-ed and recreated one) still needs the
+        /// historical RENAME / DROP / type changes. Killed ALTERs stay here because KILL cancels their data stage, not the structure.
+        if (entry.isAlterMutation())
+            alter_mutations_by_version[entry.alter_version] = status;
+
         bool counted = false;
         for (const auto & [partition_id, version] : entry.block_numbers)
         {
@@ -187,16 +229,25 @@ void SharedMergeTreeMutations::rebuildLocked()
             if (instance != entry.partition_instances.end() && (current == partition_instances.end() || current->second != instance->second))
                 continue;
             if (!entry.is_killed)
-                by_partition[partition_id][version] = status;
-            if (!entry.is_killed || entry.isAlterMutation())
             {
-                by_partition_for_reads[partition_id][version] = status;
+                by_partition[partition_id][version] = status;
+                if (!entry.isAlterMutation())
+                    by_partition_for_reads[partition_id][version] = status;
                 counted = true;
             }
         }
-        /// The counters of the reads: entries that may still change parts or their reading.
-        if (counted && (!status->is_done || entry.isAlterMutation()))
-            incrementMutationsCounters(counters, entry.commands);
+        /// The counters: the unfinished entries that are not killed (as RMT). Every finished, not killed ALTER is retained for
+        /// getCounters(), even on an empty table or when its old partition instances are gone.
+        if (!entry.is_killed)
+        {
+            if (!status->is_done)
+            {
+                if (counted)
+                    incrementMutationsCounters(counters, entry.commands);
+            }
+            else if (entry.isAlterMutation())
+                finished_alters_for_counters.push_back(status);
+        }
     }
 }
 
@@ -253,6 +304,9 @@ void SharedMergeTreeMutations::updateImpl(const zkutil::ZooKeeperPtr & zookeeper
             if (auto it = old.find(names[i]); it != old.end() && it->second->node_version == stats[i].stat.version)
                 fresh[names[i]] = it->second;
     std::vector<SharedMergeTreeMutationEntryPtr> newly_killed;
+    /// The entries read again whose old status exists: the failure fields are copied under `mutex` below, as noteFailure()
+    /// writes them there into the status in `by_znode`.
+    std::vector<std::pair<String, StatusPtr>> read_again;
     for (size_t j = 0; j < to_read.size(); ++j)
     {
         if (values[j].error != Coordination::Error::ZOK)
@@ -271,13 +325,11 @@ void SharedMergeTreeMutations::updateImpl(const zkutil::ZooKeeperPtr & zookeeper
         status->node_version = values[j].stat.version;
         if (auto it = old.find(name); it != old.end())
         {
-            /// The same entry (a KILL changed it): what this replica knows about it stays.
+            /// The same entry (a KILL changed it): what this replica knows about it stays. `is_done` and `finish_time` are
+            /// written only by this function (serialized by update_mutex); the failure fields are copied under the lock below.
             status->is_done = it->second->is_done;
             status->finish_time = it->second->finish_time;
-            status->latest_failed_part = it->second->latest_failed_part;
-            status->latest_fail_time = it->second->latest_fail_time;
-            status->latest_fail_reason = it->second->latest_fail_reason;
-            status->latest_fail_error_code_name = it->second->latest_fail_error_code_name;
+            read_again.emplace_back(name, status);
             if (status->entry->is_killed && !it->second->entry->is_killed)
                 newly_killed.push_back(status->entry);
         }
@@ -313,6 +365,16 @@ void SharedMergeTreeMutations::updateImpl(const zkutil::ZooKeeperPtr & zookeeper
 
     {
         std::lock_guard lock(mutex);
+        for (const auto & [name, status] : read_again)
+        {
+            if (auto it = by_znode.find(name); it != by_znode.end())
+            {
+                status->latest_failed_part = it->second->latest_failed_part;
+                status->latest_fail_time = it->second->latest_fail_time;
+                status->latest_fail_reason = it->second->latest_fail_reason;
+                status->latest_fail_error_code_name = it->second->latest_fail_error_code_name;
+            }
+        }
         by_znode = std::move(fresh);
         partition_instances = std::move(instances);
         for (const auto & status : done_now)
@@ -321,9 +383,26 @@ void SharedMergeTreeMutations::updateImpl(const zkutil::ZooKeeperPtr & zookeeper
             status->finish_time = time(nullptr);
             LOG_INFO(log, "Mutation {} is done", status->entry->znode_name);
         }
+        /// A killed entry is finished here once no earlier entry is unfinished and no part mutation of it runs on this replica
+        /// (the official description of `system.mutations.is_killed`, StorageSystemMutations.cpp: "is_done may stay 0 for a long
+        /// time ... blocked by another long-running mutation"). [推断] of the exact condition. A waiting query still sees it as
+        /// killed (waitForMutation checks is_killed first).
+        bool earlier_unfinished = false;
+        for (const auto & [name, status] : by_znode)
+        {
+            if (status->is_done)
+                continue;
+            if (status->entry->is_killed && !earlier_unfinished && !hasPartInProgressLocked(*status->entry))
+            {
+                status->is_done = true;
+                status->finish_time = time(nullptr);
+                LOG_INFO(log, "Killed mutation {} is finished", name);
+                continue;
+            }
+            earlier_unfinished = true;
+        }
         rebuildLocked();
     }
-    changed.notify_all();
 
     /// An entry that just completed may advance the structure (ReplicatedMergeTreeAltersSequence: its data stage is done, the
     /// next metadata stage can be applied). The completion is detected here in whichever round update() runs (the parts updater
@@ -488,63 +567,53 @@ std::optional<SharedMergeTreeMutations::CommandsToApply> SharedMergeTreeMutation
 
 MergeTreeData::MutationsSnapshotPtr SharedMergeTreeMutations::getSnapshot(const MergeTreeData::IMutationsSnapshot::Params & params) const
 {
-    /// As ReplicatedMergeTreeQueue::getMutationsSnapshot (design 5.7): the data and alter mutations, plus the patch parts when
-    /// the read applies patches on the fly (design 5.9).
+    /// As ReplicatedMergeTreeQueue::getMutationsSnapshot, except ALTER conversions are table-wide (F9): a partition created
+    /// after an ALTER still reads old parts through that ALTER, independently of the entry's original block numbers.
     MutationCounters snapshot_counters;
     Snapshot::ByVersion snapshot;
+    Snapshot::AlterByVersion alter_snapshot;
     MergeTreeData::DataPartsVector patches;
     if (params.need_patch_parts)
         patches = storage.getPatchPartsVectorForInternalUsage();
     std::lock_guard lock(mutex);
     if (!params.need_data_mutations && !params.need_alter_mutations && params.min_part_metadata_version >= params.metadata_version)
-        return std::make_shared<Snapshot>(params, std::move(snapshot_counters), std::move(snapshot), std::move(patches));
+        return std::make_shared<Snapshot>(params, std::move(snapshot_counters), std::move(snapshot), std::move(alter_snapshot), std::move(patches));
+
+    for (const auto & [alter_version, status] : alter_mutations_by_version | std::views::reverse)
+    {
+        if (alter_version > params.metadata_version)
+            continue;
+        if (alter_version <= params.min_part_metadata_version)
+            break;
+        const auto & entry = status->entry;
+        if (MergeTreeData::IMutationsSnapshot::needIncludeMutationToSnapshot(params, entry->commands))
+        {
+            alter_snapshot.emplace(alter_version, entry);
+            incrementMutationsCounters(snapshot_counters, entry->commands);
+        }
+    }
 
     for (const auto & [partition_id, mutations] : by_partition_for_reads)
     {
         const Int64 min_part_data_version = MergeTreeData::IMutationsSnapshot::getMinPartDataVersionForPartition(params, partition_id);
         const Int64 max_mutation_version_to_include = MergeTreeData::IMutationsSnapshot::getMaxMutationVersionForPartition(params, partition_id);
-        bool seen_all_data_mutations = !params.need_data_mutations && !params.need_alter_mutations;
-        bool seen_all_metadata_mutations = params.min_part_metadata_version >= params.metadata_version;
-
         auto & partition_snapshot = snapshot[partition_id];
         for (const auto & [mutation_version, status] : mutations | std::views::reverse)
         {
-            if (seen_all_data_mutations && seen_all_metadata_mutations)
-                break;
             if (mutation_version > max_mutation_version_to_include)
                 continue;
+            if (mutation_version <= min_part_data_version)
+                break;
             const auto & entry = status->entry;
-            if (entry->alter_version != -1)
+            if (MergeTreeData::IMutationsSnapshot::needIncludeMutationToSnapshot(params, entry->commands))
             {
-                if (seen_all_metadata_mutations || entry->alter_version > params.metadata_version)
-                    continue;
-                if (entry->alter_version > params.min_part_metadata_version)
-                {
-                    if (MergeTreeData::IMutationsSnapshot::needIncludeMutationToSnapshot(params, entry->commands))
-                    {
-                        partition_snapshot.emplace(mutation_version, entry);
-                        incrementMutationsCounters(snapshot_counters, entry->commands);
-                    }
-                }
-                else
-                    seen_all_metadata_mutations = true;
-            }
-            else if (!seen_all_data_mutations && !entry->is_killed)
-            {
-                if (mutation_version > min_part_data_version)
-                {
-                    if (MergeTreeData::IMutationsSnapshot::needIncludeMutationToSnapshot(params, entry->commands))
-                    {
-                        partition_snapshot.emplace(mutation_version, entry);
-                        incrementMutationsCounters(snapshot_counters, entry->commands);
-                    }
-                }
-                else
-                    seen_all_data_mutations = true;
+                partition_snapshot.emplace(mutation_version, entry);
+                incrementMutationsCounters(snapshot_counters, entry->commands);
             }
         }
     }
-    return std::make_shared<Snapshot>(params, std::move(snapshot_counters), std::move(snapshot), std::move(patches));
+    return std::make_shared<Snapshot>(
+        params, std::move(snapshot_counters), std::move(snapshot), std::move(alter_snapshot), std::move(patches));
 }
 
 std::map<String, MutationCommands> SharedMergeTreeMutations::getUnfinishedCommands() const
@@ -555,6 +624,15 @@ std::map<String, MutationCommands> SharedMergeTreeMutations::getUnfinishedComman
         if (!status->is_done && !status->entry->is_killed)
             result[name] = status->entry->commands;
     return result;
+}
+
+std::optional<String> SharedMergeTreeMutations::getLastUnfinished(bool barrier_only, const std::optional<String> & cutoff) const
+{
+    std::lock_guard lock(mutex);
+    for (const auto & [name, status] : std::views::reverse(by_znode))
+        if ((!cutoff || name <= *cutoff) && !status->is_done && !status->entry->is_killed && (!barrier_only || status->entry->commands.containBarrierCommand()))
+            return name;
+    return std::nullopt;
 }
 
 std::vector<MergeTreeMutationStatus> SharedMergeTreeMutations::getStatus() const
@@ -568,8 +646,12 @@ std::vector<MergeTreeMutationStatus> SharedMergeTreeMutations::getStatus() const
     {
         const auto & entry = *status->entry;
         Names parts_to_do;
+        Names parts_in_progress_names;
         if (!status->is_done && !entry.is_killed)
         {
+            for (const auto & [_, in_progress] : parts_in_progress)
+                if (isPartInProgressOf(in_progress, entry))
+                    parts_in_progress_names.push_back(in_progress.source_part);
             for (const auto & part : parts)
             {
                 auto it = entry.block_numbers.find(part->info.getPartitionId());
@@ -591,6 +673,7 @@ std::vector<MergeTreeMutationStatus> SharedMergeTreeMutations::getStatus() const
             res.finish_time = status->finish_time;
             res.block_numbers = entry.block_numbers;
             res.parts_to_do_names = parts_to_do;
+            res.parts_in_progress_names = parts_in_progress_names;
             res.is_done = status->is_done;
             res.latest_failed_part = status->latest_failed_part;
             res.latest_fail_time = status->latest_fail_time;
@@ -601,6 +684,48 @@ std::vector<MergeTreeMutationStatus> SharedMergeTreeMutations::getStatus() const
         }
     }
     return result;
+}
+
+bool SharedMergeTreeMutations::isPartInProgressOf(const PartInProgress & in_progress, const SharedMergeTreeMutationEntry & entry)
+{
+    /// As ReplicatedMergeTreeQueue::addPartInProgressToMutations: source data version < block number <= result version.
+    auto it = entry.block_numbers.find(in_progress.partition_id);
+    if (it == entry.block_numbers.end() || in_progress.source_data_version >= it->second
+        || it->second > in_progress.result_mutation_version)
+        return false;
+    /// The same instance of the partition as the entry (as parts_to_do in getStatus; agy code review M1).
+    auto instance = entry.partition_instances.find(in_progress.partition_id);
+    return instance == entry.partition_instances.end() || instance->second == in_progress.partition_instance;
+}
+
+bool SharedMergeTreeMutations::hasPartInProgressLocked(const SharedMergeTreeMutationEntry & entry) const
+{
+    return std::ranges::any_of(parts_in_progress, [&](const auto & in_progress) { return isPartInProgressOf(in_progress.second, entry); });
+}
+
+UInt64 SharedMergeTreeMutations::addPartInProgress(
+    const String & partition_id, const String & source_part, Int64 source_data_version, Int64 result_mutation_version,
+    int64_t partition_instance, const Strings & entry_ids)
+{
+    std::lock_guard lock(mutex);
+    /// Under the same lock as the finishing of killed entries (updateImpl): an entry killed or finished after the task took its
+    /// commands is not worked on (its finishing did not wait for this part, and a cancel did not find the task yet).
+    for (const auto & id : entry_ids)
+    {
+        auto it = by_znode.find(id);
+        if (it == by_znode.end() || it->second->is_done || it->second->entry->is_killed)
+            throw Exception(ErrorCodes::ABORTED, "Mutation {} of part {} is not needed any more (killed, finished or truncated)",
+                id, source_part);
+    }
+    const UInt64 id = ++next_part_in_progress_id;
+    parts_in_progress.emplace(id, PartInProgress{partition_id, source_part, source_data_version, result_mutation_version, partition_instance});
+    return id;
+}
+
+void SharedMergeTreeMutations::removePartInProgress(UInt64 id) noexcept
+{
+    std::lock_guard lock(mutex);
+    parts_in_progress.erase(id);
 }
 
 void SharedMergeTreeMutations::noteFailure(const Strings & ids, const String & part_name, int code, const String & reason)
@@ -620,17 +745,20 @@ void SharedMergeTreeMutations::noteFailure(const Strings & ids, const String & p
 
 void SharedMergeTreeMutations::checkWaitInterrupted(const ContextPtr & query_context) const
 {
-    if (storage.shutdown_called || storage.partial_shutdown_event.tryWait(0))
+    /// shutdown_prepared_called: DETACH stops the table before shutdown_called is set (stateless fix plan item 21).
+    if (storage.shutdown_called || storage.shutdown_prepared_called || storage.partial_shutdown_event.tryWait(0))
         throw Exception(ErrorCodes::ABORTED, "The table is shut down while waiting");
     if (query_context)
         if (auto element = query_context->getProcessListElementSafe())
             element->checkTimeLimit();
 }
 
-void SharedMergeTreeMutations::waitForMutation(const zkutil::ZooKeeperPtr & zookeeper, const String & znode_name, UInt64 sync_level, ContextPtr query_context)
+void SharedMergeTreeMutations::waitForMutation(
+    const zkutil::ZooKeeperPtr & zookeeper, const String & znode_name, UInt64 sync_level, ContextPtr query_context, bool wait_for_another_mutation)
 {
-    /// Before the wait: the official pause point (StorageMergeTree.cpp:1185).
-    FailPointInjection::pauseFailPoint(FailPoints::storage_shared_merge_tree_mutate_pause_before_wait);
+    /// Before the wait of mutate(): the official pause point (StorageMergeTree.cpp:1185, only in StorageMergeTree::mutate).
+    if (!wait_for_another_mutation)
+        FailPointInjection::pauseFailPoint(FailPoints::storage_shared_merge_tree_mutate_pause_before_wait);
     SharedMergeTreeMutationEntry entry_copy;
     bool have_entry = false;
     while (true)
@@ -643,17 +771,25 @@ void SharedMergeTreeMutations::waitForMutation(const zkutil::ZooKeeperPtr & zook
             if (it == by_znode.end())
                 break;   /// Truncated: it was finished.
             const auto & status = *it->second;
+            /// Killed first: a killed entry is also marked done once it is finished (updateImpl), which is not a success.
             if (status.entry->is_killed)
+            {
+                /// An ALTER waiting for an earlier mutation goes on (StorageMergeTree: a killed mutation leaves the list).
+                if (wait_for_another_mutation)
+                    return;
                 throw Exception(ErrorCodes::UNFINISHED, "Mutation {} was killed", znode_name);
-            if (!status.latest_fail_reason.empty())
-                throw Exception(ErrorCodes::UNFINISHED, "Exception happened during execution of mutation '{}' with part '{}' reason: '{}'",
-                    znode_name, status.latest_failed_part, status.latest_fail_reason);
+            }
+            /// Done before the failure: a failure noted here earlier stays in `latest_fail_reason` after the entry is done
+            /// (stateless fix plan item 21).
             if (status.is_done)
             {
                 entry_copy = *status.entry;
                 have_entry = true;
                 break;
             }
+            if (!status.latest_fail_reason.empty())
+                throw Exception(ErrorCodes::UNFINISHED, "Exception happened during execution of mutation '{}' with part '{}' reason: '{}'",
+                    znode_name, status.latest_failed_part, status.latest_fail_reason);
         }
         sleepForMilliseconds(WAIT_POLL_MS);
     }
@@ -744,25 +880,59 @@ void SharedMergeTreeMutations::truncate(const zkutil::ZooKeeperPtr & zookeeper)
     /// The completion of this round, read again now.
     update(zookeeper, {});
 
-    std::vector<StatusPtr> entries;
+    /// Only a continuous prefix of finished (done or killed) entries, decided under `mutex` (updateImpl writes `is_done` of
+    /// the shared status objects under it); only the immutable entries and their node versions are taken out.
+    struct Candidate
+    {
+        SharedMergeTreeMutationEntryPtr entry;
+        int32_t node_version = 0;
+    };
+    std::vector<Candidate> entries;
     {
         std::lock_guard lock(mutex);
         for (const auto & [_, status] : by_znode)
-            entries.push_back(status);
+        {
+            if (!status->is_done && !status->entry->is_killed)
+                break;
+            entries.push_back({status->entry, status->node_version});
+        }
     }
-    /// Only a continuous prefix of finished (done or killed) entries.
-    size_t prefix = 0;
-    while (prefix < entries.size() && (entries[prefix]->is_done || entries[prefix]->entry->is_killed))
-        ++prefix;
-    if (prefix <= to_keep)
+    if (entries.size() <= to_keep)
         return;
-    const size_t to_remove = prefix - to_keep;
+    const size_t to_remove = entries.size() - to_keep;
 
-    /// What still holds an ALTER entry: an active or outdated part older than its structure version, an active replica
-    /// behind it, an intention that may still apply it.
-    /// Read directly from Keeper (design 5.7: the local view is only a candidate), in pages of `keeper_multiread_batch_size`.
+    /// Read every registered replica first, including offline ones, then parts and outdated parts. If an INSERT publishes
+    /// between the replica read and the parts read, its per-replica CheckStat proves that its old-structure part is safe to
+    /// see here; if the replica advances instead, this round's minimum keeps the ALTER entry.
+    Int32 min_replica_metadata_version = std::numeric_limits<Int32>::max();
+    int32_t replicas_version = 0;
+    {
+        const fs::path replicas_path = fs::path(storage.zookeeper_path) / "replicas";
+        auto replicas = storage.replica_set.get(zookeeper, /*fresh=*/ true);
+        replicas_version = replicas->replicas_version;
+        Strings paths;
+        for (const auto & replica : replicas->replicas)
+            paths.push_back(replicas_path / replica.name / "metadata_version");
+        auto values = zookeeper->tryGet(paths);
+        for (size_t i = 0; i < values.size(); ++i)
+        {
+            if (values[i].error == Coordination::Error::ZOK)
+                min_replica_metadata_version = std::min(min_replica_metadata_version, parse<Int32>(values[i].data));
+            else if (Coordination::isHardwareError(values[i].error))
+                throw zkutil::KeeperException::fromPath(values[i].error, paths[i]);
+            else if (values[i].error == Coordination::Error::ZNONODE)
+                min_replica_metadata_version = -1;   /// Missing is not caught up: conservatively hold every ALTER entry.
+        }
+    }
+
+    /// What still holds an ALTER entry: an active or outdated part older than its structure version, or an intention that may
+    /// still apply it. Read directly from Keeper in pages of `keeper_multiread_batch_size`.
     Int32 min_part_metadata_version = std::numeric_limits<Int32>::max();
     bool intention_of_mutation = false;
+    /// A record or an intention listed but gone before it was read: a merge may have just replaced it by a result whose
+    /// `outdated_parts` batch is already cleaned up, so the minimum version of this round is not proven. No ALTER entry is
+    /// removed in this round (merges and data mutations do not check `metadata` at their commit), a later round reads again.
+    bool parts_changing = false;
     {
         const fs::path parts_path = fs::path(storage.zookeeper_path) / "parts";
         size_t page = storage.getContext()->getServerSettings()[ServerSetting::keeper_multiread_batch_size];
@@ -772,7 +942,10 @@ void SharedMergeTreeMutations::truncate(const zkutil::ZooKeeperPtr & zookeeper)
             Strings names;
             auto children_code = zookeeper->tryGetChildren(parts_path / partition_id, names);
             if (children_code == Coordination::Error::ZNONODE)
-                continue;   /// The partition is gone.
+            {
+                parts_changing = true;   /// The partition is gone meanwhile (FORGET PARTITION): read again next round.
+                continue;
+            }
             if (children_code != Coordination::Error::ZOK)
                 throw zkutil::KeeperException::fromPath(children_code, parts_path / partition_id);
             for (const auto & name : names)
@@ -793,7 +966,10 @@ void SharedMergeTreeMutations::truncate(const zkutil::ZooKeeperPtr & zookeeper)
             for (size_t i = 0; i < paths.size(); ++i)
             {
                 if (values[i].error == Coordination::Error::ZNONODE)
-                    continue;   /// Gone meanwhile.
+                {
+                    parts_changing = true;   /// Gone meanwhile.
+                    continue;
+                }
                 if (values[i].error != Coordination::Error::ZOK)
                     throw zkutil::KeeperException::fromPath(values[i].error, paths[i]);
                 if (MergeMutateIntention::isIntention(fs::path(paths[i]).filename()))
@@ -823,45 +999,219 @@ void SharedMergeTreeMutations::truncate(const zkutil::ZooKeeperPtr & zookeeper)
             min_part_metadata_version = std::min(min_part_metadata_version, batch.min_metadata_version.value_or(-1));
         }
     }
-    Int32 min_replica_metadata_version = std::numeric_limits<Int32>::max();
-    {
-        const fs::path replicas_path = fs::path(storage.zookeeper_path) / "replicas";
-        auto replicas = storage.replica_set.get(zookeeper, /*fresh=*/ true);
-        Strings paths;
-        for (const auto & replica : replicas->replicas)
-            if (replica.active)
-                paths.push_back(replicas_path / replica.name / "metadata_version");
-        auto values = zookeeper->tryGet(paths);
-        for (size_t i = 0; i < values.size(); ++i)
-        {
-            if (values[i].error == Coordination::Error::ZOK)
-                min_replica_metadata_version = std::min(min_replica_metadata_version, parse<Int32>(values[i].data));
-            else if (Coordination::isHardwareError(values[i].error))
-                throw zkutil::KeeperException::fromPath(values[i].error, paths[i]);
-            else if (values[i].error == Coordination::Error::ZNONODE)
-                min_replica_metadata_version = -1;   /// The replica is being dropped: conservatively hold every ALTER entry.
-        }
-    }
-
     Coordination::Requests ops;
     for (size_t i = 0; i < to_remove; ++i)
     {
-        const auto & entry = *entries[i]->entry;
-        if (entry.isAlterMutation() && (entry.alter_version > min_part_metadata_version || entry.alter_version > min_replica_metadata_version))
-            break;   /// Still needed for reads (the prefix stops here).
+        const auto & entry = *entries[i].entry;
+        if (entry.isAlterMutation()
+            && (parts_changing || entry.alter_version > min_part_metadata_version || entry.alter_version > min_replica_metadata_version))
+            break;   /// Still needed for reads, or not proven in this round (the prefix stops here).
         const String entry_path = fs::path(mutationsPath(storage)) / entry.znode_name;
-        ops.emplace_back(zkutil::makeCheckRequest(entry_path, entries[i]->node_version));
-        ops.emplace_back(zkutil::makeRemoveRequest(entry_path, entries[i]->node_version));
+        ops.emplace_back(zkutil::makeCheckRequest(entry_path, entries[i].node_version));
+        ops.emplace_back(zkutil::makeRemoveRequest(entry_path, entries[i].node_version));
     }
     if (ops.empty())
         return;
+    const size_t remove_count = ops.size() / 2;
+    /// A replica registered during the scans was not included in the minimum above: retry the whole round instead.
+    ops.emplace_back(zkutil::makeCheckRequest(fs::path(storage.zookeeper_path) / "replicas", replicas_version));
     ops.emplace_back(zkutil::makeSetRequest(mutationsPath(storage), "", -1));
     Coordination::Responses responses;
     auto code = zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
     if (code == Coordination::Error::ZOK)
-        LOG_INFO(log, "Removed {} finished mutations", (ops.size() - 1) / 2);
+        LOG_INFO(log, "Removed {} finished mutations", remove_count);
     else
         LOG_DEBUG(log, "Cannot remove finished mutations now ({}): a later round", code);
+}
+
+SharedMergeTreeStartupResult SharedMergeTreeMutations::restoreMetadataVersionAfterRestart(
+    const zkutil::ZooKeeperPtr & zookeeper, const StorageMetadataPtr & metadata_snapshot, Int32 replica_version,
+    const Coordination::Stat & replica_stat, const Coordination::Stat & version_stat, bool allow_structure_replace)
+{
+    chassert(replica_version >= 0);
+    std::lock_guard apply_lock(apply_structure_mutex);
+    update(zookeeper, {});
+
+    /// Read the public pair as in applyStructure, but bounded: a constantly changing table goes through the normal restart
+    /// backoff instead of holding the restart mutex forever.
+    String latest_metadata_str;
+    String latest_columns_str;
+    Coordination::Stat keeper_metadata_stat;
+    bool consistent = false;
+    for (size_t attempt = 0; attempt < 100; ++attempt)
+    {
+        latest_metadata_str = zookeeper->get(fs::path(storage.zookeeper_path) / "metadata", &keeper_metadata_stat);
+        latest_columns_str = zookeeper->get(fs::path(storage.zookeeper_path) / "columns");
+        Coordination::Stat after;
+        zookeeper->exists(fs::path(storage.zookeeper_path) / "metadata", &after);
+        if (after.czxid == keeper_metadata_stat.czxid && after.version == keeper_metadata_stat.version)
+        {
+            consistent = true;
+            break;
+        }
+    }
+    if (!consistent)
+        throw Exception(ErrorCodes::ABORTED, "The table structure kept changing while the replica was being restored");
+    const Int32 keeper_version = keeper_metadata_stat.version;
+
+    if (replica_version >= keeper_version)
+    {
+        /// No crash window to repair. Keep the existing strict compatibility check and initialize the in-session publication
+        /// marker too, so the first applyStructure does not issue a redundant same-value Set.
+        const Int32 metadata_version = storage.checkTableStructure(zookeeper, metadata_snapshot, /*strict=*/ true);
+        storage.setInMemoryMetadata(metadata_snapshot->withMetadataVersion(metadata_version));
+        published_replica_metadata_version.store(metadata_version, std::memory_order_relaxed);
+        return SharedMergeTreeStartupResult::Started;
+    }
+
+    struct AlterSnapshot
+    {
+        SharedMergeTreeMutationEntryPtr entry;
+        bool is_done = false;
+    };
+    std::vector<AlterSnapshot> alters;
+    bool earlier_unfinished = false;
+    {
+        std::lock_guard lock(mutex);
+        for (const auto & [_, status] : by_znode)
+        {
+            if (!status->entry->isAlterMutation())
+                continue;
+            alters.push_back({status->entry, status->is_done});
+            if (status->entry->alter_version <= replica_version && !status->is_done && !status->entry->is_killed)
+                earlier_unfinished = true;
+        }
+    }
+    std::ranges::sort(alters, [](const auto & left, const auto & right)
+    {
+        return left.entry->alter_version < right.entry->alter_version;
+    });
+
+    auto resolved = [&](Int32 version, const String & metadata_str, const String & columns_str)
+    {
+        LOG_INFO(log, "Resolved the local structure after restart to version {} (replica node {}, Keeper {})",
+            version, replica_version, keeper_version);
+        storage.setInMemoryMetadata(metadata_snapshot->withMetadataVersion(version));
+        if (version > replica_version)
+            publishReplicaMetadataVersion(
+                zookeeper, version, metadata_str, columns_str, replica_stat.czxid, &version_stat);
+        else
+            published_replica_metadata_version.store(version, std::memory_order_relaxed);
+        return SharedMergeTreeStartupResult::Started;
+    };
+
+    auto replace_with_target = [&](Int32 target_version, const String & target_metadata, const String & target_columns)
+    {
+        /// Only a replacement waits for the database. A matched local structure never depends on the database startup tasks.
+        if (!allow_structure_replace)
+            return SharedMergeTreeStartupResult::WaitDatabaseStartup;
+        auto database = storage.getDatabaseStartupState();
+        if (!database.status || database.status == LoadStatus::FAILED || database.status == LoadStatus::CANCELED)
+        {
+            LOG_WARNING(log, "Cannot replace the local structure with version {}: database is missing, stopped, failed or unsupported",
+                target_version);
+            return SharedMergeTreeStartupResult::Failed;
+        }
+        if (database.status == LoadStatus::PENDING)
+            return SharedMergeTreeStartupResult::WaitDatabaseStartup;
+        if (storage.shutdown_called || storage.shutdown_prepared_called || storage.partial_shutdown_event.tryWait(0))
+            return SharedMergeTreeStartupResult::Failed;
+
+        /// The first status is not a lifetime lock: recheck the same registered object immediately before alterTable may write .sql.
+        auto current_database = storage.getDatabaseStartupState();
+        if (current_database.database != database.database)
+        {
+            LOG_WARNING(log, "The database object changed before restoring structure version {}", target_version);
+            return SharedMergeTreeStartupResult::Failed;
+        }
+        if (current_database.status == LoadStatus::PENDING)
+            return SharedMergeTreeStartupResult::WaitDatabaseStartup;
+        if (current_database.status != LoadStatus::OK)
+            return SharedMergeTreeStartupResult::Failed;
+
+        LOG_INFO(log, "Replacing the unproven local structure with reachable version {} (replica node {}, Keeper {})",
+            target_version, replica_version, keeper_version);
+        applyStructureVersion(zookeeper, target_version, target_metadata, target_columns,
+            /*allow_equal_version=*/ true, replica_stat.czxid, &version_stat);
+        auto current = storage.getInMemoryMetadataPtr(storage.getContext(), true);
+        if (current->getMetadataVersion() != target_version)
+        {
+            LOG_WARNING(log, "The local structure version {} differs from restoration target {}; retry without publishing the old node",
+                current->getMetadataVersion(), target_version);
+            return SharedMergeTreeStartupResult::Failed;
+        }
+        return SharedMergeTreeStartupResult::Started;
+    };
+
+    if (earlier_unfinished)
+    {
+        /// An unfinished ALTER at L proves which structure may be present locally. If the local layout does not match it,
+        /// repair to that same version (allow_equal_version), rather than guessing L or waiting for H.
+        const AlterSnapshot * at_replica_version = nullptr;
+        for (const auto & status : alters)
+            if (status.entry->alter_version == replica_version && !status.entry->metadata_str.empty())
+            {
+                at_replica_version = &status;
+                break;
+            }
+        if (!at_replica_version
+            || storage.tableStructureMatches(metadata_snapshot, at_replica_version->entry->metadata_str, at_replica_version->entry->columns_str))
+            return resolved(replica_version, {}, {});
+
+        const auto & target = *at_replica_version->entry;
+        return replace_with_target(replica_version, target.metadata_str, target.columns_str);
+    }
+
+    Int32 restored_version = replica_version;
+    String restored_metadata_str;
+    String restored_columns_str;
+    bool matched = false;
+    bool stopped_at_unfinished = false;
+    for (const auto & status : alters)
+    {
+        const auto & entry = *status.entry;
+        if (entry.alter_version <= replica_version)
+            continue;
+        if (entry.alter_version > keeper_version)
+            break;
+        if (!entry.metadata_str.empty()
+            && storage.tableStructureMatches(metadata_snapshot, entry.metadata_str, entry.columns_str))
+        {
+            restored_version = entry.alter_version;
+            restored_metadata_str = entry.metadata_str;
+            restored_columns_str = entry.columns_str;
+            matched = true;
+            break;
+        }
+        if (!status.is_done && !entry.is_killed)
+        {
+            stopped_at_unfinished = true;
+            restored_version = entry.alter_version;
+            restored_metadata_str = entry.metadata_str;
+            restored_columns_str = entry.columns_str;
+            break;
+        }
+    }
+    if (matched)
+        return resolved(restored_version, restored_metadata_str, restored_columns_str);
+
+    /// An unrecorded pure-structure intermediate version matches neither an entry nor latest. Advance to a reachable target:
+    /// the first unfinished ALTER itself, or the latest public pair when no such ALTER blocks it. Never mark the old node value.
+    if (!stopped_at_unfinished
+        && storage.tableStructureMatches(metadata_snapshot, latest_metadata_str, latest_columns_str))
+        return resolved(keeper_version, latest_metadata_str, latest_columns_str);
+    if (!stopped_at_unfinished)
+    {
+        restored_version = keeper_version;
+        restored_metadata_str = latest_metadata_str;
+        restored_columns_str = latest_columns_str;
+    }
+    if (restored_metadata_str.empty())
+    {
+        LOG_WARNING(log, "Cannot restore the local structure at version {}: its ALTER history is missing", restored_version);
+        return SharedMergeTreeStartupResult::Failed;
+    }
+    return replace_with_target(restored_version, restored_metadata_str, restored_columns_str);
 }
 
 void SharedMergeTreeMutations::applyStructure(const zkutil::ZooKeeperPtr & zookeeper)
@@ -941,7 +1291,8 @@ void SharedMergeTreeMutations::applyStructure(const zkutil::ZooKeeperPtr & zooke
 }
 
 void SharedMergeTreeMutations::applyStructureVersion(
-    const zkutil::ZooKeeperPtr & zookeeper, Int32 version, const String & metadata_str, const String & columns_str)
+    const zkutil::ZooKeeperPtr & zookeeper, Int32 version, const String & metadata_str, const String & columns_str,
+    bool allow_equal_version, int64_t expected_replica_czxid, const Coordination::Stat * expected_version_stat)
 {
     /// As StorageReplicatedMergeTree::executeMetadataAlter: the structure is built and checked in memory, replaced locally at
     /// once, and only then `replicas/<r>/metadata_version` (and the per-replica copies, if the table has them) is set.
@@ -959,7 +1310,8 @@ void SharedMergeTreeMutations::applyStructureVersion(
         /// The local structure is re-read after the alter lock (agy M2): another thread may have applied this version (or a
         /// newer one) while this thread waited for the lock, and applying the older diff again would roll the table back.
         auto current_metadata = storage.getInMemoryMetadataPtr(storage.getContext(), true);
-        if (current_metadata->getMetadataVersion() >= version)
+        if (current_metadata->getMetadataVersion() > version
+            || (current_metadata->getMetadataVersion() == version && !allow_equal_version))
         {
             LOG_INFO(log, "The structure of version {} is already applied (local version {})", version, current_metadata->getMetadataVersion());
             return;
@@ -975,16 +1327,23 @@ void SharedMergeTreeMutations::applyStructureVersion(
         storage.resetSerializationHints(parts_lock);
     }
 
-    publishReplicaMetadataVersion(zookeeper, version, metadata_str, columns_str);
-    changed.notify_all();
+    const int64_t replica_czxid = expected_replica_czxid >= 0 ? expected_replica_czxid : storage.replica_czxid;
+    publishReplicaMetadataVersion(zookeeper, version, metadata_str, columns_str, replica_czxid, expected_version_stat);
     LOG_INFO(log, "Applied the structure of version {}", version);
 }
 
 void SharedMergeTreeMutations::publishReplicaMetadataVersion(
-    const zkutil::ZooKeeperPtr & zookeeper, Int32 version, const String & metadata_str, const String & columns_str)
+    const zkutil::ZooKeeperPtr & zookeeper, Int32 version, const String & metadata_str, const String & columns_str,
+    int64_t expected_replica_czxid, const Coordination::Stat * expected_version_stat)
 {
     const fs::path replica_path = storage.replica_path;
-    Coordination::Requests ops{zkutil::makeSetRequest(replica_path / "metadata_version", std::to_string(version), -1)};
+    Coordination::Requests ops;
+    if (expected_replica_czxid >= 0)
+        ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(replica_path, -1, expected_replica_czxid));
+    if (expected_version_stat)
+        ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(
+            replica_path / "metadata_version", expected_version_stat->version, expected_version_stat->czxid));
+    ops.emplace_back(zkutil::makeSetRequest(replica_path / "metadata_version", std::to_string(version), -1));
     if (zookeeper->exists(replica_path / "metadata"))
     {
         ops.emplace_back(zkutil::makeSetRequest(replica_path / "metadata", metadata_str, -1));
@@ -1029,19 +1388,6 @@ Int64 SharedMergeTreeMutations::MergeState::getNextMutationVersion(const String 
     if (it == in_partition->second.end())
         return 0;
     return it->first;
-}
-
-MutationCommands SharedMergeTreeMutations::getAlterCommands(Int32 from_version, Int32 to_version) const
-{
-    std::lock_guard lock(mutex);
-    std::map<Int32, SharedMergeTreeMutationEntryPtr> alters;
-    for (const auto & [_, status] : by_znode)
-        if (status->entry->isAlterMutation() && status->entry->alter_version > from_version && status->entry->alter_version <= to_version)
-            alters[status->entry->alter_version] = status->entry;
-    MutationCommands commands;
-    for (const auto & [_, entry] : alters)
-        commands.insert(commands.end(), entry->commands.begin(), entry->commands.end());
-    return commands;
 }
 
 }

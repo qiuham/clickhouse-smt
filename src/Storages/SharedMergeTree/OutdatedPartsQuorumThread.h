@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
+#include <Storages/MergeTree/ReplicatedMergeTreeCleanupThread.h>
 #include <Core/Types.h>
 #include <Common/ActionBlocker.h>
 #include <Common/Logger.h>
@@ -112,6 +113,9 @@ private:
         int64_t host_mzxid = 0;
     };
     std::map<String, Inactivity> inactive_replicas;
+    /// The cache of ReplicatedMergeTreeCleanupThread::clearOldBlocks for `deduplication_hashes`; used by the task only, cleared
+    /// when this replica is not a parts update leader and after stop().
+    ReplicatedMergeTreeCleanupThread::NodeCTimeAndVersionCache cached_stats_for_deduplication_hashes;
 };
 
 }

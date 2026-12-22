@@ -44,12 +44,19 @@ public:
     void consume(Chunk & chunk) override;
     void onFinish() override;
 
+    /// Closes and removes the memo buckets older than `remove_timeout_seconds` (design 5.3, setting
+    /// `shared_merge_tree_memo_ids_remove_timeout_seconds`), with Keeper time only. Returns the number of removed buckets.
+    /// The memo protocol belongs to the writer, as ReplicatedMergeTreeCleanupThread::clearOldBlocks to the deduplication.
+    static size_t clearOldMemoIds(
+        const zkutil::ZooKeeperPtr & zookeeper, const String & zookeeper_path, Int64 remove_timeout_seconds, size_t read_batch_size,
+        LoggerPtr log);
+
 private:
     struct PartToCommit
     {
         /// The input of the part, never given to the writer itself (see writePart()).
         BlockWithPartition block_with_partition;
-        /// The structure the input and the part have (it changes when the part is written again after an ALTER).
+        /// The structure the input and the part have.
         StorageMetadataPtr metadata;
         DeduplicationInfo::Ptr deduplication_info;
         MergeTreeTemporaryPartPtr temp_part;
@@ -62,12 +69,6 @@ private:
     ZooKeeperWithFaultInjectionPtr createKeeper(const String & name) const;
     /// Writes a temporary part from a copy of `part_input` (the writer consumes its input).
     MergeTreeTemporaryPartPtr writePart(const BlockWithPartition & part_input, const StorageMetadataPtr & part_metadata) const;
-    /// The structure of the table changed after the part was made (design 5.7 item 6): this replica takes the current structure
-    /// (one round of the updater), and the input is converted to it as reads convert old parts (the renames of the ALTER
-    /// entries in between, the new columns from their defaults, the changed types by a cast). A column that cannot be converted
-    /// fails the insert.
-    void convertToCurrentStructure(PartToCommit & partition, const ZooKeeperWithFaultInjectionPtr & zookeeper);
-
     void commitParts(const ZooKeeperWithFaultInjectionPtr & zookeeper);
 
     enum class CommitOutcome : uint8_t
@@ -78,9 +79,6 @@ private:
         Duplicate,
         /// The part needs another block number; it was not published, its objects are removed, it is written again.
         Rewrite,
-        /// The structure of the table changed (an ALTER after the part was made); it was not published, its objects and its
-        /// lock are released; it is written again with the current structure.
-        StructureChanged,
     };
 
     struct CommitResult

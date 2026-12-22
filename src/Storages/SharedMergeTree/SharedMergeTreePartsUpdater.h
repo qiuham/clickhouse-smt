@@ -72,6 +72,11 @@ public:
     void noteLocalCommit(const String & part_name, const String & partition_id, int64_t partition_czxid);
 
     ActionBlocker & getBlocker() { return update_blocker; }
+    /// SYSTEM STOP FETCHES (ActionLocks::PartsFetch, design 2.5): only the loads of new parts stop - the background loads
+    /// and the on-demand load of a distributed read. The view update, the removals, the switches of partitions whose parts
+    /// are all loaded, sessions and cleanup go on. A synchronous catch-up asked for explicitly (activation, SYSTEM SYNC
+    /// REPLICA, select_sequential_consistency) still loads.
+    ActionBlocker & getFetchesBlocker() { return fetches_blocker; }
     /// The completion signal of the first stage: the mzxid of `{table}/virtual_parts` read at the start of the latest round
     /// that read every partition consistently. A view is at least as new as a moment M once this is >= the mzxid read at M.
     int64_t getCompleteViewZxid() const { return complete_view_zxid.load(); }
@@ -90,6 +95,15 @@ public:
     /// started.
     std::vector<std::tuple<String, String, Float64>> getFetches() const;
     bool isFetching(const String & part_name) const;
+
+    /// Loads one part on demand for a distributed read (make_distributed_plan missing-part load): the same acquire/FetchGuard
+    /// registration as the background and the synchronous catch-up (one owner per part record), then the part is switched into
+    /// the working set at once and returned. Returns nullptr when the part cannot be loaded (a stale/unknown record, or a
+    /// concurrent load gave up, fetches are stopped, the table shuts down, or the wait for a concurrent load ran out) - the
+    /// caller then reports NO_SUCH_DATA_PART so the query is retried. The loaded entry is forgotten right after the switch,
+    /// as after a catch-up switch, so `fetches` keeps no extra reference to an active part.
+    MergeTreeData::DataPartPtr loadPartForDistributedRead(
+        const String & partition_id, const String & name, const String & record, int64_t record_czxid);
 
     /// What the second stage has applied here (design 6.2: the answer about a part this replica does not have).
     struct AppliedState
@@ -184,6 +198,7 @@ private:
 
     VirtualParts virtual_parts;
     ActionBlocker update_blocker;
+    ActionBlocker fetches_blocker;
 
     /// Snapshot and plan id taken together (makePlan).
     mutable std::mutex plan_mutex;

@@ -2,14 +2,10 @@
 
 #include <Storages/StorageSharedMergeTree.h>
 #include <Storages/MergeTree/MergeTreeCommittingBlock.h>
-#include <Storages/MutationCommands.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/PartLog.h>
 #include <Interpreters/ProcessList.h>
-#include <Interpreters/ExpressionActions.h>
-#include <Interpreters/addMissingDefaults.h>
-#include <Interpreters/castColumn.h>
 #include <Core/Settings.h>
 #include <Disks/DiskCommitTransactionOptions.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
@@ -66,11 +62,8 @@ namespace ErrorCodes
 {
     extern const int DIRECTORY_ALREADY_EXISTS;
     extern const int FAULT_INJECTED;
-    extern const int TIMEOUT_EXCEEDED;
-    extern const int INCOMPATIBLE_COLUMNS;
     extern const int INSERT_WAS_DEDUPLICATED;
     extern const int LOGICAL_ERROR;
-    extern const int QUERY_WAS_CANCELLED;
     extern const int TABLE_IS_READ_ONLY;
     extern const int UNEXPECTED_ZOOKEEPER_ERROR;
     extern const int UNKNOWN_STATUS_OF_INSERT;
@@ -80,6 +73,8 @@ namespace
 {
 
 constexpr auto MEMO_BUCKET_OPEN = "open";
+/// Set by the cleanup (design 5.3): a closed bucket gets no new child, as every publish checks the open version of its bucket.
+constexpr auto MEMO_BUCKET_CLOSED = "closed";
 constexpr time_t MEMO_BUCKET_SECONDS = 60;
 
 /// Where the publish of one part is. The states only move forward within one attempt; `Committed` is final: after it the
@@ -115,9 +110,6 @@ struct CommitState
     /// again (the old objects are removed, they were proved not committed), so that no rename is ever replayed over a
     /// name that may exist by now.
     bool need_rewrite = false;
-    /// The multi failed on the structure version: the part is written again with the current structure (design 5.7).
-    bool structure_changed = false;
-
     PublishState publish = PublishState::NotSent;
     /// The czxid of `{table}/parts/<partition>` when the part was prepared.
     int64_t partition_czxid = 0;
@@ -156,6 +148,8 @@ SharedMergeTreeSink::SharedMergeTreeSink(
 
 SharedMergeTreeSink::~SharedMergeTreeSink()
 {
+    /// The objects of an unsent part are removed through the Keeper disk (as ~SharedMergeTreeSinkPatch).
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSink::~SharedMergeTreeSink");
     for (auto & part : parts_to_commit)
     {
         try
@@ -179,84 +173,6 @@ MergeTreeTemporaryPartPtr SharedMergeTreeSink::writePart(const BlockWithPartitio
     BlockWithPartition block_to_write = part_input;
     block_to_write.block = std::make_shared<Block>(*part_input.block);
     return storage.writer.writeTempPart(block_to_write, part_metadata, context);
-}
-
-void SharedMergeTreeSink::convertToCurrentStructure(PartToCommit & partition, const ZooKeeperWithFaultInjectionPtr & zookeeper)
-{
-    const Int32 old_version = partition.metadata->getMetadataVersion();
-    /// One round of the updater applies the new structure here (as far as ReplicatedMergeTreeAltersSequence allows); while
-    /// it cannot (the data part of an older ALTER is not done everywhere yet) the insert waits a little, bounded by the
-    /// retries of the caller.
-    StorageMetadataPtr current;
-    for (size_t attempt = 0;; ++attempt)
-    {
-        storage.mutations.update(zookeeper->getKeeper(), {});
-        storage.mutations.applyStructure(zookeeper->getKeeper());
-        auto current_handle = storage.getInMemoryMetadataPtr(context, false);
-        current = current_handle;
-        if (current->getMetadataVersion() != old_version)
-            break;
-        /// Bounded by the timeout of the query (and by the table shutdown): ALTERs are rare.
-        if (auto process_list_element = context->getProcessListElement())
-            process_list_element->checkTimeLimit();
-        if (storage.shutdown_called || attempt >= 6000)
-            throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "The structure of table {} changed during the insert and was not applied here in time",
-                storage.getStorageID().getNameForLogs());
-        sleepForMilliseconds(100);
-    }
-
-    /// The ALTERs between the two versions, in the order of their versions (design 5.7 item 6): DROP and RENAME first, so a
-    /// dropped column is not kept and a rename does not collide with a dropped column of the same name; then the retained
-    /// columns are cast to the current types; then the new columns are added from their defaults (a default may reference a
-    /// column whose type was just changed).
-    Block block = *partition.block_with_partition.block;
-    const auto commands = storage.mutations.getAlterCommands(old_version, current->getMetadataVersion());
-    for (const auto & command : commands)
-    {
-        if (command.type == MutationCommand::DROP_COLUMN && !command.clear && block.has(command.column_name))
-            block.erase(command.column_name);
-        else if (command.type == MutationCommand::RENAME_COLUMN && block.has(command.column_name) && !block.has(command.rename_to))
-        {
-            auto column = block.getByName(command.column_name);
-            block.erase(command.column_name);
-            column.name = command.rename_to;
-            block.insert(std::move(column));
-        }
-    }
-
-    const auto required = current->getColumns().getAllPhysical();
-    /// Every column of the old structure is either kept (in `required`) or was dropped or renamed above; one that is none of
-    /// them means an ALTER entry of the interval is gone already (truncated) and the conversion cannot be done here.
-    for (const auto & column : block)
-        if (!required.contains(column.name))
-            throw Exception(ErrorCodes::INCOMPATIBLE_COLUMNS,
-                "Cannot convert a part of table {} written with structure version {} to version {}: column {} was changed by an ALTER that is not available any more; retry the insert",
-                storage.getStorageID().getNameForLogs(), old_version, current->getMetadataVersion(), column.name);
-
-    Block retained;
-    for (const auto & column : block)
-        retained.insert(column);
-    /// The retained columns, cast to the current types.
-    Block casted;
-    for (const auto & [name, type] : required)
-    {
-        if (!retained.has(name))
-            continue;
-        auto column = retained.getByName(name);
-        if (!column.type->equals(*type))
-        {
-            column.column = castColumn(column, type);
-            column.type = type;
-        }
-        casted.insert(std::move(column));
-    }
-    /// The new columns from their defaults (as an INSERT without them).
-    auto missing_dag = addMissingDefaults(casted.cloneEmpty(), required, current->getColumns(), context);
-    ExpressionActions(std::move(missing_dag)).execute(casted);
-    LOG_INFO(log, "The structure of the table changed ({} -> {}): the part of partition {} is written again",
-        old_version, current->getMetadataVersion(), partition.block_with_partition.partition_id);
-    partition.block_with_partition.block = std::make_shared<Block>(std::move(casted));
-    partition.metadata = current;
 }
 
 ZooKeeperWithFaultInjectionPtr SharedMergeTreeSink::createKeeper(const String & name) const
@@ -385,14 +301,12 @@ void SharedMergeTreeSink::commitParts(const ZooKeeperWithFaultInjectionPtr & zoo
                     break;
                 }
 
-                if (result.outcome == CommitOutcome::Rewrite || result.outcome == CommitOutcome::StructureChanged)
+                if (result.outcome == CommitOutcome::Rewrite)
                 {
                     if (++rewrites > max_rewrites)
                         throw Exception(ErrorCodes::UNEXPECTED_ZOOKEEPER_ERROR,
-                            "Cannot commit a part of partition {} after {} attempts (new block numbers or structure changes)",
+                            "Cannot commit a part of partition {} after {} attempts (new block numbers)",
                             partition_id, rewrites - 1);
-                    if (result.outcome == CommitOutcome::StructureChanged)
-                        convertToCurrentStructure(partition, zookeeper);
                     partition.temp_part = writePart(partition.block_with_partition, partition.metadata);
                     partition.sent = false;
                     if (!partition.temp_part->part)
@@ -646,6 +560,7 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
         const auto disk = storage.getSharedDisk();
         state.memo_id = toString(UUIDHelpers::generateV4());
         bool use_deduplication_cache = is_async_insert && settings[Setting::async_insert_use_deduplication_cache];
+        size_t structure_guard_retries = 0;
 
         auto choose_memo_bucket = [&]
         {
@@ -763,6 +678,7 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
         /// retry controller got an error.
         auto attempt = [&]
         {
+            std::optional<std::pair<Int32, Coordination::Stat>> replica_metadata;
             while (true)
             {
                 if (storage.is_readonly)
@@ -794,6 +710,17 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
                 }
 
                 const fs::path partition_path = table_path / "parts" / partition_id;
+                /// A part may be published only while this replica's structure has not advanced past the part. Together with
+                /// truncation reading every replica before the parts, this keeps the ALTER entries needed to read the part.
+                if (!replica_metadata)
+                {
+                    Coordination::Stat stat;
+                    Int32 version = parse<Int32>(zookeeper->get(fs::path(storage.replica_path) / "metadata_version", &stat));
+                    replica_metadata.emplace(version, stat);
+                }
+                if (replica_metadata->first > part->getMetadataVersion())
+                    storage.throwStructureChangedDuringInsert();
+
                 Coordination::Requests ops;
                 /// The partition is still the instance the part was prepared for; checked first, so that a removed partition
                 /// fails here (and not at the creation of the record below).
@@ -804,9 +731,10 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
                 /// Notifications only, without versions (design 3.4).
                 ops.emplace_back(zkutil::makeSetRequest(partition_path, "", -1));
                 ops.emplace_back(zkutil::makeSetRequest(table_path / "virtual_parts", "", -1));
-                /// The part was made with this structure (design 5.7).
+                /// The replica structure version read above must not change before the part is published.
                 const size_t metadata_check_idx = ops.size();
-                ops.emplace_back(zkutil::makeCheckRequest(table_path / "metadata", part->getMetadataVersion()));
+                ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(
+                    fs::path(storage.replica_path) / "metadata_version", replica_metadata->second.version, replica_metadata->second.czxid));
                 const size_t deduplication_begin_idx = ops.size();
                 for (const auto & path : deduplication_paths)
                     ops.emplace_back(zkutil::makeCreateRequest(path, part->name, zkutil::CreateMode::Persistent));
@@ -905,11 +833,11 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
                 {
                     state.lock->assumeUnlocked();
                     state.lock.reset();
-                    if (outcome.code == Coordination::Error::ZNONODE)
-                        /// Only a legacy insert lock is removed by a partition command (R:9033-9103); as RMT does.
-                        throw Exception(ErrorCodes::QUERY_WAS_CANCELLED,
-                            "Insert query (for block {}) was canceled by concurrent ALTER PARTITION or TRUNCATE", failed_path);
-                    /// Another instance under this path: not ours any more.
+                    /// The lock is gone (its session expired: the partition commands of SMT wait for the locks and never remove
+                    /// them, unlike RMT, R:9479) or another instance is under this path: not ours any more. The multi was refused
+                    /// as a whole, so the part is written again with another block number.
+                    LOG_INFO(log, "The block number lock {} of part {} is lost ({}), writing it again with another block number",
+                        failed_path, part->name, outcome.code);
                     state.need_rewrite = true;
                     return;
                 }
@@ -935,11 +863,23 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
                     return;
                 }
 
-                if (failed_additional_idx == metadata_check_idx)
+                if (failed_additional_idx == metadata_check_idx && outcome.code == Coordination::Error::ZBADVERSION)
                 {
-                    /// An ALTER after the part was made: it is written again with the current structure (design 5.7).
-                    state.structure_changed = true;
-                    return;
+                    /// The multi was refused as a whole. Re-read only the guard: if it still allows this part, resend the same
+                    /// objects with the new node version; otherwise this uncommitted part is rolled back by the catch below.
+                    Coordination::Stat stat;
+                    Int32 version = parse<Int32>(zookeeper->get(fs::path(storage.replica_path) / "metadata_version", &stat));
+                    if (version > part->getMetadataVersion() || stat.czxid != replica_metadata->second.czxid)
+                        storage.throwStructureChangedDuringInsert();
+                    replica_metadata.emplace(version, stat);
+                    if (++structure_guard_retries > settings[Setting::insert_keeper_max_retries])
+                    {
+                        retries_ctl.stopRetries();
+                        retries_ctl.setUserError(Exception(ErrorCodes::UNEXPECTED_ZOOKEEPER_ERROR,
+                            "Cannot commit part {}: the replica structure version kept changing", part->name));
+                        return;
+                    }
+                    continue;
                 }
 
                 retries_ctl.setUserError(Exception(ErrorCodes::UNEXPECTED_ZOOKEEPER_ERROR,
@@ -950,7 +890,7 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
 
         retries_ctl.retryLoop([&]
         {
-            if (state.publish == PublishState::Committed || state.need_rewrite || state.structure_changed)
+            if (state.publish == PublishState::Committed || state.need_rewrite)
                 return;
 
             zookeeper->setKeeper(storage.getZooKeeper());
@@ -1059,8 +999,6 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
     unregister_part();
     part->getDataPartStorage().undoTransaction();
 
-    if (state.structure_changed)
-        return {CommitOutcome::StructureChanged, {}, false};
     if (state.need_rewrite)
         return {CommitOutcome::Rewrite, {}, false};
     if (state.conflicts.empty())
@@ -1068,5 +1006,114 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
     return {CommitOutcome::Duplicate, std::move(state.conflicts), false};
 }
 
+
+size_t SharedMergeTreeSink::clearOldMemoIds(
+    const zkutil::ZooKeeperPtr & zookeeper, const String & zookeeper_path, Int64 remove_timeout_seconds, size_t read_batch_size,
+    LoggerPtr log)
+{
+    const fs::path memo_ids_path = fs::path(zookeeper_path) / "memo_ids";
+    Strings bucket_names;
+    if (zookeeper->tryGetChildren(memo_ids_path, bucket_names) != Coordination::Error::ZOK || bucket_names.empty())
+        return 0;
+
+    struct Bucket
+    {
+        String path;
+        String data;
+        Coordination::Stat stat;
+    };
+    std::vector<Bucket> buckets;
+    if (read_batch_size == 0)
+        read_batch_size = bucket_names.size();
+    for (size_t begin = 0; begin < bucket_names.size(); begin += read_batch_size)
+    {
+        Strings paths;
+        for (size_t i = begin; i < std::min(bucket_names.size(), begin + read_batch_size); ++i)
+            paths.push_back(memo_ids_path / bucket_names[i]);
+        auto responses = zookeeper->tryGet(paths);
+        for (size_t i = 0; i < paths.size(); ++i)
+        {
+            if (responses[i].error == Coordination::Error::ZNONODE)
+                continue;
+            if (responses[i].error != Coordination::Error::ZOK)
+                throw zkutil::KeeperException::fromPath(responses[i].error, paths[i]);
+            buckets.push_back({paths[i], responses[i].data, responses[i].stat});
+        }
+    }
+
+    /// Keeper time only, as ReplicatedMergeTreeCleanupThread::clearOldBlocks: the newest ctime of a bucket is "now".
+    Int64 now = 0;
+    for (const auto & bucket : buckets)
+        now = std::max(now, bucket.stat.ctime);
+    /// The ctime of a bucket is the first publish into it; its end is at most a bucket length later. A negative timeout is
+    /// taken as 0 ([推断]: the official description does not say). The time a bucket is kept is computed without overflow:
+    /// a timeout beyond what milliseconds can represent never expires.
+    const UInt64 timeout_seconds = static_cast<UInt64>(std::max<Int64>(0, remove_timeout_seconds));
+    const UInt64 session_timeout_ms = zookeeper->getSessionTimeoutMS();
+    if (timeout_seconds > (std::numeric_limits<UInt64>::max() - session_timeout_ms) / 1000 - static_cast<UInt64>(MEMO_BUCKET_SECONDS))
+        return 0;
+    const UInt64 keep_ms = (static_cast<UInt64>(MEMO_BUCKET_SECONDS) + timeout_seconds) * 1000 + session_timeout_ms;
+    const bool try_remove = zookeeper->isFeatureEnabled(KeeperFeatureFlag::TRY_REMOVE);
+
+    size_t removed = 0;
+    for (const auto & bucket : buckets)
+    {
+        /// The time elapsed since the first publish into the bucket (`now` is the newest ctime, so it is not negative).
+        const UInt64 elapsed_ms = now > bucket.stat.ctime ? static_cast<UInt64>(now - bucket.stat.ctime) : 0;
+        if (elapsed_ms < keep_ms)
+            continue;
+
+        /// 1. Close the bucket: the publishes that still check its open version fail and go to an open bucket. The czxid is
+        /// checked too: a bucket removed and created again under the same name has version 0 again.
+        Int32 closed_version = bucket.stat.version;
+        if (bucket.data == MEMO_BUCKET_OPEN)
+        {
+            Coordination::Requests ops;
+            ops.push_back(StorageSharedMergeTree::makeCheckStatRequest(bucket.path, bucket.stat.version, bucket.stat.czxid));
+            ops.push_back(zkutil::makeSetRequest(bucket.path, MEMO_BUCKET_CLOSED, bucket.stat.version));
+            Coordination::Responses responses;
+            if (zookeeper->tryMulti(ops, responses) != Coordination::Error::ZOK)
+                continue;   /// Closed, removed or created again by someone else: the next round reads it again.
+            closed_version = dynamic_cast<const Coordination::SetResponse &>(*responses[1]).stat.version;
+        }
+        else if (bucket.data != MEMO_BUCKET_CLOSED)
+            continue;
+
+        /// 2. Remove the children in batches, each checking that the bucket is still the instance closed above.
+        Strings children;
+        if (zookeeper->tryGetChildren(bucket.path, children) != Coordination::Error::ZOK)
+            continue;
+        bool all_removed = true;
+        for (size_t begin = 0; begin < children.size(); begin += zkutil::MULTI_BATCH_SIZE)
+        {
+            Coordination::Requests ops;
+            ops.push_back(StorageSharedMergeTree::makeCheckStatRequest(bucket.path, closed_version, bucket.stat.czxid));
+            for (size_t i = begin; i < std::min(children.size(), begin + zkutil::MULTI_BATCH_SIZE); ++i)
+                ops.push_back(zkutil::makeRemoveRequest(fs::path(bucket.path) / children[i], -1, try_remove));
+            Coordination::Responses responses;
+            /// A hardware error throws: the round ends and the next one starts again from the list of buckets.
+            const auto code = zookeeper->tryMulti(ops, responses);
+            if (code == Coordination::Error::ZOK)
+                continue;
+            all_removed = false;
+            if (!responses.empty() && zkutil::getFailedOpIndex(code, responses) == 0)
+                break;   /// Not the closed instance any more.
+            /// Without TryRemove a child removed by another cleaner fails the batch (ZNONODE): left to the next round.
+        }
+        if (!all_removed)
+            continue;
+
+        /// 3. Remove the empty bucket, still the closed instance (Keeper does not remove a node with children).
+        Coordination::Requests ops;
+        ops.push_back(StorageSharedMergeTree::makeCheckStatRequest(bucket.path, closed_version, bucket.stat.czxid));
+        ops.push_back(zkutil::makeRemoveRequest(bucket.path, closed_version));
+        Coordination::Responses responses;
+        if (zookeeper->tryMulti(ops, responses) == Coordination::Error::ZOK)
+            ++removed;
+    }
+    if (removed)
+        LOG_DEBUG(log, "Removed {} old memo buckets", removed);
+    return removed;
+}
 
 }

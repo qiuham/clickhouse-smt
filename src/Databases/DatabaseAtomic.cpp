@@ -615,6 +615,41 @@ void DatabaseAtomic::waitDatabaseStarted() const
         waitLoad(currentPoolOr(TablesLoaderForegroundPoolId), task, false);
 }
 
+#if CLICKHOUSE_CLOUD
+std::optional<LoadStatus> DatabaseAtomic::getStartupTaskStatus(const LoadTaskPtr & task)
+{
+    if (!task || task->goals().empty())
+        return std::nullopt;
+    bool has_pending = false;
+    for (const auto & job : task->goals())
+    {
+        switch (job->status())
+        {
+            case LoadStatus::OK:
+                break;
+            case LoadStatus::PENDING:
+                has_pending = true;
+                break;
+            case LoadStatus::FAILED:
+                return LoadStatus::FAILED;
+            case LoadStatus::CANCELED:
+                return LoadStatus::CANCELED;
+        }
+    }
+    return has_pending ? LoadStatus::PENDING : LoadStatus::OK;
+}
+
+std::optional<LoadStatus> DatabaseAtomic::getDatabaseStartupStatus() const
+{
+    LoadTaskPtr task;
+    {
+        std::scoped_lock lock(mutex);
+        task = startup_atomic_database_task;
+    }
+    return getStartupTaskStatus(task);
+}
+#endif
+
 void DatabaseAtomic::stopLoading()
 {
     LoadTaskPtr stop_atomic_database;

@@ -52,6 +52,17 @@ public:
     void undoTransaction() override;
     void serializeAuxiliaryInfo(WriteBuffer &) const override {}
     void deserializeAuxiliaryInfo(ReadBuffer &) override {}
+
+    /// On the Keeper metadata storage a FREEZE writes into the shared `shadow` directory together with the other replicas.
+    /// Wrap it in one disk transaction so the directory appears atomically and a failed freeze never removes directories
+    /// another replica wrote (see DataPartStorageOnDiskFull.cpp). Other disks keep the base behavior.
+    MutableDataPartStoragePtr freeze(
+        const std::string & to,
+        const std::string & dir_path,
+        const ReadSettings & read_settings,
+        const WriteSettings & write_settings,
+        std::function<void(const DiskPtr &)> save_metadata_callback,
+        const ClonePartParams & params) const override;
 #endif
 
 private:

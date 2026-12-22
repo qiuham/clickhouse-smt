@@ -39,6 +39,7 @@ namespace ErrorCodes
 
 void StorageSharedMergeTree::syncForSequentialConsistency(ContextPtr query_context) const
 {
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::syncForSequentialConsistency");
     /// Design 5.13: a readonly replica has no fresh view and must not silently fall back to the old one (design 5.11.3).
     if (is_readonly)
         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "select_sequential_consistency is not supported on a readonly replica");
@@ -130,6 +131,7 @@ void foreachActivePartsForCounts(const StorageSharedMergeTree & storage, Context
 
 std::optional<UInt64> StorageSharedMergeTree::totalRows(ContextPtr query_context) const
 {
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::totalRows");
     UInt64 res = 0;
     foreachActivePartsForCounts(*this, query_context, [&](const auto & part) { res += part->rows_count; });
     return res;
@@ -173,6 +175,7 @@ void StorageSharedMergeTree::waitForReplicasToSeeParts(
     /// Design 5.7: the caller already proved the shared state is done and read the targets. Here the target replicas are asked
     /// (over HTTP) whether their local readable set reached the targets. Inactive replicas: =3 skips them; =2 honours
     /// replication_wait_for_inactive_replica_timeout (0: UNFINISHED at once, <0: forever, >0: UNFINISHED after the timeout).
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::waitForReplicasToSeeParts");
     const bool only_active = sync_level == 3;
     const Int64 inactive_timeout = query_context->getSettingsRef()[Setting::replication_wait_for_inactive_replica_timeout];
     const time_t start = time(nullptr);
@@ -256,22 +259,20 @@ void StorageSharedMergeTree::waitForReplicasToSeeParts(
 
 void StorageSharedMergeTree::restartReplica(ContextPtr query_context)
 {
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::restartReplica");
     /// Design 5.11.8: SYSTEM RESTART REPLICA = partialShutdown + re-activate + a complete update, not detach + attach. The
     /// forced restart (setReadonly + shutdown + re-activation with a new is_active generation) runs synchronously (agy M1).
-    const int64_t old_generation = replica_generation;
+    if (auto element = query_context->getProcessListElementSafe())
+        element->checkTimeLimit();
     if (restarting_thread.restart() != 0)
         return;   /// Re-activated synchronously.
-    /// The restart failed (Keeper briefly unreachable): wait for the restarting thread to retry in the background.
-    while (true)
-    {
-        if (shutdown_called)
-            throw Exception(ErrorCodes::ABORTED, "The table is shut down while restarting the replica");
-        if (auto element = query_context->getProcessListElementSafe())
-            element->checkTimeLimit();
-        if (!is_readonly && replica_generation > old_generation)
-            return;
-        sleepForMilliseconds(100);
-    }
+    /// flushAndPrepareForShutdown() stops the restarting thread before shutdown_called is set.
+    if (shutdown_called || shutdown_prepared_called)
+        throw Exception(ErrorCodes::ABORTED, "The table is shut down while restarting the replica");
+    /// As RMT (InterpreterSystemQuery::tryRestartReplica returns after startup() even if the activation failed): the restart
+    /// attempt is done, not the activation. The table stays readonly (shown in system.replicas) and the restarting thread
+    /// retries in the background.
+    LOG_INFO(log, "The replica was restarted but not activated; it stays readonly and the restarting thread retries");
 }
 
 void StorageSharedMergeTree::waitLoadingParts(ContextPtr query_context)
@@ -279,6 +280,7 @@ void StorageSharedMergeTree::waitLoadingParts(ContextPtr query_context)
     /// Design 7.1: the base async loader is not the SMT loader. Wait for the startup loading of the parts updater to finish
     /// once (parts_loaded_once and a complete view applied), on top of the base wait. Cancellable, and it does not busy-trigger
     /// the updater (agy M4).
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::waitLoadingParts");
     MergeTreeData::waitForOutdatedPartsToBeLoaded();
     parts_updater.trigger();
     while (true)

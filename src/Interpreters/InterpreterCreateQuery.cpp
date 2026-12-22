@@ -61,6 +61,12 @@
 #include <Storages/StorageProxy.h>
 #include <Storages/StorageInMemoryMetadata.h>
 #include <Storages/StorageReplicatedMergeTree.h>
+#if CLICKHOUSE_CLOUD
+#include <Storages/StorageSharedMergeTree.h>
+#include <Disks/StoragePolicy.h>
+#include <Parsers/FieldFromAST.h>
+#include <Parsers/isDiskFunction.h>
+#endif
 #include <Storages/StorageTimeSeries.h>
 #include <Storages/TimeSeries/normalizeTimeSeriesDefinition.h>
 #include <Storages/WindowView/StorageWindowView.h>
@@ -139,6 +145,8 @@ namespace Setting
     extern const SettingsBool allow_materialized_view_with_bad_select;
     extern const SettingsBool compatibility_ignore_collation_in_create_table;
     extern const SettingsBool compatibility_ignore_auto_increment_in_create_table;
+    extern const SettingsBool cloud_mode;
+    extern const SettingsUInt64 cloud_mode_engine;
     extern const SettingsBool create_if_not_exists;
     extern const SettingsFloat create_replicated_merge_tree_fault_injection_probability;
     extern const SettingsBool database_atomic_wait_for_drop_and_detach_synchronously;
@@ -901,7 +909,11 @@ void InterpreterCreateQuery::materializeBlockColumnSettings(ASTCreateQuery & cre
     if (has_engine_arguments && !create.storage->isExtendedStorageDefinition() && !has_indices_or_projections)
         return;
 
+#if CLICKHOUSE_CLOUD
+    const bool replicated = startsWith(engine.name, "Replicated") || startsWith(engine.name, "Shared");
+#else
     const bool replicated = startsWith(engine.name, "Replicated");
+#endif
     const auto & server_settings = replicated ? context->getReplicatedMergeTreeSettings() : context->getMergeTreeSettings();
 
     auto add_if_enabled_and_absent = [&](std::string_view name, bool enabled)
@@ -928,6 +940,244 @@ void InterpreterCreateQuery::materializeBlockColumnSettings(ASTCreateQuery & cre
     add_if_enabled_and_absent("enable_block_number_column", server_settings[MergeTreeSetting::enable_block_number_column]);
     add_if_enabled_and_absent("enable_block_offset_column", server_settings[MergeTreeSetting::enable_block_offset_column]);
 }
+
+#if CLICKHOUSE_CLOUD
+namespace
+{
+/// Whether an inline `disk(...)` definition written as `SETTINGS disk = disk(...)` names a remote (object-storage) backend.
+/// It only reads the `type` argument (and, for `object_storage`, `object_storage_type`; for `cache`/`encrypted`, the wrapped
+/// disk), so it does not create or register a disk. 【推断】 The official helper was stripped together with
+/// `convertTableEngineForCloud`; the type sets mirror the registered disk types (RegisterDiskObjectStorage.cpp, DiskLocal.cpp)
+/// and object storage types (ObjectStorageFactory.cpp). A type it does not know is refused: guessing "local" would silently
+/// turn an explicit remote-disk table into Shared and drop its disk, guessing "remote" would keep a local engine in Cloud.
+bool isRemoteInlineDisk(const ASTPtr & disk_ast, const ContextPtr & context)
+{
+    const auto * fn = disk_ast->as<const ASTFunction>();
+    if (!fn || fn->name != "disk" || !fn->arguments)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Cannot read the inline disk definition {}", disk_ast->formatForErrorMessage());
+
+    std::optional<String> type;
+    std::optional<String> object_storage_type;
+    ASTPtr wrapped_disk;
+
+    for (const auto & arg : fn->arguments->children)
+    {
+        const auto * eq = arg->as<const ASTFunction>();
+        if (!eq || eq->name != "equals" || !eq->arguments || eq->arguments->children.size() < 2)
+            continue;
+
+        const auto * key = eq->arguments->children[0]->as<const ASTIdentifier>();
+        if (!key)
+            continue;
+
+        if (key->name() == "type")
+        {
+            const auto * value = eq->arguments->children[1]->as<const ASTLiteral>();
+            if (value && value->value.getType() == Field::Types::String)
+                type = value->value.safeGet<String>();
+        }
+        else if (key->name() == "object_storage_type")
+        {
+            const auto * value = eq->arguments->children[1]->as<const ASTLiteral>();
+            if (value && value->value.getType() == Field::Types::String)
+                object_storage_type = value->value.safeGet<String>();
+        }
+        else if (key->name() == "disk")
+        {
+            wrapped_disk = eq->arguments->children[1];
+        }
+    }
+
+    auto unknown = [&](const String & what)
+    {
+        return Exception(ErrorCodes::BAD_ARGUMENTS,
+            "Cannot tell whether the inline disk {} is remote ({}), so the engine cannot be converted for Cloud",
+            disk_ast->formatForErrorMessage(), what);
+    };
+
+    if (!type)
+        throw unknown("no string `type`");
+
+    static const std::unordered_set<String> remote_disk_types
+        = {"s3", "s3_plain", "s3_with_keeper", "s3_plain_rewritable", "azure_blob_storage", "hdfs", "web"};
+    static const std::unordered_set<String> local_disk_types = {"local", "local_blob_storage"};
+    static const std::unordered_set<String> remote_object_storage_types
+        = {"s3", "s3_with_keeper", "s3_plain", "s3_plain_rewritable", "azure_blob_storage", "azure", "azure_plain",
+           "azure_plain_rewritable", "hdfs", "web"};
+    static const std::unordered_set<String> local_object_storage_types
+        = {"local_blob_storage", "local", "local_plain", "local_plain_rewritable"};
+
+    if (remote_disk_types.contains(*type))
+        return true;
+    if (local_disk_types.contains(*type))
+        return false;
+
+    if (*type == "object_storage")
+    {
+        if (!object_storage_type)
+            throw unknown("`object_storage` without a string `object_storage_type`");
+        if (remote_object_storage_types.contains(*object_storage_type))
+            return true;
+        if (local_object_storage_types.contains(*object_storage_type))
+            return false;
+        throw unknown("object storage type " + *object_storage_type);
+    }
+
+    if (*type == "cache" || *type == "encrypted")
+    {
+        /// The wrapped disk is either another inline definition or the name of a configured disk.
+        if (wrapped_disk && isDiskFunction(wrapped_disk))
+            return isRemoteInlineDisk(wrapped_disk, context);
+        if (const auto * name = wrapped_disk ? wrapped_disk->as<const ASTLiteral>() : nullptr;
+            name && name->value.getType() == Field::Types::String)
+            return context->getDisk(name->value.safeGet<String>())->isRemote();
+        if (const auto * name = wrapped_disk ? wrapped_disk->as<const ASTIdentifier>() : nullptr)
+            return context->getDisk(name->name())->isRemote();
+        throw unknown("`" + *type + "` without a wrapped disk");
+    }
+
+    throw unknown("disk type " + *type);
+}
+}
+
+void InterpreterCreateQuery::convertTableEngineForCloud(ASTStorage & table_engine, TableProperties & properties) const
+{
+    if (!table_engine.engine)
+        return;
+
+    const auto & settings = getContext()->getSettingsRef();
+    if (!settings[Setting::cloud_mode])
+        return;
+
+    const UInt64 cloud_mode_engine = settings[Setting::cloud_mode_engine].value;
+    if (cloud_mode_engine == 0)
+        return;
+
+    const bool to_shared = cloud_mode_engine >= 2;
+    auto & engine = *table_engine.engine;
+
+    if (engine.name == "Distributed")
+    {
+        /// Mode 4 additionally rewrites `Distributed` to `Alias` pointing at the local table the Distributed table
+        /// forwards to, so it keeps using the corresponding local (Shared) table.
+        if (cloud_mode_engine != 4)
+            return;
+
+        const auto * engine_args = engine.arguments ? &engine.arguments->children : nullptr;
+        if (!engine_args || engine_args->size() < 3)
+            throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                            "Storage Distributed requires at least 3 parameters (cluster, database, table), "
+                            "so it cannot be converted to an Alias");
+
+        auto remote_database_ast = evaluateConstantExpressionOrIdentifierAsLiteral((*engine_args)[1], getContext());
+        auto remote_table_ast = evaluateConstantExpressionOrIdentifierAsLiteral((*engine_args)[2], getContext());
+
+        String target_database = checkAndGetLiteralArgument<String>(remote_database_ast, "remote_database");
+        String target_table = checkAndGetLiteralArgument<String>(remote_table_ast, "remote_table");
+        if (target_database.empty())
+            target_database = query_ptr->as<const ASTCreateQuery &>().getDatabase();
+        if (target_database.empty())
+            target_database = getContext()->getCurrentDatabase();
+
+        auto alias_engine = make_intrusive<ASTFunction>();
+        alias_engine->name = "Alias";
+        alias_engine->arguments = make_intrusive<ASTExpressionList>();
+        alias_engine->arguments->children.push_back(make_intrusive<ASTLiteral>(Field(target_database)));
+        alias_engine->arguments->children.push_back(make_intrusive<ASTLiteral>(Field(target_table)));
+        table_engine.setOrReplace(table_engine.engine, alias_engine);
+
+        /// StorageAlias does not support explicit column definitions, and it has no indices/projections/constraints/
+        /// settings of its own: drop everything the Distributed table declared.
+        properties.columns = ColumnsDescription{};
+        properties.indices = IndicesDescription{};
+        properties.constraints = ConstraintsDescription{};
+        properties.projections = ProjectionsDescription{};
+        table_engine.reset(table_engine.settings);
+        return;
+    }
+
+    if (!endsWith(engine.name, "MergeTree"))
+        return;
+
+    /// SharedMergeTree always lives on the disk from <shared_merge_tree><disk>. A disk/storage_policy written for the
+    /// plain (or Replicated) MergeTree is either redundant (the shared disk) or a local one that SharedMergeTree rejects,
+    /// so drop it whenever the engine becomes Shared.
+    auto strip_disk_and_policy = [&table_engine]()
+    {
+        if (!table_engine.settings)
+            return;
+        table_engine.settings->changes.removeSetting("disk");
+        table_engine.settings->changes.removeSetting("storage_policy");
+    };
+
+    if (startsWith(engine.name, "Shared"))
+        return;
+
+    /// Modes 3/4 keep the original engine of the whole MergeTree family (plain or Replicated) when the user explicitly
+    /// asked for a remote disk (Settings.cpp, `cloud_mode_engine`): decided before any rewrite, so the disk is never dropped.
+    if (to_shared && cloud_mode_engine >= 3 && allowPreserveEngine(table_engine, getContext()))
+        return;
+
+    if (startsWith(engine.name, "Replicated"))
+    {
+        /// Replicated -> Shared for the Shared modes; `Replicated` stays in mode 1.
+        if (to_shared)
+        {
+            engine.name = "Shared" + engine.name.substr(strlen("Replicated"));
+            strip_disk_and_policy();
+        }
+        return;
+    }
+
+    engine.name = (to_shared ? "Shared" : "Replicated") + engine.name;
+    if (to_shared)
+        strip_disk_and_policy();
+}
+
+bool InterpreterCreateQuery::allowPreserveEngine(ASTStorage & storage, ContextPtr context_)
+{
+    if (!storage.settings)
+        return false;
+
+    for (const auto & change : storage.settings->changes)
+    {
+        if (MergeTreeSettings::resolveName(change.name) == "disk")
+        {
+            ASTPtr disk_ast;
+            CustomType custom;
+            if (change.value.tryGet<CustomType>(custom) && 0 == strcmp(custom.getTypeName(), "AST"))
+                disk_ast = dynamic_cast<const FieldFromASTImpl &>(custom.getImpl()).ast;
+
+            if (disk_ast && isDiskFunction(disk_ast))
+            {
+                if (isRemoteInlineDisk(disk_ast, context_))
+                    return true;
+                continue;
+            }
+
+            if (change.value.getType() != Field::Types::String)
+                throw Exception(ErrorCodes::BAD_ARGUMENTS, "Setting `disk` must be a disk name or a disk(...) definition");
+            const String disk_name = change.value.safeGet<String>();
+            if (!disk_name.empty() && context_->getDisk(disk_name)->isRemote())
+                return true;
+        }
+        else if (MergeTreeSettings::resolveName(change.name) == "storage_policy")
+        {
+            if (change.value.getType() != Field::Types::String)
+                throw Exception(ErrorCodes::BAD_ARGUMENTS, "Setting `storage_policy` must be a storage policy name");
+            const String policy_name = change.value.safeGet<String>();
+            if (policy_name.empty())
+                continue;
+
+            const auto disks = context_->getStoragePolicy(policy_name)->getDisks();
+            if (std::any_of(disks.begin(), disks.end(), [](const DiskPtr & disk) { return disk->isRemote(); }))
+                return true;
+        }
+    }
+
+    return false;
+}
+#endif
 
 InterpreterCreateQuery::TableProperties InterpreterCreateQuery::getTablePropertiesAndNormalizeCreateQuery(
     ASTCreateQuery & create, LoadingStrictnessLevel mode)
@@ -1238,6 +1488,53 @@ InterpreterCreateQuery::TableProperties InterpreterCreateQuery::getTableProperti
         for (const auto & index : properties.indices)
             checkTextIndexPreAndPostProcessorPermissions(index, getContext());
     }
+
+#if CLICKHOUSE_CLOUD
+    /// Convert a fresh user CREATE to the engine family allowed in Cloud. This is the only place a query is converted:
+    /// `getTablePropertiesAndNormalizeCreateQuery` runs once per query, and the `properties` it returns are reused by
+    /// `doCreateTable` / `doCreateOrReplaceTable`, so a CLONE AS / RESTORE-built CREATE or a replace query is not rewritten
+    /// again. A replayed definition (ATTACH, SECONDARY_CREATE, ...) and a temporary table keep their stored engine.
+    /// 【推断】 Only user DDLs are rewritten (`cloud_mode_engine`: "rewrite DDLs"): an internal query (a system log table,
+    /// SystemLog::prepareTable) and a table of the `system` database keep their engine.
+    if (mode == LoadingStrictnessLevel::CREATE && !create.attach && !create.isTemporary() && !internal
+        && getContext()->resolveDatabase(create.getDatabase()) != DatabaseCatalog::SYSTEM_DATABASE
+        && getContext()->getSettingsRef()[Setting::cloud_mode])
+    {
+        if (create.storage && create.storage->engine)
+        {
+            convertTableEngineForCloud(*create.storage, properties);
+            getContext()->checkAccess(AccessType::TABLE_ENGINE, create.storage->engine->name);
+        }
+        if (create.targets)
+        {
+            for (ASTStorage * inner_engine : create.targets->getInnerEngines())
+            {
+                /// The properties are the view's own; an inner engine rewrite must not change them.
+                TableProperties inner_properties;
+                convertTableEngineForCloud(*inner_engine, inner_properties);
+                if (inner_engine->engine)
+                    getContext()->checkAccess(AccessType::TABLE_ENGINE, inner_engine->engine->name);
+            }
+        }
+
+        /// A converted Replicated/Shared engine uses the default Keeper path with the `{uuid}` macro; on a plain CREATE
+        /// (no ON CLUSTER / Replicated database) that macro expands only when the query is marked as carrying a UUID, see
+        /// `TableZnodeInfo::resolve`. Only the mark is set here: the UUID itself is set by `assertOrSetUUID` (Atomic generates
+        /// it, a Replicated database takes it from its DDL log). Generating it here would make it look user-given and break
+        /// `database_replicated_allow_explicit_uuid = 0` and non-Atomic databases; there it stays Nil and the `{uuid}`
+        /// macro is refused as for a plain ReplicatedMergeTree. An inner table of a materialized view gets its own mark
+        /// from its inner UUID (StorageMaterializedView.cpp).
+        auto is_keeper_engine = [](const ASTStorage * storage)
+        {
+            if (!storage || !storage->engine)
+                return false;
+            const String & name = storage->engine->name;
+            return (startsWith(name, "Replicated") || startsWith(name, "Shared")) && endsWith(name, "MergeTree");
+        };
+        if (is_keeper_engine(create.storage))
+            create.has_uuid = true;
+    }
+#endif
 
     ASTPtr new_columns = formatColumns(properties.columns);
     ASTPtr new_indices = formatIndices(properties.indices);
@@ -2737,6 +3034,9 @@ bool InterpreterCreateQuery::doCreateTable(ASTCreateQuery & create,
     if (!create.attach && getContext()->getSettingsRef()[Setting::database_replicated_allow_only_replicated_engine])
     {
         bool is_replicated_storage = castStorage<StorageReplicatedMergeTree>(res, DeferredTable::Skip) != nullptr;
+#if CLICKHOUSE_CLOUD
+        is_replicated_storage = is_replicated_storage || castStorage<StorageSharedMergeTree>(res, DeferredTable::Skip) != nullptr;
+#endif
         if (!is_replicated_storage && res->storesDataOnDisk() && database && database->getEngineName() == "Replicated")
             throw Exception(ErrorCodes::UNKNOWN_STORAGE,
                             "Only tables with a Replicated engine "
@@ -3707,7 +4007,11 @@ void InterpreterCreateQuery::prepareOnClusterQuery(ASTCreateQuery & create, Cont
             return;
         if (!create.storage->engine)
             return;
+#if CLICKHOUSE_CLOUD
+        if (!startsWith(create.storage->engine->name, "Replicated") && !startsWith(create.storage->engine->name, "Shared"))
+#else
         if (!startsWith(create.storage->engine->name, "Replicated"))
+#endif
             return;
 
         bool has_explicit_zk_path_arg = create.storage->engine->arguments &&
