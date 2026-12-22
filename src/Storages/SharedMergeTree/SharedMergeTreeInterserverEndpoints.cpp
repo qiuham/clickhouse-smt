@@ -427,21 +427,6 @@ void readStatFields(Coordination::Stat & stat, ReadBuffer & in)
     stat.cversion = cversion;
 }
 
-bool replicaIsActive(StorageSharedMergeTree & storage, const String & replica_name)
-{
-    if (replica_name.empty())
-        return false;
-    /// Pure in-memory answer: only the cached replica set, never a Keeper read from an interserver endpoint (the cache is
-    /// refreshed by its own watch-triggered task with the 200 ms throttle).
-    auto snapshot = storage.replica_set.getCached();
-    if (!snapshot)
-        return false;
-    for (const auto & replica : snapshot->replicas)
-        if (replica.name == replica_name)
-            return replica.active;
-    return false;
-}
-
 bool partRecordMatches(
     StorageSharedMergeTree & storage, const String & partition_id, const String & part_name, int64_t record_czxid, Int32 metadata_version)
 {
@@ -604,7 +589,6 @@ void SharedMergeTreeMetadataCacheHintEndpoint::processQuery(const HTMLForm & par
         && !storage.isTableReadOnly()
         && request.expected_generation != 0
         && request.expected_generation == my_generation
-        && replicaIsActive(storage, request.requester_replica)
         && partRecordMatches(storage, request.partition_id, request.part_name, request.record_czxid, request.metadata_version))
     {
         const String part_path = fs::path(storage.getSharedPathOnDisk()) / request.part_name;
@@ -664,7 +648,6 @@ void SharedMergeTreeDataPartsFetchEndpoint::processQuery(const HTMLForm & params
         && !storage.isTableReadOnly()
         && request.expected_generation != 0
         && request.expected_generation == response.source_generation
-        && replicaIsActive(storage, request.requester_replica)
         && partRecordMatches(storage, request.partition_id, request.part_name, request.record_czxid, request.metadata_version))
     {
         const String part_path = fs::path(storage.getSharedPathOnDisk()) / request.part_name;
