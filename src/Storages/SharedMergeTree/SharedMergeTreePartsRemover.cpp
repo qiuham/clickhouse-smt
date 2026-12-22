@@ -17,6 +17,9 @@
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
 
+#include <algorithm>
+#include <limits>
+
 
 namespace ProfileEvents
 {
@@ -31,12 +34,6 @@ namespace ProfileEvents
     extern const Event SharedMergeTreeSnapshotPartsCleanerRuns;
     extern const Event SharedMergeTreeSnapshotPartsCleanerMicroseconds;
     extern const Event SharedMergeTreeSnapshotPartsCleanerPartsMicroseconds;
-}
-
-namespace CurrentMetrics
-{
-    extern const Metric SharedMergeTreeCondemnedPartsInKeeper;
-    extern const Metric SharedMergeTreeBrokenCondemnedPartsInKeeper;
 }
 
 namespace DB
@@ -89,6 +86,25 @@ SharedMergeTreeServerThread::PartJobs SharedMergeTreePartsRemover::collectSnapsh
     return collect(Kind::Snapshot);
 }
 
+/// At most `limit` records ("Bounding the batch keeps the listing and multi-get within the Keeper operation timeout",
+/// `parts_killer_max_condemned_parts_per_batch`): Keeper itself bounds the answer of a big listing.
+static Strings listCondemnedParts(zkutil::ZooKeeper & zookeeper, const String & parent, size_t total, size_t limit)
+{
+    if (total <= limit || !zookeeper.isFeatureEnabled(KeeperFeatureFlag::GET_CHILDREN_RECURSIVE))
+    {
+        Strings names = zookeeper.getChildren(parent);
+        if (names.size() > limit)
+            names.resize(limit);
+        return names;
+    }
+    /// The records come before the locks under them, so the limit is used by records only.
+    Strings names;
+    for (const auto & path : zookeeper.listRecursive(parent, static_cast<uint32_t>(std::min<size_t>(limit, std::numeric_limits<uint32_t>::max()))))
+        if (fs::path(path).parent_path() == fs::path(parent))
+            names.push_back(fs::path(path).filename());
+    return names;
+}
+
 SharedMergeTreeServerThread::PartJobs SharedMergeTreePartsRemover::collect(Kind kind)
 {
     SharedMergeTreeServerThread::PartJobs jobs;
@@ -115,16 +131,19 @@ SharedMergeTreeServerThread::PartJobs SharedMergeTreePartsRemover::collect(Kind 
             return jobs;
     }
 
-    Strings names = zookeeper->getChildren(parent);
-    std::sort(names.begin(), names.end());
-    const size_t total = names.size();
     const auto & server_settings = storage.getContext()->getServerSettings();
+    Strings names;
+    size_t total = 0;
     if (kind == Kind::Condemned)
     {
-        const size_t limit = server_settings[ServerSetting::parts_killer_max_condemned_parts_per_batch];
-        if (names.size() > limit)
-            names.resize(limit);
+        Coordination::Stat parent_stat;
+        zookeeper->exists(parent, &parent_stat);
+        total = parent_stat.numChildren;
+        names = listCondemnedParts(*zookeeper, parent, total, server_settings[ServerSetting::parts_killer_max_condemned_parts_per_batch]);
     }
+    else
+        names = zookeeper->getChildren(parent);
+    std::sort(names.begin(), names.end());
     size_t read_batch = server_settings[ServerSetting::keeper_multiread_batch_size];
     if (read_batch == 0)
         read_batch = std::max<size_t>(1, names.size());
@@ -172,8 +191,8 @@ SharedMergeTreeServerThread::PartJobs SharedMergeTreePartsRemover::collect(Kind 
 
     if (kind == Kind::Condemned)
     {
-        storage.updateKeeperMetric(CurrentMetrics::SharedMergeTreeCondemnedPartsInKeeper, storage.reported_condemned_parts, total);
-        storage.updateKeeperMetric(CurrentMetrics::SharedMergeTreeBrokenCondemnedPartsInKeeper, storage.reported_broken_condemned_parts, broken);
+        storage.reported_condemned_parts.set(total);
+        storage.reported_broken_condemned_parts.set(broken);
     }
     return jobs;
 }

@@ -32,11 +32,6 @@ namespace ProfileEvents
     extern const Event SharedMergeTreeOutdatedPartsConfirmationInvocations;
 }
 
-namespace CurrentMetrics
-{
-    extern const Metric SharedMergeTreeOutdatedPartsInKeeper;
-}
-
 namespace DB
 {
 
@@ -414,7 +409,7 @@ void OutdatedPartsQuorumThread::runImpl()
             }
         }
     }
-    storage.updateKeeperMetric(CurrentMetrics::SharedMergeTreeOutdatedPartsInKeeper, storage.reported_outdated_parts, is_leader ? parts_in_keeper : 0);
+    storage.reported_outdated_parts.set(is_leader ? static_cast<Int64>(parts_in_keeper) : 0);
     if (!is_leader)
         cached_stats_for_deduplication_hashes.clear();
     if (!is_leader && batches.empty())

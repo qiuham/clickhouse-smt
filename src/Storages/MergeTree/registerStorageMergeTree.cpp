@@ -1088,6 +1088,12 @@ static StoragePtr create(const StorageFactory::Arguments & args)
     }
     else
     {
+#if CLICKHOUSE_CLOUD
+        /// "old syntax isn't supported in SMT" (tests/clickhouse-test).
+        if (isShared(args.engine_name))
+            throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                "The old syntax of the engine is not supported for {}, use PARTITION BY and ORDER BY clauses", args.engine_name);
+#endif
         /// Syntax: *MergeTree(..., date, [sample_key], primary_key, index_granularity, ...)
         /// Get date:
         if (!tryGetIdentifierNameInto(engine_args[arg_num], date_column_name))

@@ -1,6 +1,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeInterserverEndpoints.h>
 
 #include <Storages/StorageSharedMergeTree.h>
+#include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeAddress.h>
 #include <Interpreters/Context.h>
@@ -706,7 +707,8 @@ void SharedMergeTreeDataPartsFetchEndpoint::processQuery(const HTMLForm & params
                 /// In-memory metadata and index files only: the column data stays on S3 (design 5.4).
                 auto is_data_file = [](const String & path)
                 {
-                    return path.ends_with(".bin") || path.ends_with(".mrk") || path.ends_with(".mrk2") || path.ends_with(".mrk3")
+                    /// `data.packed` holds all the files of a Packed part, also the columns.
+                    return fs::path(path).filename() == DataPartStorageOnDiskPacked::DATA_FILE_NAME || path.ends_with(".bin") || path.ends_with(".mrk") || path.ends_with(".mrk2") || path.ends_with(".mrk3")
                         || path.ends_with(".cmrk") || path.ends_with(".cmrk2") || path.ends_with(".cmrk3");
                 };
                 if (is_data_file(file.relative_path))

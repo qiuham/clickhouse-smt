@@ -1,4 +1,5 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/Keeper/MetadataStorageFromKeeper.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/Keeper/KeeperRequestCounter.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/StaticDirectoryIterator.h>
 
 #include <Core/BackgroundSchedulePool.h>
@@ -31,6 +32,15 @@ namespace fs = std::filesystem;
 
 namespace ProfileEvents
 {
+    extern const Event MetadataFromKeeperBackgroundCleanupErrors;
+    extern const Event MetadataFromKeeperBackgroundCleanupObjects;
+    extern const Event MetadataFromKeeperBackgroundCleanupTransactions;
+    extern const Event MetadataFromKeeperCacheHit;
+    extern const Event MetadataFromKeeperCacheMiss;
+    extern const Event MetadataFromKeeperCacheUpdateMicroseconds;
+    extern const Event MetadataFromKeeperTransactionCommit;
+    extern const Event MetadataFromKeeperTransactionCommitRetry;
+    extern const Event MetadataFromKeeperUpdateCacheOneLevel;
     extern const Event SharedMergeTreeBlobsListPartsWritten;
     extern const Event SharedMergeTreeBlobsListBlobsWritten;
     extern const Event SharedMergeTreeBlobsListInlineFilesWritten;
@@ -295,6 +305,7 @@ void MetadataStorageFromKeeper::backgroundCleanup()
     }
     catch (...)
     {
+        ProfileEvents::increment(ProfileEvents::MetadataFromKeeperBackgroundCleanupErrors);
         tryLogCurrentException(log, "Cannot clean up old transaction records");
     }
     cleanupPendingCopies();
@@ -626,6 +637,7 @@ void MetadataStorageFromKeeper::cleanupOldTransactions()
         }
     }
 
+    ProfileEvents::increment(ProfileEvents::MetadataFromKeeperBackgroundCleanupTransactions, removed);
     if (removed)
         LOG_INFO(log, "Removed {} old transaction records", removed);
 }
@@ -667,6 +679,7 @@ void MetadataStorageFromKeeper::cleanupPendingCopies() noexcept
     }
     catch (...)
     {
+        ProfileEvents::increment(ProfileEvents::MetadataFromKeeperBackgroundCleanupErrors);
         logCurrentExceptionNoThrow(log, "Cannot clean up pending copy records");
     }
 }
@@ -861,14 +874,21 @@ bool MetadataStorageFromKeeper::getCachedFileSize(const std::string & path, size
 MetadataStorageFromKeeperCache::Node MetadataStorageFromKeeper::readNode(const String & keeper_path) const
 {
     if (auto cached = cache.getNode(keeper_path))
+    {
+        ProfileEvents::increment(ProfileEvents::MetadataFromKeeperCacheHit);
         return *cached;
+    }
+    ProfileEvents::increment(ProfileEvents::MetadataFromKeeperCacheMiss);
 
     auto component_guard = Coordination::setCurrentComponent("MetadataStorageFromKeeper::readNode");
     const UInt64 generation = cache.generation();
     MetadataStorageFromKeeperCache::Node node;
     String data;
-    if (getZooKeeper()->tryGet(keeper_path, data, &node.stat))
-        node.data = std::move(data);
+    {
+        KeeperRequestCounter request_counter;
+        if (getZooKeeper()->tryGet(keeper_path, data, &node.stat))
+            node.data = std::move(data);
+    }
     cache.putNode(keeper_path, node, generation);
     return node;
 }
@@ -876,12 +896,20 @@ MetadataStorageFromKeeperCache::Node MetadataStorageFromKeeper::readNode(const S
 Strings MetadataStorageFromKeeper::readChildren(const String & keeper_path) const
 {
     if (auto cached = cache.getChildren(keeper_path))
+    {
+        ProfileEvents::increment(ProfileEvents::MetadataFromKeeperCacheHit);
         return *cached;
+    }
+    ProfileEvents::increment(ProfileEvents::MetadataFromKeeperCacheMiss);
 
     auto component_guard = Coordination::setCurrentComponent("MetadataStorageFromKeeper::readChildren");
     const UInt64 generation = cache.generation();
     Strings children;
-    auto code = getZooKeeper()->tryGetChildren(keeper_path, children);
+    const auto code = [&]
+    {
+        KeeperRequestCounter request_counter;
+        return getZooKeeper()->tryGetChildren(keeper_path, children);
+    }();
     if (code == Coordination::Error::ZNONODE)
         return {};
     if (code != Coordination::Error::ZOK)
@@ -1070,7 +1098,9 @@ IMetadataStorage::BlobsToRemove MetadataStorageFromKeeper::getBlobsToRemove(cons
 int64_t MetadataStorageFromKeeper::recordAsRemoved(const StoredObjects & blobs)
 {
     auto component_guard = Coordination::setCurrentComponent("MetadataStorageFromKeeper::recordAsRemoved");
-    return blob_manager.recordAsRemoved(*getZooKeeper(), blobs);
+    const int64_t recorded = blob_manager.recordAsRemoved(*getZooKeeper(), blobs);
+    ProfileEvents::increment(ProfileEvents::MetadataFromKeeperBackgroundCleanupObjects, recorded);
+    return recorded;
 }
 
 bool MetadataStorageFromKeeper::hasPendingRemovalBlobs(const StoredObjects & blobs) const
@@ -1103,6 +1133,7 @@ void MetadataStorageFromKeeper::updateCache(
     const std::vector<std::string> & paths, bool recursive, bool enforce_fresh, std::string * serialized_cache_update_description)
 {
     auto component_guard = Coordination::setCurrentComponent("MetadataStorageFromKeeper::updateCache");
+    ProfileEventTimeIncrement<Microseconds> elapsed(ProfileEvents::MetadataFromKeeperCacheUpdateMicroseconds);
     auto zookeeper = getZooKeeper();
     if (enforce_fresh)
         zookeeper->sync(root);
@@ -1110,44 +1141,90 @@ void MetadataStorageFromKeeper::updateCache(
     MetadataStorageFromKeeperCache::Nodes loaded;
     UInt64 generation = 0;
 
-    auto load_node = [&](const String & keeper_path)
+    /// One request for many nodes; returns the nodes in the order of the paths.
+    auto load_nodes = [&](const Strings & keeper_paths)
     {
-        MetadataStorageFromKeeperCache::Node node;
-        String data;
-        if (zookeeper->tryGet(keeper_path, data, &node.stat))
-            node.data = std::move(data);
-        cache.putNode(keeper_path, node, generation);
-        loaded.emplace_back(keeper_path, node);
-        return node;
+        std::vector<MetadataStorageFromKeeperCache::Node> result;
+        result.reserve(keeper_paths.size());
+        if (keeper_paths.empty())
+            return result;
+        const size_t read_batch = KeeperBlobManager::multiReadBatch(*zookeeper, keeper_paths.size(), keeper_paths.front().size() + 64);
+        for (size_t begin = 0; begin < keeper_paths.size(); begin += read_batch)
+        {
+            Strings batch(keeper_paths.begin() + begin, keeper_paths.begin() + std::min(keeper_paths.size(), begin + read_batch));
+            KeeperRequestCounter request_counter(batch.size());
+            auto responses = zookeeper->tryGet(batch);
+            for (size_t i = 0; i < batch.size(); ++i)
+            {
+                MetadataStorageFromKeeperCache::Node node;
+                if (responses[i].error == Coordination::Error::ZOK)
+                {
+                    node.data = std::move(responses[i].data);
+                    node.stat = responses[i].stat;
+                }
+                else if (responses[i].error != Coordination::Error::ZNONODE)
+                    throw zkutil::KeeperException::fromPath(responses[i].error, batch[i]);
+                cache.putNode(batch[i], node, generation);
+                loaded.emplace_back(batch[i], node);
+                result.push_back(std::move(node));
+            }
+        }
+        return result;
     };
 
-    std::function<void(const String &)> load = [&](const String & keeper_path)
+    /// One level of the tree at a time ("a cache update for one level of directory tree").
+    auto load = [&](const String & top_path)
     {
-        auto node = load_node(keeper_path);
-        if (!node.data)
-            return;
-
-        /// A hard-linked file keeps its content in the link record, outside the refreshed subtree: forget it first, so a dropped
-        /// refill (a concurrent invalidation) leaves no entry and reads go to Keeper, never an old record.
-        if (isLink(*node.data))
+        Strings level{top_path};
+        while (!level.empty())
         {
-            const String link_path = blob_manager.linkPath(node.data->substr(LINK_PREFIX.size()));
-            cache.invalidate(link_path);
-            generation = cache.generation();
-            load_node(link_path);
-            return;
-        }
+            ProfileEvents::increment(ProfileEvents::MetadataFromKeeperUpdateCacheOneLevel);
+            const auto nodes = load_nodes(level);
+            Strings links;
+            Strings directories;
+            for (size_t i = 0; i < level.size(); ++i)
+            {
+                if (!nodes[i].data)
+                    continue;
+                if (isLink(*nodes[i].data))
+                    links.push_back(blob_manager.linkPath(nodes[i].data->substr(LINK_PREFIX.size())));
+                else if (recursive && nodes[i].data->empty())
+                    directories.push_back(level[i]);
+            }
 
-        if (recursive && node.data->empty())
-        {
-            Strings children;
-            if (zookeeper->tryGetChildren(keeper_path, children) != Coordination::Error::ZOK)
-                return;
-            if (keeper_path == root)
-                eraseServiceNodes(children);
-            cache.putChildren(keeper_path, children, generation);
-            for (const auto & child : children)
-                load(joinKeeperPath(keeper_path, child));
+            /// A hard-linked file keeps its content in the link record, outside the refreshed subtree: forget it first, so a dropped
+            /// refill (a concurrent invalidation) leaves no entry and reads go to Keeper, never an old record.
+            if (!links.empty())
+            {
+                for (const auto & link_path : links)
+                    cache.invalidate(link_path);
+                generation = cache.generation();
+                load_nodes(links);
+            }
+
+            level.clear();
+            if (directories.empty())
+                break;
+            const size_t read_batch = KeeperBlobManager::multiReadBatch(*zookeeper, directories.size(), directories.front().size() + 64);
+            for (size_t begin = 0; begin < directories.size(); begin += read_batch)
+            {
+                Strings batch(directories.begin() + begin, directories.begin() + std::min(directories.size(), begin + read_batch));
+                KeeperRequestCounter request_counter(batch.size());
+                auto responses = zookeeper->tryGetChildren(batch);
+                for (size_t i = 0; i < batch.size(); ++i)
+                {
+                    if (responses[i].error == Coordination::Error::ZNONODE)
+                        continue;
+                    if (responses[i].error != Coordination::Error::ZOK)
+                        throw zkutil::KeeperException::fromPath(responses[i].error, batch[i]);
+                    Strings children = std::move(responses[i].names);
+                    if (batch[i] == root)
+                        eraseServiceNodes(children);
+                    cache.putChildren(batch[i], children, generation);
+                    for (const auto & child : children)
+                        level.push_back(joinKeeperPath(batch[i], child));
+                }
+            }
         }
     };
 
@@ -1616,7 +1693,12 @@ MetadataStorageFromKeeperTransaction::StagedNode & MetadataStorageFromKeeperTran
     StagedNode node;
     Coordination::Stat stat;
     String data;
-    if (zookeeper->tryGet(keeper_path, data, &stat))
+    const bool exists = [&]
+    {
+        KeeperRequestCounter request_counter;
+        return zookeeper->tryGet(keeper_path, data, &stat);
+    }();
+    if (exists)
     {
         node.base_stat = stat;
         node.base_data = data;
@@ -1627,6 +1709,7 @@ MetadataStorageFromKeeperTransaction::StagedNode & MetadataStorageFromKeeperTran
         {
             Coordination::Stat list_stat;
             String list_data;
+            KeeperRequestCounter request_counter;
             if (zookeeper->tryGet(listNodePath(keeper_path), list_data, &list_stat))
                 expandBlobsList(keeper_path, list_stat, list_data);
         }
@@ -1679,7 +1762,11 @@ Strings MetadataStorageFromKeeperTransaction::stagedChildren(const String & keep
             zookeeper = storage.getZooKeeper();
 
         Strings children;
-        auto code = zookeeper->tryGetChildren(keeper_path, children);
+        const auto code = [&]
+        {
+            KeeperRequestCounter request_counter;
+            return zookeeper->tryGetChildren(keeper_path, children);
+        }();
         if (code != Coordination::Error::ZOK && code != Coordination::Error::ZNONODE)
             throw zkutil::KeeperException::fromPath(code, keeper_path);
         if (keeper_path == storage.root)
@@ -1695,7 +1782,11 @@ Strings MetadataStorageFromKeeperTransaction::stagedChildren(const String & keep
         for (size_t begin = 0; begin < to_read.size(); begin += read_batch)
         {
             Strings batch(to_read.begin() + begin, to_read.begin() + std::min(to_read.size(), begin + read_batch));
-            auto responses = zookeeper->tryGet(batch);
+            auto responses = [&]
+            {
+                KeeperRequestCounter request_counter(batch.size());
+                return zookeeper->tryGet(batch);
+            }();
             for (size_t i = 0; i < batch.size(); ++i)
             {
                 StagedNode node;
@@ -1717,6 +1808,7 @@ Strings MetadataStorageFromKeeperTransaction::stagedChildren(const String & keep
                         lists.push_back(listNodePath(child_path));
             if (!lists.empty())
             {
+                KeeperRequestCounter request_counter(lists.size());
                 auto list_responses = zookeeper->tryGet(lists);
                 for (size_t i = 0; i < lists.size(); ++i)
                     if (list_responses[i].error == Coordination::Error::ZOK)
@@ -2218,7 +2310,11 @@ void MetadataStorageFromKeeperTransaction::resolveRefcounts()
         for (size_t begin = 0; begin < to_read.size(); begin += read_batch)
         {
             Strings batch(to_read.begin() + begin, to_read.begin() + std::min(to_read.size(), begin + read_batch));
-            auto responses = zookeeper->tryGet(batch);
+            auto responses = [&]
+            {
+                KeeperRequestCounter request_counter(batch.size());
+                return zookeeper->tryGet(batch);
+            }();
             for (size_t i = 0; i < batch.size(); ++i)
             {
                 StagedNode node;
@@ -2585,9 +2681,11 @@ MetadataStorageFromKeeperTransaction::CommitResult MetadataStorageFromKeeperTran
     }
 
     /// From here on the multi may have been sent: nothing below throws, an exception is an unknown outcome.
+    ProfileEvents::increment(ProfileEvents::MetadataFromKeeperTransactionCommit);
     Coordination::Responses responses;
     try
     {
+        KeeperRequestCounter request_counter(result.requests.size());
         result.outcome.code = send(responses);
     }
     catch (...)
@@ -2705,6 +2803,7 @@ void MetadataStorageFromKeeperTransaction::commit(const TransactionCommitOptions
             /// send a fresh multi with a fresh transaction id.
             if (with_proof)
                 storage.finishTransaction(transaction_id, /*committed=*/ false);
+            ProfileEvents::increment(ProfileEvents::MetadataFromKeeperTransactionCommitRetry);
             sleepForMilliseconds(5 + thread_local_rng() % 46);
             replayOperations();
             continue;

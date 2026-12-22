@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Common/AggregatedMetrics.h>
 #include <Common/Stopwatch.h>
 #include <Common/ZooKeeper/IKeeper.h>
 #include <Core/Types.h>
@@ -9,6 +10,11 @@
 #include <optional>
 #include <set>
 #include <unordered_map>
+
+namespace CurrentMetrics
+{
+    extern const Metric MetadataFromKeeperCacheObjects;
+}
 
 namespace DB
 {
@@ -103,6 +109,7 @@ private:
 
     std::unordered_map<String, Entry<Node>> nodes TSA_GUARDED_BY(mutex);
     std::unordered_map<String, Entry<Strings>> children TSA_GUARDED_BY(mutex);
+    AggregatedMetrics::GlobalSum cached_objects TSA_GUARDED_BY(mutex) {CurrentMetrics::MetadataFromKeeperCacheObjects};
     Stopwatch clock TSA_GUARDED_BY(mutex);
     AtomicStopwatch last_refresh;
 };

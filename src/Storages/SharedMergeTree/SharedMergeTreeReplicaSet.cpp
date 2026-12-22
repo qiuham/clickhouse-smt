@@ -28,84 +28,6 @@ namespace ProfileEvents
     extern const Event SharedMergeTreeReplicaSetUpdateTaskRuns;
 }
 
-namespace CurrentMetrics
-{
-    extern const Metric SharedMergeTreeMinActiveReplicas;
-    extern const Metric SharedMergeTreeMaxActiveReplicas;
-    extern const Metric SharedMergeTreeMinInactiveReplicas;
-    extern const Metric SharedMergeTreeMaxInactiveReplicas;
-    extern const Metric SharedMergeTreeMinReplicas;
-    extern const Metric SharedMergeTreeMaxReplicas;
-}
-
-namespace
-{
-/// The replica counts of every active SharedMergeTree table (the official metrics are across all tables, so a single table
-/// must never set them directly, agy M4.2). Recalculated from the whole map on every update and on table removal.
-struct ReplicaMetricsRegistry
-{
-    struct Counts
-    {
-        UInt64 active = 0;
-        UInt64 inactive = 0;
-        UInt64 total = 0;
-    };
-    std::mutex mutex;
-    std::map<const void *, Counts> tables;
-
-    void publishLocked()
-    {
-        UInt64 min_active = 0, max_active = 0, min_inactive = 0, max_inactive = 0, min_total = 0, max_total = 0;
-        bool first = true;
-        for (const auto & [_, counts] : tables)
-        {
-            if (first)
-            {
-                min_active = max_active = counts.active;
-                min_inactive = max_inactive = counts.inactive;
-                min_total = max_total = counts.total;
-                first = false;
-            }
-            else
-            {
-                min_active = std::min(min_active, counts.active);
-                max_active = std::max(max_active, counts.active);
-                min_inactive = std::min(min_inactive, counts.inactive);
-                max_inactive = std::max(max_inactive, counts.inactive);
-                min_total = std::min(min_total, counts.total);
-                max_total = std::max(max_total, counts.total);
-            }
-        }
-        CurrentMetrics::set(CurrentMetrics::SharedMergeTreeMinActiveReplicas, static_cast<Int64>(min_active));
-        CurrentMetrics::set(CurrentMetrics::SharedMergeTreeMaxActiveReplicas, static_cast<Int64>(max_active));
-        CurrentMetrics::set(CurrentMetrics::SharedMergeTreeMinInactiveReplicas, static_cast<Int64>(min_inactive));
-        CurrentMetrics::set(CurrentMetrics::SharedMergeTreeMaxInactiveReplicas, static_cast<Int64>(max_inactive));
-        CurrentMetrics::set(CurrentMetrics::SharedMergeTreeMinReplicas, static_cast<Int64>(min_total));
-        CurrentMetrics::set(CurrentMetrics::SharedMergeTreeMaxReplicas, static_cast<Int64>(max_total));
-    }
-
-    void report(const void * key, UInt64 active, UInt64 total)
-    {
-        std::lock_guard lock(mutex);
-        tables[key] = Counts{active, total >= active ? total - active : 0, total};
-        publishLocked();
-    }
-
-    void remove(const void * key)
-    {
-        std::lock_guard lock(mutex);
-        tables.erase(key);
-        publishLocked();
-    }
-};
-
-ReplicaMetricsRegistry & replicaMetricsRegistry()
-{
-    static auto * registry = new ReplicaMetricsRegistry();
-    return *registry;
-}
-}
-
 namespace DB
 {
 
@@ -151,7 +73,6 @@ SharedMergeTreeReplicaSet::~SharedMergeTreeReplicaSet()
 {
     refresh_trigger->reset();
     stop();
-    replicaMetricsRegistry().remove(this);
 }
 
 void SharedMergeTreeReplicaSet::start()
@@ -174,11 +95,9 @@ void SharedMergeTreeReplicaSet::trigger()
 
 void SharedMergeTreeReplicaSet::unregisterMetrics()
 {
-    {
-        std::lock_guard lock(mutex);
-        unregistered = true;
-    }
-    replicaMetricsRegistry().remove(this);
+    std::lock_guard lock(mutex);
+    unregistered = true;
+    metrics.reset();
 }
 
 SharedMergeTreeReplicaSet::SnapshotPtr SharedMergeTreeReplicaSet::getCached() const
@@ -334,7 +253,18 @@ SharedMergeTreeReplicaSet::SnapshotPtr SharedMergeTreeReplicaSet::read(
         cached_changes = changes_at_start;
     }
     if (!unregistered)
-        replicaMetricsRegistry().report(this, active_count, result->replicas.size());
+    {
+        if (!metrics)
+            metrics.emplace();   /// Not before the first read: a table that knows nothing yet is not a table without replicas.
+        const Int64 total = result->replicas.size();
+        const Int64 active = active_count;
+        metrics->min_active.set(active);
+        metrics->max_active.set(active);
+        metrics->min_inactive.set(total - active);
+        metrics->max_inactive.set(total - active);
+        metrics->min_total.set(total);
+        metrics->max_total.set(total);
+    }
     return result;
 }
 

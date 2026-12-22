@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Common/AggregatedMetrics.h>
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
 #include <Core/Types.h>
 #include <Common/Logger.h>
@@ -7,6 +8,11 @@
 #include <atomic>
 #include <mutex>
 
+
+namespace CurrentMetrics
+{
+    extern const Metric CoordinatedMergesWorkerAssignedMerges;
+}
 
 namespace DB
 {
@@ -44,7 +50,7 @@ private:
     Strings claimed;
     Strings failed;
 
-    std::atomic<Int64> reported_assigned {0};
+    AggregatedMetrics::GlobalSum reported_assigned{CurrentMetrics::CoordinatedMergesWorkerAssignedMerges};
 };
 
 }

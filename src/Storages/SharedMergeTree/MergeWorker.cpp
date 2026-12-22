@@ -19,11 +19,6 @@ namespace ProfileEvents
     extern const Event CoordinatedMergesMergeAssignmentRequestMicroseconds;
 }
 
-namespace CurrentMetrics
-{
-    extern const Metric CoordinatedMergesWorkerAssignedMerges;
-}
-
 namespace DB
 {
 
@@ -58,7 +53,7 @@ void MergeWorker::stop()
         claimed.clear();
         failed.clear();
     }
-    StorageSharedMergeTree::updateKeeperMetric(CurrentMetrics::CoordinatedMergesWorkerAssignedMerges, reported_assigned, 0);
+    reported_assigned.set(0);
 }
 
 void MergeWorker::triggerFast()
@@ -76,7 +71,7 @@ void MergeWorker::run()
     if (!storage.isCoordinatedMergesTasksActivated() || storage.is_readonly)
     {
         /// The settings may change at any time: the task stays and follows them.
-        StorageSharedMergeTree::updateKeeperMetric(CurrentMetrics::CoordinatedMergesWorkerAssignedMerges, reported_assigned, 0);
+        reported_assigned.set(0);
         task->scheduleAfter(regular_ms);
         return;
     }
@@ -188,8 +183,7 @@ void MergeWorker::run()
                         failed.insert(failed.end(), now_failed.begin(), now_failed.end());
                     }
                 }
-                StorageSharedMergeTree::updateKeeperMetric(
-                    CurrentMetrics::CoordinatedMergesWorkerAssignedMerges, reported_assigned, static_cast<Int64>(response.assignments.size()));
+                reported_assigned.set(static_cast<Int64>(response.assignments.size()));
                 fast = fast || !response.assignments.empty();
             }
         }

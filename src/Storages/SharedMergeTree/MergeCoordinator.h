@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Common/AggregatedMetrics.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeInterserverEndpoints.h>
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
 #include <Common/Logger.h>
@@ -13,6 +14,12 @@
 #include <set>
 #include <shared_mutex>
 
+
+namespace CurrentMetrics
+{
+    extern const Metric CoordinatedMergesCoordinatorRunningMerges;
+    extern const Metric CoordinatedMergesCoordinatorAssignedMerges;
+}
 
 namespace DB
 {
@@ -132,8 +139,8 @@ private:
     bool waiting_for_view = false;   /// Only the coordinator task.
     UInt64 period_ms = 0;
 
-    std::atomic<Int64> reported_running {0};
-    std::atomic<Int64> reported_assigned {0};
+    AggregatedMetrics::GlobalSum reported_running{CurrentMetrics::CoordinatedMergesCoordinatorRunningMerges};
+    AggregatedMetrics::GlobalSum reported_assigned{CurrentMetrics::CoordinatedMergesCoordinatorAssignedMerges};
 };
 
 }

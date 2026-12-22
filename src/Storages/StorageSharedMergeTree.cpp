@@ -54,13 +54,6 @@
 #include <Interpreters/DatabaseCatalog.h>
 
 
-namespace CurrentMetrics
-{
-    extern const Metric SharedMergeTreeOutdatedPartsInKeeper;
-    extern const Metric SharedMergeTreeCondemnedPartsInKeeper;
-    extern const Metric SharedMergeTreeBrokenCondemnedPartsInKeeper;
-}
-
 namespace ProfileEvents
 {
     extern const Event SharedMergeTreeMetadataCacheHintLoadedFromCache;
@@ -95,7 +88,6 @@ namespace Setting
 
 namespace FailPoints
 {
-    extern const char check_table_inject_retryable_zk_error[];
     extern const char smt_check_part_pause_in_check_data[];
     extern const char smt_check_part_pause_after_check_data[];
     extern const char smt_merge_mutate_intention_freeze_in_destructor[];
@@ -119,7 +111,6 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsSeconds old_parts_lifetime;
     extern const MergeTreeSettingsBool shared_merge_tree_enable_coordinated_merges;
     extern const MergeTreeSettingsBool shared_merge_tree_activate_coordinated_merges_tasks;
-    extern const MergeTreeSettingsUInt64 max_replicated_merges_in_queue;
     extern const MergeTreeSettingsBool shared_merge_tree_use_too_many_parts_count_from_virtual_parts;
     extern const MergeTreeSettingsString disk;
     extern const MergeTreeSettingsString storage_policy;
@@ -1146,9 +1137,9 @@ void StorageSharedMergeTree::shutdown(bool)
     /// format of the table.
     unregisterBlobsListTable();
     replica_set.unregisterMetrics();
-    updateKeeperMetric(CurrentMetrics::SharedMergeTreeOutdatedPartsInKeeper, reported_outdated_parts, 0);
-    updateKeeperMetric(CurrentMetrics::SharedMergeTreeCondemnedPartsInKeeper, reported_condemned_parts, 0);
-    updateKeeperMetric(CurrentMetrics::SharedMergeTreeBrokenCondemnedPartsInKeeper, reported_broken_condemned_parts, 0);
+    reported_outdated_parts.set(0);
+    reported_condemned_parts.set(0);
+    reported_broken_condemned_parts.set(0);
 }
 
 void StorageSharedMergeTree::registerInterserverEndpoint(const String & endpoint_id, InterserverIOEndpointPtr endpoint)
@@ -1293,11 +1284,6 @@ String StorageSharedMergeTree::getTableSharedID() const
     if (path.empty())
         return {};
     return fs::path(path).filename().string();
-}
-
-void StorageSharedMergeTree::updateKeeperMetric(CurrentMetrics::Metric metric, std::atomic<Int64> & reported, Int64 value)
-{
-    CurrentMetrics::add(metric, value - reported.exchange(value));
 }
 
 SharedMergeTreeServerThread::PartJobs StorageSharedMergeTree::collectCondemnedParts()
@@ -2190,8 +2176,9 @@ void StorageSharedMergeTree::onActionLockRemove(StorageActionBlockType action_ty
 
 size_t StorageSharedMergeTree::getMaxMergeTasks() const
 {
-    return std::min<size_t>(getContext()->getMergeMutateExecutor()->getMaxTasksCount(),
-        (*getSettings())[MergeTreeSetting::max_replicated_merges_in_queue]);
+    /// Not `max_replicated_merges_in_queue`: it bounds the queue of ReplicatedMergeTree (01451: "depends on
+    /// max_replicated_merges_in_queue" does not run with SharedMergeTree).
+    return getContext()->getMergeMutateExecutor()->getMaxTasksCount();
 }
 
 size_t StorageSharedMergeTree::getClaimedAndRunningMerges() const
@@ -2505,7 +2492,7 @@ bool StorageSharedMergeTree::optimize(
         if (failure.reason == SelectMergeFailure::Reason::NOTHING_TO_MERGE)
             return true;
         if (settings[Setting::optimize_throw_if_noop])
-            throw Exception(failure.explanation, ErrorCodes::CANNOT_ASSIGN_OPTIMIZE);
+            throw Exception(ErrorCodes::CANNOT_ASSIGN_OPTIMIZE, "Cannot select parts for optimization: {}", failure.explanation.text);
         LOG_INFO(log, "Cannot OPTIMIZE table: {}", failure.explanation.text);
         return false;
     };
@@ -2730,10 +2717,6 @@ std::optional<CheckResult> StorageSharedMergeTree::checkDataNext(DataValidationT
     {
         try
         {
-            fiu_do_on(FailPoints::check_table_inject_retryable_zk_error,
-            {
-                throw Coordination::Exception(Coordination::Error::ZCONNECTIONLOSS, "Injected retryable ZooKeeper error for the check_table_inject_retryable_zk_error failpoint");
-            });
             /// The positions of the two official pause points are inferred [推断]: around the check of the data.
             FailPointInjection::pauseFailPoint(FailPoints::smt_check_part_pause_in_check_data);
             bool is_broken_projection = false;

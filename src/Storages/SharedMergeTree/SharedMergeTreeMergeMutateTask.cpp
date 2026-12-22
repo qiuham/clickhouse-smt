@@ -309,6 +309,9 @@ void SharedMergeTreeMergeMutateTask::commit()
         cached_index_marks = merge_task->releaseCachedIndexMarks();
     }
     part->is_prewarmed = true;
+    /// As MutateFromLogEntryTask::finalize (the merge task and the writer do it themselves).
+    if (is_mutation)
+        part->getDataPartStorage().setPreferredFileOrder(part->getPreferredFileOrder());
     merge_task.reset();
     mutate_task.reset();
 

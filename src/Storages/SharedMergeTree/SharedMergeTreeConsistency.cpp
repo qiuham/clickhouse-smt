@@ -76,16 +76,17 @@ void StorageSharedMergeTree::syncForSequentialConsistency(ContextPtr query_conte
     const UInt64 max_backoff = query_context->getSettingsRef()[Setting::shared_merge_tree_sequential_consistency_max_parts_update_backoff_ms];
     const UInt64 max_retries = query_context->getSettingsRef()[Setting::shared_merge_tree_sequential_consistency_parts_update_max_retries];
     UInt64 backoff = std::max<UInt64>(initial_backoff, 1);
-    /// At least one attempt (max_retries == 0 still refreshes once).
+    /// At least one attempt (max_retries == 0 still refreshes once). Only these settings decide the number and the delays.
     for (UInt64 retry = 0; retry <= max_retries; ++retry)
     {
-        parts_updater.updateFromKeeper(/*force=*/ true);
-        if (parts_updater.getAppliedViewZxid() >= target_view_zxid)
+        if (parts_updater.tryUpdateFromKeeper() && parts_updater.getAppliedViewZxid() >= target_view_zxid)
             return;
         if (shutdown_called || partial_shutdown_event.tryWait(0))
             throw Exception(ErrorCodes::ABORTED, "The table is shut down while waiting for sequential consistency");
         if (auto element = query_context->getProcessListElementSafe())
             element->checkTimeLimit();
+        if (retry == max_retries)
+            break;
         sleepForMilliseconds(backoff);
         backoff = std::min(backoff * 2, max_backoff);
     }

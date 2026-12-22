@@ -642,7 +642,8 @@ struct NewPart
     int64_t partition_czxid = 0;
 };
 
-NewPart allocateNewPart(StorageSharedMergeTree & table, const String & partition_id, const zkutil::ZooKeeperPtr & zookeeper)
+/// `level`: the merge level the new part keeps from its source (MergeTreeData::getLevelForAdoptedPart).
+NewPart allocateNewPart(StorageSharedMergeTree & table, const String & partition_id, UInt32 level, const zkutil::ZooKeeperPtr & zookeeper)
 {
     auto metadata = table.getSharedDisk()->getMetadataStorage();
     for (size_t i = 0; i < 1000; ++i)
@@ -650,7 +651,7 @@ NewPart allocateNewPart(StorageSharedMergeTree & table, const String & partition
         NewPart part;
         part.lock = table.allocateBlockNumber(partition_id, withoutFaults(zookeeper), {}, serializeCommittingBlockOpToString(CommittingBlock::Op::NewPart));
         part.lock_ref = statLock(zookeeper, part.lock->getPath());
-        part.name = partName(MergeTreePartInfo(partition_id, part.lock->getNumber(), part.lock->getNumber(), 0, 0));
+        part.name = partName(MergeTreePartInfo(partition_id, part.lock->getNumber(), part.lock->getNumber(), level, 0));
         const fs::path dir = fs::path(table.getSharedPathOnDisk()) / part.name;
         metadata->invalidateCache(dir);
         if (metadata->existsFileOrDirectory(dir))
@@ -740,6 +741,8 @@ std::optional<PartitionCommandResultInfo> StorageSharedMergeTree::attachSharedPa
     auto check_interrupted = makeCheckInterrupted(*this);
     auto metadata = getSharedDisk()->getMetadataStorage();
     const String shared_path = getSharedPathOnDisk();
+    /// As ReplicatedMergeTreeSink::writeExistingPart: a merged part of a special engine is known to be collapsed.
+    const UInt32 level = merging_params.mode != MergingParams::Ordinary && MergeTreePartInfo::fromPartName(source_name, format_version).level > 0 ? 1 : 0;
     for (size_t retry = 0; retry < MAX_RETRIES; ++retry)
     {
         check_interrupted();
@@ -753,7 +756,7 @@ std::optional<PartitionCommandResultInfo> StorageSharedMergeTree::attachSharedPa
         auto zookeeper = getZooKeeper();
         auto alter_version = readAlterPartitionVersion(*this, zookeeper);
         assertStructureVersion(*this, zookeeper, metadata_snapshot);
-        auto target = allocateNewPart(*this, partition_id, zookeeper);
+        auto target = allocateNewPart(*this, partition_id, level, zookeeper);
 
         /// One disk transaction: the source directory moved under the new name (its file records go as they are, so a
         /// blobs.list part is published too), the record, the notifications, the lock.
@@ -840,7 +843,7 @@ std::optional<PartitionCommandResultInfo> StorageSharedMergeTree::attachSharedPa
     throw Exception(ErrorCodes::ABORTED, "Cannot execute {}: another partition command is always in flight", what);
 }
 
-void StorageSharedMergeTree::syncPartsAfterPartitionCommand(bool cross_table_command, const String & partition_id)
+void StorageSharedMergeTree::syncPartsAfterPartitionCommand(bool cross_table_command, const String & partition_id, bool is_attach)
 {
     /// After a command is applied: this replica sees it at once (design 5.12). The cross-table commands (MOVE/REPLACE/ATTACH)
     /// follow `shared_merge_tree_sync_parts_on_partition_operations`; the others follow `alter_sync` (design 5.7): 0 does not
@@ -859,7 +862,9 @@ void StorageSharedMergeTree::syncPartsAfterPartitionCommand(bool cross_table_com
     else if (query_context)
     {
         alter_sync = query_context->getSettingsRef()[Setting::alter_sync];
-        sync = alter_sync >= 1;
+        /// ATTACH is one of the commands of the setting ("after MOVE|REPLACE|ATTACH partition operations").
+        sync = alter_sync >= 1
+            || (is_attach && query_context->getSettingsRef()[Setting::shared_merge_tree_sync_parts_on_partition_operations]);
     }
     parts_updater.trigger();
     background_operations_assignee.trigger();
@@ -1299,7 +1304,7 @@ PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
         result.push_back(std::move(*published));
     }
     if (!result.empty())
-        syncPartsAfterPartitionCommand(/*cross_table_command=*/ false, "");
+        syncPartsAfterPartitionCommand(/*cross_table_command=*/ false, "", /*is_attach=*/ true);
     return result;
 }
 
@@ -1408,7 +1413,8 @@ void StorageSharedMergeTree::replacePartitionFromById(
             /// The record instance of the source in the same multi: a source changed meanwhile makes the command read again.
             ops.emplace_back(makeCheckStatRequest(
                 fs::path(source.zookeeper_path) / "parts" / partition_id / source_part.name, source_part.stat.version, source_part.stat.czxid));
-            auto target = allocateNewPart(*this, partition_id, zookeeper);
+            const auto level = getLevelForAdoptedPart(source, MergeTreePartInfo::fromPartName(source_part.name, format_version).level);
+            auto target = allocateNewPart(*this, partition_id, level, zookeeper);
             hardlinkPart(*metadata, *transaction, fs::path(source_shared_path) / source_part.name, fs::path(shared_path) / target.name);
             /// The new part is a part of this table: its structure version is the one of this table (as RMT writes
             /// `metadata_version_to_write` of the destination when it clones).
@@ -1526,7 +1532,8 @@ void StorageSharedMergeTree::movePartitionToTable(const StoragePtr & dest_table,
         {
             ops.emplace_back(makeCheckStatRequest(
                 fs::path(zookeeper_path) / "parts" / partition_id / source_part.name, source_part.stat.version, source_part.stat.czxid));
-            auto target = allocateNewPart(*dest, partition_id, zookeeper);
+            const auto level = dest->getLevelForAdoptedPart(*this, MergeTreePartInfo::fromPartName(source_part.name, format_version).level);
+            auto target = allocateNewPart(*dest, partition_id, level, zookeeper);
             hardlinkPart(*metadata, *transaction, fs::path(shared_path) / source_part.name, fs::path(dest_shared_path) / target.name);
             PartRecord record;
             record.metadata_version = dest_metadata_snapshot->getMetadataVersion();

@@ -33,12 +33,6 @@ namespace ProfileEvents
     extern const Event CoordinatedMergesMergeAssignmentResponseMicroseconds;
 }
 
-namespace CurrentMetrics
-{
-    extern const Metric CoordinatedMergesCoordinatorRunningMerges;
-    extern const Metric CoordinatedMergesCoordinatorAssignedMerges;
-}
-
 namespace DB
 {
 
@@ -235,8 +229,8 @@ void MergeCoordinator::updateMetrics()
         running = static_cast<Int64>(intentions);
         assigned_count = static_cast<Int64>(assigned.size());
     }
-    StorageSharedMergeTree::updateKeeperMetric(CurrentMetrics::CoordinatedMergesCoordinatorRunningMerges, reported_running, running);
-    StorageSharedMergeTree::updateKeeperMetric(CurrentMetrics::CoordinatedMergesCoordinatorAssignedMerges, reported_assigned, assigned_count);
+    reported_running.set(running);
+    reported_assigned.set(assigned_count);
 }
 
 std::unique_lock<SharedMutex> MergeCoordinator::lockExclusively() const

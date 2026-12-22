@@ -4,11 +4,19 @@
 #include <IO/ReadHelpers.h>
 #include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
+#include <Common/ProfileEvents.h>
 #include <Common/ZooKeeper/ZooKeeperIO.h>
 
 #include <filesystem>
 
 namespace fs = std::filesystem;
+
+namespace ProfileEvents
+{
+    extern const Event MetadataFromKeeperCacheHit;
+    extern const Event MetadataFromKeeperCacheMiss;
+    extern const Event MetadataFromKeeperCacheTooManyInvalidated;
+}
 
 namespace DB
 {
@@ -39,6 +47,7 @@ void MetadataStorageFromKeeperCache::clear()
     nodes.clear();
     children.clear();
     invalidated_paths.clear();
+    cached_objects.set(0);
     ++current_generation;
 }
 
@@ -60,6 +69,7 @@ void MetadataStorageFromKeeperCache::noteInvalidated(const String & path)
     {
         /// Never drop old invalidation proofs (a deleted path could be revived by a late hint): block every hint until the
         /// next fresh Keeper load instead.
+        ProfileEvents::increment(ProfileEvents::MetadataFromKeeperCacheTooManyInvalidated);
         invalidated_paths.clear();
         hints_blocked = true;
         return;
@@ -115,6 +125,7 @@ std::optional<MetadataStorageFromKeeperCache::Node> MetadataStorageFromKeeperCac
     if (!isFresh(it->second.inserted_at_seconds))
     {
         nodes.erase(it);
+        cached_objects.set(nodes.size());
         return {};
     }
     return it->second.value;
@@ -130,6 +141,7 @@ void MetadataStorageFromKeeperCache::putNode(const String & path, Node node, UIn
     /// A fresh Keeper read of this node proves its current instance: the invalidation marker for the path is resolved.
     invalidated_paths.erase(path);
     nodes[path] = {std::move(node), static_cast<UInt64>(clock.elapsedSeconds())};
+    cached_objects.set(nodes.size());
 }
 
 bool MetadataStorageFromKeeperCache::putNodeFromHint(const String & path, Node node, UInt64 read_generation)
@@ -163,6 +175,7 @@ bool MetadataStorageFromKeeperCache::putNodeFromHint(const String & path, Node n
             return false;   /// Keep what this server knows (the next Keeper read decides).
     }
     nodes[path] = {std::move(node), static_cast<UInt64>(clock.elapsedSeconds())};
+    cached_objects.set(nodes.size());
     return true;
 }
 
@@ -215,6 +228,7 @@ void MetadataStorageFromKeeperCache::invalidate(const String & path)
 {
     std::lock_guard lock(mutex);
     nodes.erase(path);
+    cached_objects.set(nodes.size());
     children.erase(path);
     children.erase(fs::path(path).parent_path());
     noteInvalidated(path);
@@ -226,6 +240,7 @@ void MetadataStorageFromKeeperCache::invalidateSubtree(const String & path)
     std::lock_guard lock(mutex);
     const String prefix = path + "/";
     std::erase_if(nodes, [&](const auto & entry) { return entry.first == path || entry.first.starts_with(prefix); });
+    cached_objects.set(nodes.size());
     std::erase_if(children, [&](const auto & entry) { return entry.first == path || entry.first.starts_with(prefix); });
     children.erase(fs::path(path).parent_path());
     noteInvalidated(path);
@@ -236,6 +251,7 @@ void MetadataStorageFromKeeperCache::dropEntry(const String & path)
 {
     std::lock_guard lock(mutex);
     nodes.erase(path);
+    cached_objects.set(nodes.size());
     children.erase(path);
     children.erase(fs::path(path).parent_path());
     ++current_generation;
@@ -263,6 +279,7 @@ void MetadataStorageFromKeeperCache::removeExpired()
     const UInt64 interval = cleanup_interval_seconds;
     auto expired = [now, interval](UInt64 inserted_at_seconds) { return now >= static_cast<double>(inserted_at_seconds + interval); };
     std::erase_if(nodes, [&](const auto & entry) { return expired(entry.second.inserted_at_seconds); });
+    cached_objects.set(nodes.size());
     std::erase_if(children, [&](const auto & entry) { return expired(entry.second.inserted_at_seconds); });
 }
 

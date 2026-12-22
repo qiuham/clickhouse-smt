@@ -2,6 +2,7 @@
 
 #include <Core/Types.h>
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
+#include <Common/AggregatedMetrics.h>
 #include <Common/Logger.h>
 #include <Common/ZooKeeper/IKeeper.h>
 
@@ -11,8 +12,19 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
+
+namespace CurrentMetrics
+{
+    extern const Metric SharedMergeTreeMinActiveReplicas;
+    extern const Metric SharedMergeTreeMinInactiveReplicas;
+    extern const Metric SharedMergeTreeMinReplicas;
+    extern const Metric SharedMergeTreeMaxActiveReplicas;
+    extern const Metric SharedMergeTreeMaxInactiveReplicas;
+    extern const Metric SharedMergeTreeMaxReplicas;
+}
 
 namespace zkutil
 {
@@ -124,6 +136,17 @@ private:
     std::chrono::steady_clock::time_point last_read_time;
     bool has_read TSA_GUARDED_BY(mutex) = false;
     bool unregistered TSA_GUARDED_BY(mutex) = false;
+    /// The counts of this table in the metrics over all the tables of the server.
+    struct Metrics
+    {
+        AggregatedMetrics::GlobalQuantile min_active{CurrentMetrics::SharedMergeTreeMinActiveReplicas};
+        AggregatedMetrics::GlobalQuantile max_active{CurrentMetrics::SharedMergeTreeMaxActiveReplicas};
+        AggregatedMetrics::GlobalQuantile min_inactive{CurrentMetrics::SharedMergeTreeMinInactiveReplicas};
+        AggregatedMetrics::GlobalQuantile max_inactive{CurrentMetrics::SharedMergeTreeMaxInactiveReplicas};
+        AggregatedMetrics::GlobalQuantile min_total{CurrentMetrics::SharedMergeTreeMinReplicas};
+        AggregatedMetrics::GlobalQuantile max_total{CurrentMetrics::SharedMergeTreeMaxReplicas};
+    };
+    std::optional<Metrics> metrics;
     mutable std::mutex mutex;
     SnapshotPtr cached;
     Watch watch;

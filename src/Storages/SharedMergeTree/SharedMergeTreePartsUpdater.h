@@ -60,7 +60,10 @@ public:
     /// One full round of both stages, synchronously; throws on Keeper errors; returns whether nothing was left for later.
     /// `force` (SYSTEM SYNC REPLICA, activation) runs the first stage even if it is stopped and retries until the view is
     /// complete (or throws UNFINISHED).
-    bool updateFromKeeper(bool force);
+    /// `startup`: the first load of the parts (the setting `..._from_replicas_on_startup` is for it).
+    bool updateFromKeeper(bool force, bool startup = false);
+    /// One attempt of the forced update, for a caller with its own retries. Returns whether the view is complete.
+    bool tryUpdateFromKeeper(bool startup = false);
     /// Only the first stage (SYSTEM SYNC REPLICA ... PULL).
     void pullVirtualParts();
     /// A direct Keeper refresh of the first stage, ignoring the leader cache (design 5.5 merge predicate, 5.10 bypass list).
@@ -131,7 +134,7 @@ private:
     /// Both return whether every partition was handled (none left for a later round). `force_direct` bypasses the leader
     /// snapshot (SYSTEM SYNC REPLICA, activation, sequential consistency, the merge predicate candidates, design 5.10).
     bool updateVirtualParts(bool force_direct = false);
-    bool catchUpLocally(bool force);
+    bool catchUpLocally(bool force, bool startup = false);
 
     /// What the second stage has to do for the current view.
     struct CatchUpPlan

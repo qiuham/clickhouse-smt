@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Common/AggregatedMetrics.h>
 #include <Common/ActionBlocker.h>
 #include <Storages/MergeTree/AsyncBlockIDsCache.h>
 #include <Storages/MergeTree/EphemeralLockInZooKeeper.h>
@@ -32,6 +33,13 @@
 #include <expected>
 #include <list>
 
+
+namespace CurrentMetrics
+{
+    extern const Metric SharedMergeTreeOutdatedPartsInKeeper;
+    extern const Metric SharedMergeTreeCondemnedPartsInKeeper;
+    extern const Metric SharedMergeTreeBrokenCondemnedPartsInKeeper;
+}
 
 namespace DB
 {
@@ -292,10 +300,9 @@ public:
     SharedMergeTreeServerThread::PartJobs collectCondemnedParts();
     SharedMergeTreeServerThread::PartJobs collectSnapshotParts();
     /// The `*InKeeper` metrics are shared by all tables: each table adds the difference to what it reported before.
-    static void updateKeeperMetric(CurrentMetrics::Metric metric, std::atomic<Int64> & reported, Int64 value);
-    std::atomic<Int64> reported_outdated_parts {0};
-    std::atomic<Int64> reported_condemned_parts {0};
-    std::atomic<Int64> reported_broken_condemned_parts {0};
+    AggregatedMetrics::GlobalSum reported_outdated_parts{CurrentMetrics::SharedMergeTreeOutdatedPartsInKeeper};
+    AggregatedMetrics::GlobalSum reported_condemned_parts{CurrentMetrics::SharedMergeTreeCondemnedPartsInKeeper};
+    AggregatedMetrics::GlobalSum reported_broken_condemned_parts{CurrentMetrics::SharedMergeTreeBrokenCondemnedPartsInKeeper};
 
     const String zookeeper_path;
     const String replica_name;
@@ -521,7 +528,7 @@ private:
     void dropPartitionById(const String & partition_id, bool detach);
     void replacePartitionFromById(
         StorageSharedMergeTree & source, const String & partition_id, bool replace, const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context);
-    void syncPartsAfterPartitionCommand(bool cross_table_command, const String & partition_id);
+    void syncPartsAfterPartitionCommand(bool cross_table_command, const String & partition_id, bool is_attach = false);
     bool partIsAssignedToBackgroundOperation(const DataPartPtr & part) const override;
     void attachRestoredParts(MutableDataPartsVector && parts, const std::optional<ZooKeeperRetriesInfo> & zookeeper_retries_info) override;
 

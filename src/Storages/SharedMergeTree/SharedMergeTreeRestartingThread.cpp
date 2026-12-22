@@ -277,7 +277,7 @@ SharedMergeTreeStartupResult SharedMergeTreeRestartingThread::tryStartup()
 
         /// A new session first sees the whole current set of parts, then it accepts writes (design 5.11).
         const bool first_load = !storage.parts_loaded_once;
-        storage.parts_updater.updateFromKeeper(/*force=*/ true);
+        storage.parts_updater.updateFromKeeper(/*force=*/ true, /*startup=*/ first_load);
         /// From now on reads are served from the local parts, even while the session is lost (design 5.11).
         storage.parts_loaded_once = true;
         /// As StorageReplicatedMergeTree after loadDataParts: the caches are prewarmed once, after the first load of the parts

@@ -315,18 +315,23 @@ void SharedMergeTreeSinkPatch::onFinish()
             PartLog::addNewPart(storage.getContext(),
                 PartLog::PartLogEntry(part, p.part->watch.elapsedNanoseconds()), {}, ExecutionStatus(0));
             storage.incrementInsertedPartsProfileEvent(part->getType());
-            /// Read your writes (design 5.3): load the patch into the local set at once, as SharedMergeTreeSink does, so an
-            /// immediately following SELECT on this replica sees it (agy M3.3).
-            try
-            {
-                if (!storage.loadSharedPartFromKeeper(part->name))
-                    storage.parts_updater.trigger();
-            }
-            catch (Exception & e)
-            {
-                storage.parts_updater.trigger();
-                LOG_WARNING(log, "The patch part {} is committed, but was not loaded on this replica: {}", part->name, e.message());
-            }
+        }
+        /// Read your writes (design 5.3): "immediately visible in SELECT queries" on this replica, as SharedMergeTreeSink. All
+        /// the patches of the update, or an error that says the update is committed: a repeated UPDATE is applied twice.
+        try
+        {
+            bool all_loaded = true;
+            for (auto & p : published)
+                all_loaded &= storage.loadSharedPartFromKeeper(p.part->temp_part->part->name);
+            /// A patch is merged or removed already: a full view shows what replaced it.
+            if (!all_loaded)
+                storage.parts_updater.updateFromKeeper(/*force=*/ true);
+        }
+        catch (Exception & e)
+        {
+            storage.parts_updater.trigger();
+            e.addMessage("The lightweight update is committed (do not repeat it), but its patch parts were not loaded on this replica");
+            throw;
         }
         storage.parts_updater.trigger();
         storage.merge_selecting_task.trigger();

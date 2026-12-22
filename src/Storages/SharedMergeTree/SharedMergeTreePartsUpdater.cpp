@@ -82,37 +82,66 @@ namespace
 
 constexpr size_t MAX_FORCED_ATTEMPTS = 10;
 
-/// Reads the records of the partition: the stat before, the names, the records, the stat after; taken only if the stat did
-/// not change meanwhile (design 5.4, first stage, item 3).
-std::optional<VirtualParts::Partition> readPartition(const zkutil::ZooKeeperPtr & zookeeper, const String & partition_path, size_t batch_size)
+/// Reads the records of the partitions together: the stats before with the names, the records, the stats after. A partition is
+/// taken only if its stat did not change meanwhile (design 5.4, first stage, item 3); each is decided on its own.
+std::vector<std::optional<VirtualParts::Partition>> readPartitions(
+    const zkutil::ZooKeeperPtr & zookeeper, const Strings & partition_paths, size_t batch_size)
 {
-    VirtualParts::Partition partition;
-    Strings names;
-    if (zookeeper->tryGetChildren(partition_path, names, &partition.stat) != Coordination::Error::ZOK)
-        return {};
-
-    for (size_t begin = 0; begin < names.size(); begin += batch_size)
+    std::vector<std::optional<VirtualParts::Partition>> result(partition_paths.size());
+    struct Record
     {
-        Strings paths;
-        for (size_t i = begin; i < std::min(names.size(), begin + batch_size); ++i)
-            paths.push_back(fs::path(partition_path) / names[i]);
-        auto responses = zookeeper->tryGet(paths);
-        for (size_t i = 0; i < paths.size(); ++i)
+        size_t partition;
+        String name;
+    };
+    std::vector<Record> records;
+    Strings record_paths;
+    auto lists = zookeeper->tryGetChildren(partition_paths);
+    for (size_t i = 0; i < partition_paths.size(); ++i)
+    {
+        if (lists[i].error == Coordination::Error::ZNONODE)
+            continue;
+        if (lists[i].error != Coordination::Error::ZOK)
+            throw zkutil::KeeperException::fromPath(lists[i].error, partition_paths[i]);
+        result[i].emplace();
+        result[i]->stat = lists[i].stat;
+        for (auto & name : lists[i].names)
         {
-            if (responses[i].error == Coordination::Error::ZNONODE)
-                return {};
-            if (responses[i].error != Coordination::Error::ZOK)
-                throw zkutil::KeeperException::fromPath(responses[i].error, paths[i]);
-            partition.records[names[begin + i]] = {responses[i].data, responses[i].stat};
+            record_paths.push_back(fs::path(partition_paths[i]) / name);
+            records.push_back({i, std::move(name)});
         }
     }
 
-    Coordination::Stat stat_after;
-    if (!zookeeper->exists(partition_path, &stat_after)
-        || stat_after.czxid != partition.stat.czxid || stat_after.version != partition.stat.version
-        || stat_after.cversion != partition.stat.cversion || stat_after.pzxid != partition.stat.pzxid)
-        return {};
-    return partition;
+    for (size_t begin = 0; begin < records.size(); begin += batch_size)
+    {
+        const size_t end = std::min(records.size(), begin + batch_size);
+        auto responses = zookeeper->tryGet(Strings(record_paths.begin() + begin, record_paths.begin() + end));
+        for (size_t i = begin; i < end; ++i)
+        {
+            auto & response = responses[i - begin];
+            auto & partition = result[records[i].partition];
+            if (response.error == Coordination::Error::ZNONODE)
+                partition.reset();
+            else if (response.error != Coordination::Error::ZOK)
+                throw zkutil::KeeperException::fromPath(response.error, record_paths[i]);
+            else if (partition)
+                partition->records[records[i].name] = {std::move(response.data), response.stat};
+        }
+    }
+
+    auto stats_after = zookeeper->exists(partition_paths);
+    for (size_t i = 0; i < partition_paths.size(); ++i)
+    {
+        if (stats_after[i].error != Coordination::Error::ZOK && stats_after[i].error != Coordination::Error::ZNONODE)
+            throw zkutil::KeeperException::fromPath(stats_after[i].error, partition_paths[i]);
+        if (!result[i])
+            continue;
+        const auto & before = result[i]->stat;
+        const auto & after = stats_after[i].stat;
+        if (stats_after[i].error == Coordination::Error::ZNONODE || after.czxid != before.czxid || after.version != before.version
+            || after.cversion != before.cversion || after.pzxid != before.pzxid)
+            result[i].reset();
+    }
+    return result;
 }
 
 }
@@ -245,21 +274,34 @@ bool SharedMergeTreePartsUpdater::pullVirtualPartsDirect()
     return false;
 }
 
-bool SharedMergeTreePartsUpdater::updateFromKeeper(bool force)
+bool SharedMergeTreePartsUpdater::tryUpdateFromKeeper(bool startup)
+{
+    bool complete = false;
+    {
+        std::lock_guard lock(update_mutex);
+        /// SYSTEM SYNC REPLICA and the activation read Keeper directly (design 5.10 bypass list).
+        complete = updateVirtualParts(/*force_direct=*/ true);
+    }
+    return catchUpLocally(/*force=*/ true, startup) && complete;
+}
+
+bool SharedMergeTreePartsUpdater::updateFromKeeper(bool force, bool startup)
 {
     /// `force` (SYSTEM SYNC REPLICA, the activation of the replica): both stages must finish with a complete view, or throw.
     for (size_t attempt = 0;; ++attempt)
     {
-        bool complete = true;
-        if (force || !update_blocker.isCancelled())
+        if (!force)
         {
-            std::lock_guard lock(update_mutex);
-            /// SYSTEM SYNC REPLICA and the activation read Keeper directly (design 5.10 bypass list).
-            complete = updateVirtualParts(/*force_direct=*/ force);
+            bool complete = true;
+            if (!update_blocker.isCancelled())
+            {
+                std::lock_guard lock(update_mutex);
+                complete = updateVirtualParts();
+            }
+            return catchUpLocally(/*force=*/ false) && complete;
         }
-        complete = catchUpLocally(force) && complete;
-        if (complete || !force)
-            return complete;
+        if (tryUpdateFromKeeper(startup))
+            return true;
         if (attempt + 1 == MAX_FORCED_ATTEMPTS)
             throw Exception(ErrorCodes::UNFINISHED, "The parts of table {} kept changing while they were updated",
                 storage.getStorageID().getNameForLogs());
@@ -271,6 +313,7 @@ bool SharedMergeTreePartsUpdater::updateFromKeeper(bool force)
 bool SharedMergeTreePartsUpdater::updateVirtualParts(bool force_direct)
 {
     ProfileEvents::increment(ProfileEvents::SharedMergeTreeVirtualPartsUpdates);
+    ProfileEventTimeIncrement<Microseconds> elapsed(ProfileEvents::SharedMergeTreeVirtualPartsUpdateMicroseconds);
     const UInt64 round = ++rounds_started;
     const bool is_leader = storage.parts_update_leader.isLeader();
     const auto settings_for_leader = storage.getSettings();
@@ -410,7 +453,6 @@ bool SharedMergeTreePartsUpdater::updateVirtualParts(bool force_direct)
     ProfileEvents::increment(ProfileEvents::SharedMergeTreeVirtualPartsUpdatesFromZooKeeper);
     if (is_leader)
         ProfileEvents::increment(ProfileEvents::SharedMergeTreeVirtualPartsUpdatesByLeader);
-    ProfileEventTimeIncrement<Microseconds> elapsed(ProfileEvents::SharedMergeTreeVirtualPartsUpdateMicroseconds);
     ProfileEventTimeIncrement<Microseconds> elapsed_zk(ProfileEvents::SharedMergeTreeVirtualPartsUpdatesFromZooKeeperMicroseconds);
     const fs::path table_path = storage.zookeeper_path;
     const auto settings = storage.getSettings();
@@ -524,9 +566,14 @@ bool SharedMergeTreePartsUpdater::updateVirtualParts(bool force_direct)
     /// `shared_merge_tree_virtual_parts_discovery_batch` partitions at a time.
     for (size_t begin = 0; begin < changed.size(); begin += discovery_batch)
     {
-        for (size_t i = begin; i < std::min(changed.size(), begin + discovery_batch); ++i)
+        const size_t end = std::min(changed.size(), begin + discovery_batch);
+        Strings partition_paths;
+        for (size_t i = begin; i < end; ++i)
+            partition_paths.push_back(table_path / "parts" / changed[i]);
+        auto read = readPartitions(zookeeper, partition_paths, read_batch);
+        for (size_t i = begin; i < end; ++i)
         {
-            auto partition = readPartition(zookeeper, table_path / "parts" / changed[i], read_batch);
+            auto & partition = read[i - begin];
             if (!partition)
             {
                 /// Changed while it was read, or removed: no decision on it until it is read consistently.
@@ -1067,7 +1114,7 @@ SharedMergeTreePartsUpdater::CatchUpResult SharedMergeTreePartsUpdater::schedule
     return result;
 }
 
-bool SharedMergeTreePartsUpdater::catchUpLocally(bool force)
+bool SharedMergeTreePartsUpdater::catchUpLocally(bool force, bool startup)
 {
     /// Synchronous (activation, SYSTEM SYNC REPLICA): a complete view is needed before going on (design 5.11). The parts are
     /// shared with the background: a part loaded by it is taken, a part it is loading is waited for, the others are loaded
@@ -1104,10 +1151,10 @@ bool SharedMergeTreePartsUpdater::catchUpLocally(bool force)
                 for (;;)
                 {
                     const auto settings = storage.getSettings();
-                    const bool startup_fetch = force
+                    const bool peer_fetch = startup
                         ? (*settings)[MergeTreeSetting::shared_merge_tree_try_fetch_part_in_memory_data_from_replicas_on_startup]
                         : (*settings)[MergeTreeSetting::shared_merge_tree_try_fetch_part_in_memory_data_from_replicas];
-                    auto acquired = acquire(part, plan.id, /*take=*/ true, startup_fetch ? "peer" : "disk");
+                    auto acquired = acquire(part, plan.id, /*take=*/ true, peer_fetch ? "peer" : "disk");
                     if (acquired.state == Acquired::State::Loaded)
                     {
                         to_add.push_back(acquired.part);
@@ -1115,7 +1162,7 @@ bool SharedMergeTreePartsUpdater::catchUpLocally(bool force)
                     }
                     if (acquired.state == Acquired::State::Owner)
                     {
-                        auto loaded = loadPart(partition.partition_id, part.name, part.value, part.record_czxid, force);
+                        auto loaded = loadPart(partition.partition_id, part.name, part.value, part.record_czxid, startup);
                         acquired.guard->finish(loaded);
                         to_add.push_back(std::move(loaded));
                         break;
