@@ -1,0 +1,104 @@
+<clickhouse>
+  <!-- 官方 stateless 测试跑 SharedMergeTree 用的服务配置。由 ../server1-v1.xml 改来，再加上官方 tests/config 里
+       .sql 测试常用的几项。数据目录 /work/test-stateless/s1；S3 凭据和前缀由 run_stateless.sh 经环境变量给出。 -->
+  <logger><level>information</level><log>/work/test-stateless/s1/server.log</log><errorlog>/work/test-stateless/s1/server.err.log</errorlog><size>1000M</size><count>3</count></logger>
+  <!-- 127.0.0.2 给 remote('127.0.0.{1,2}', ...) 和两分片的测试集群用 -->
+  <listen_host>127.0.0.1</listen_host>
+  <listen_host>127.0.0.2</listen_host>
+  <tcp_port>9001</tcp_port>
+  <http_port>8121</http_port>
+  <interserver_http_host>127.0.0.1</interserver_http_host>
+  <interserver_http_port>9011</interserver_http_port>
+  <path>/work/test-stateless/s1/</path>
+  <tmp_path>/work/test-stateless/s1/tmp/</tmp_path>
+  <user_files_path>/work/test-stateless/s1/user_files/</user_files_path>
+  <format_schema_path>/work/test-stateless/s1/format_schemas/</format_schema_path>
+  <mark_cache_size>536870912</mark_cache_size>
+  <max_concurrent_queries>0</max_concurrent_queries>
+  <custom_settings_prefixes>SQL_,custom_</custom_settings_prefixes>
+  <zookeeper><node><host>127.0.0.1</host><port>9181</port></node></zookeeper>
+
+  <!-- 宏：照官方 tests/config/config.d/macros.xml -->
+  <macros>
+    <test>Hello, world!</test>
+    <default_cluster_macro>test_shard_localhost</default_cluster_macro>
+    <shard>s1</shard>
+    <replica>r1</replica>
+    <default_path_test>/clickhouse/tables/{database}/{shard}/</default_path_test>
+    <default_name_test>table_{table}</default_name_test>
+  </macros>
+  <!-- 不带参数的 SharedMergeTree 用这两项（26.8 的默认值）。{uuid} 只在 Replicated 库、ON CLUSTER 或显式 UUID 时可用：
+       测试库建成 Replicated 库（官方在云上用 Shared 库），用例自己建的库也由 rewrite.py 改成 Replicated 库 -->
+  <default_replica_path>/clickhouse/tables/{uuid}/{shard}</default_replica_path>
+  <default_replica_name>{replica}</default_replica_name>
+  <!-- 照官方 tests/config/config.d/database_replicated.xml：Replicated 库里显式写的 Keeper 路径自动补上 auto_{shard}、auto_{replica} -->
+  <_functional_tests_helper_database_replicated_replace_args_macros>1</_functional_tests_helper_database_replicated_replace_args_macros>
+  <database_atomic_delay_before_drop_table_sec>0</database_atomic_delay_before_drop_table_sec>
+
+  <storage_configuration>
+    <disks><shared>
+      <!-- 打开 CLICKHOUSE_CLOUD 后：盘类型 s3_with_keeper（元数据类型 keeper），取代第一版的 keep_objects_on_remove。
+           这个盘上的表（包括对照组的 MergeTree）删块都不删 S3 对象，和第一版一样 -->
+      <type>s3_with_keeper</type>
+      <endpoint from_env="SMT_S3_ENDPOINT"/>
+      <access_key_id from_env="SMT_S3_AK"/>
+      <secret_access_key from_env="SMT_S3_SK"/>
+      <metadata_path>/work/test-stateless/s1/disks/shared/</metadata_path>
+      <skip_access_check>true</skip_access_check>
+    </shared></disks>
+    <policies><shared><volumes><main><disk>shared</disk></main></volumes></shared></policies>
+  </storage_configuration>
+  <!-- 所有 MergeTree 家族的表默认放 shared 盘（Context 先读 merge_tree、再读 replicated_merge_tree；
+       Shared 引擎用的是 replicated 那份，所以写在 merge_tree 里两种都生效）。
+       这样对照组（不改写，跑原来的 MergeTree）也在同一个 S3 盘上，两边只差引擎。
+       系统日志表单独指定本地 default 策略，见下面。 -->
+  <merge_tree>
+    <storage_policy>shared</storage_policy>
+    <!-- 打开 CLICKHOUSE_CLOUD 后默认变成 1 GiB；改回开源默认 10 MiB，对照组的结果才能和官方期望比 -->
+    <min_bytes_for_wide_part>10485760</min_bytes_for_wide_part>
+  </merge_tree>
+
+  <openSSL><client><caConfig>/work/test-config/ca-bundle.crt</caConfig><loadDefaultCAFile>false</loadDefaultCAFile></client></openSSL>
+
+  <!-- 测试常查的两张系统日志表；放本地盘 -->
+  <query_log><database>system</database><table>query_log</table><storage_policy>default</storage_policy><flush_interval_milliseconds>7500</flush_interval_milliseconds></query_log>
+  <part_log><database>system</database><table>part_log</table><storage_policy>default</storage_policy><flush_interval_milliseconds>7500</flush_interval_milliseconds></part_log>
+
+  <!-- 测试里常用的三个集群（照官方 clusters.xml，端口改成 9001） -->
+  <remote_servers>
+    <test_shard_localhost><shard><replica><host>localhost</host><port>9001</port></replica></shard></test_shard_localhost>
+    <test_cluster_two_shards>
+      <shard><replica><host>127.0.0.1</host><port>9001</port></replica></shard>
+      <shard><replica><host>127.0.0.2</host><port>9001</port></replica></shard>
+    </test_cluster_two_shards>
+    <test_cluster_two_shards_localhost>
+      <shard><replica><host>localhost</host><port>9001</port></replica></shard>
+      <shard><replica><host>localhost</host><port>9001</port></replica></shard>
+    </test_cluster_two_shards_localhost>
+  </remote_servers>
+
+  <users><default>
+    <password></password><networks><ip>::/0</ip></networks><profile>default</profile><quota>default</quota>
+    <access_management>1</access_management><named_collection_control>1</named_collection_control><show_named_collections_secrets>1</show_named_collections_secrets>
+  </default></users>
+  <!-- 照官方 tests/config/users.d 里一直生效的几项（不含随机故障注入 insert_keeper_fault_injection_probability） -->
+  <profiles><default>
+    <log_queries>1</log_queries>
+    <database_atomic_wait_for_drop_and_detach_synchronously>1</database_atomic_wait_for_drop_and_detach_synchronously>
+    <!-- 照官方 tests/config/users.d/database_replicated.xml（Replicated 库跑测试用） -->
+    <distributed_ddl_output_mode>none</distributed_ddl_output_mode>
+    <database_replicated_initial_query_timeout_sec>120</database_replicated_initial_query_timeout_sec>
+    <distributed_ddl_task_timeout>120</distributed_ddl_task_timeout>
+    <database_replicated_always_detach_permanently>1</database_replicated_always_detach_permanently>
+    <database_replicated_enforce_synchronous_settings>1</database_replicated_enforce_synchronous_settings>
+    <database_replicated_allow_replicated_engine_arguments>3</database_replicated_allow_replicated_engine_arguments>
+    <allow_introspection_functions>1</allow_introspection_functions>
+    <allow_nonconst_timezone_arguments>1</allow_nonconst_timezone_arguments>
+    <fsync_metadata>0</fsync_metadata>
+    <insert_quorum_timeout>60000</insert_quorum_timeout>
+    <replication_wait_for_inactive_replica_timeout>30</replication_wait_for_inactive_replica_timeout>
+    <async_insert_busy_timeout_ms>5000</async_insert_busy_timeout_ms>
+    <max_memory_usage>5000000000</max_memory_usage>
+  </default></profiles>
+  <quotas><default/></quotas>
+</clickhouse>

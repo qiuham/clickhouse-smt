@@ -1,0 +1,21 @@
+<clickhouse>
+  <!-- “云默认值”一组（设计 7 节末、12.2）：只取 Settings.cpp 里写明 “Cloud default value” 且和 SMT 有关的会话设置。
+       min_bytes_for_wide_part = 1 GiB、max_table_size_to_drop = 0 已由 CLICKHOUSE_CLOUD 构建默认带上，两组都一样。
+       放在单独的 cloud 配置档，只给 default 用户（测试连接）；服务器自己的 default_profile 仍是 default，
+       这样系统日志表不被 cloud_mode_engine 改成 SharedMergeTree（Cloud 里 system.*_log 是每副本本地表，要用 clusterAllReplicas 读）。
+       第一次把设置直接放进 default 配置档时，系统日志表全变成了 SMT，跑到约 5550 个测试时服务器卡死，停机时 LOGICAL_ERROR 退出（见报告）。 -->
+  <profiles>
+    <cloud>
+      <profile>default</profile>
+      <cloud_mode>1</cloud_mode>
+      <cloud_mode_engine>2</cloud_mode_engine>
+      <default_table_engine>SharedMergeTree</default_table_engine>
+      <alter_sync>0</alter_sync>
+      <lightweight_deletes_sync>1</lightweight_deletes_sync>
+      <distributed_foreground_insert>1</distributed_foreground_insert>
+      <max_insert_delayed_streams_for_parallel_write>50</max_insert_delayed_streams_for_parallel_write>
+      <restore_replicated_merge_tree_to_shared_merge_tree>1</restore_replicated_merge_tree_to_shared_merge_tree>
+    </cloud>
+  </profiles>
+  <users><default><profile replace="replace">cloud</profile></default></users>
+</clickhouse>
