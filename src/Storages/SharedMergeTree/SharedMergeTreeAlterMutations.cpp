@@ -436,6 +436,8 @@ void StorageSharedMergeTree::alter(const AlterCommands & commands, ContextPtr qu
     /// mutation is done per partition, so the last one being done does not imply the earlier ones are; agy code review 4 M1);
     /// a mutation created while waiting (after the cutoff) is not (the same window as StorageMergeTree).
     std::optional<String> wait_cutoff;
+    /// The operations of the DDL task of a Replicated database, for every attempt.
+    Coordination::Requests database_ops;
     while (true)
     {
         if (shutdown_called || shutdown_prepared_called || partial_shutdown_event.tryWait(0))
@@ -572,22 +574,17 @@ void StorageSharedMergeTree::alter(const AlterCommands & commands, ContextPtr qu
 
         /// As R:7140: the DDL task and the definition of the table in a Replicated database are committed by the same multi. The
         /// structure is applied locally without the query context, so the definition is updated here.
-        const auto txn = query_context->getZooKeeperMetadataTransaction();
-        if (txn)
+        /// Unlike RMT the operations are kept: a multi that was not applied is sent again here (the client copies the requests).
+        if (const auto txn = query_context->getZooKeeperMetadataTransaction())
         {
-            txn->moveOpsTo(ops);
+            if (!txn->isExecuted())
+                txn->moveOpsTo(database_ops);
+            ops.insert(ops.end(), database_ops.begin(), database_ops.end());
             const String metadata_zk_path = fs::path(txn->getDatabaseZooKeeperPath()) / "metadata" / escapeForFileName(table_id.table_name);
             auto ast = DatabaseCatalog::instance().getDatabase(table_id.database_name)->getCreateTableQuery(table_id.table_name, query_context);
             applyMetadataChangesToCreateQuery(ast, future_metadata, query_context);
             ops.emplace_back(zkutil::makeSetRequest(metadata_zk_path, getObjectDefinitionFromCreateQuery(ast), -1));
         }
-        /// As R:7195: the operations of the transaction were moved, so the retry is left to the DDLWorker.
-        auto throw_if_cannot_retry = [&]
-        {
-            if (txn)
-                throw Exception(ErrorCodes::CANNOT_ASSIGN_ALTER,
-                    "Cannot execute alter, because it was not committed due to a concurrent mutation or a lost connection");
-        };
 
         Coordination::Responses results;
         Coordination::Error rc;
@@ -620,7 +617,6 @@ void StorageSharedMergeTree::alter(const AlterCommands & commands, ContextPtr qu
                     "Metadata on replica is not up to date with common metadata in Zookeeper. "
                     "It means that this replica still not applied some of previous alters."
                     " Probably too many alters executing concurrently (highly not recommended). You can retry this error");
-            throw_if_cannot_retry();
             continue;   /// The version of `mutations` changed: again.
         }
         if (Coordination::isHardwareError(rc))
@@ -637,7 +633,6 @@ void StorageSharedMergeTree::alter(const AlterCommands & commands, ContextPtr qu
                     break;
                 }
                 /// Not created: the multi was not applied (the metadata Set is in the same multi).
-                throw_if_cannot_retry();
                 continue;
             }
             auto fenced = getZooKeeperAfterFence();
@@ -645,10 +640,7 @@ void StorageSharedMergeTree::alter(const AlterCommands & commands, ContextPtr qu
             if (values[0].stat.version == new_metadata_version && values[0].data == new_metadata_str && values[1].data == new_columns_str)
                 break;
             if (values[0].stat.version == current_metadata->getMetadataVersion())
-            {
-                throw_if_cannot_retry();
                 continue;
-            }
             throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION, "The outcome of ALTER is unknown: the structure changed meanwhile");
         }
         throw Coordination::Exception::fromMessage(rc, "Alter cannot be assigned because of Zookeeper error");
