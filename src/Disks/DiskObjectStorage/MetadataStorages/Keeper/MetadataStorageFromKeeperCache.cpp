@@ -257,6 +257,14 @@ void MetadataStorageFromKeeperCache::dropEntry(const String & path)
     ++current_generation;
 }
 
+void MetadataStorageFromKeeperCache::eraseNodes(const Strings & paths)
+{
+    std::lock_guard lock(mutex);
+    for (const auto & path : paths)
+        nodes.erase(path);
+    cached_objects.set(nodes.size());
+}
+
 void MetadataStorageFromKeeperCache::drop()
 {
     std::lock_guard lock(mutex);

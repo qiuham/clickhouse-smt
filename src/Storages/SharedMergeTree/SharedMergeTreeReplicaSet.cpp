@@ -245,25 +245,28 @@ SharedMergeTreeReplicaSet::SnapshotPtr SharedMergeTreeReplicaSet::read(
             ++active_count;
 
     std::lock_guard lock(mutex);
-    last_read_time = std::chrono::steady_clock::now();
-    has_read = true;
-    if (generation == generation_at_start)
+    /// Not over a newer read (two reads can overlap) and not after the session was invalidated.
+    if (generation == generation_at_start
+        && (!cached || changes_at_start > cached_changes
+            || (changes_at_start == cached_changes && result->replicas_version >= cached->replicas_version)))
     {
+        last_read_time = std::chrono::steady_clock::now();
+        has_read = true;
         cached = result;
         cached_changes = changes_at_start;
-    }
-    if (!unregistered)
-    {
-        if (!metrics)
-            metrics.emplace();   /// Not before the first read: a table that knows nothing yet is not a table without replicas.
-        const Int64 total = result->replicas.size();
-        const Int64 active = active_count;
-        metrics->min_active.set(active);
-        metrics->max_active.set(active);
-        metrics->min_inactive.set(total - active);
-        metrics->max_inactive.set(total - active);
-        metrics->min_total.set(total);
-        metrics->max_total.set(total);
+        if (!unregistered)
+        {
+            if (!metrics)
+                metrics.emplace();   /// Not before the first read: a table that knows nothing yet is not a table without replicas.
+            const Int64 total = result->replicas.size();
+            const Int64 active = active_count;
+            metrics->min_active.set(active);
+            metrics->max_active.set(active);
+            metrics->min_inactive.set(total - active);
+            metrics->max_inactive.set(total - active);
+            metrics->min_total.set(total);
+            metrics->max_total.set(total);
+        }
     }
     return result;
 }

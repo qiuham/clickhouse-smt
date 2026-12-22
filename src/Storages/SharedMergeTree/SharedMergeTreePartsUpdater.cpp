@@ -457,7 +457,7 @@ bool SharedMergeTreePartsUpdater::updateVirtualParts(bool force_direct)
     const fs::path table_path = storage.zookeeper_path;
     const auto settings = storage.getSettings();
     const size_t read_batch = std::max<UInt64>(1, storage.getContext()->getServerSettings()[ServerSetting::keeper_multiread_batch_size]);
-    const size_t discovery_batch = std::max<UInt64>(1, (*settings)[MergeTreeSetting::shared_merge_tree_virtual_parts_discovery_batch]);
+    const size_t discovery_batch = std::clamp<UInt64>((*settings)[MergeTreeSetting::shared_merge_tree_virtual_parts_discovery_batch], 1, read_batch);
 
     /// The partition-command version is read before the parts are listed (design 5.9): it travels with the snapshot (agy M8),
     /// so the switch of an old snapshot can never stamp a newer version.
@@ -758,13 +758,14 @@ SharedMergeTreePartsUpdater::CatchUpPlan SharedMergeTreePartsUpdater::makePlan()
             }
         }
 
-        /// The partition was removed and created again since this replica applied it (it was away): its block numbers started again,
-        /// so a part of the same name is another part. The local parts go, except those committed here into the new instance.
-        if (entry.state)
+        /// The instance of the partition the local parts were taken from. If it was removed and created again meanwhile (this
+        /// replica was away), its block numbers started again, so a part of the same name is another part: the names prove
+        /// nothing, the local parts of another (or an unknown) instance go and the current ones are loaded.
+        int64_t applied_czxid = 0;
         {
             std::lock_guard lock(applied_mutex);
-            auto applied = applied_partitions.find(partition_id);
-            entry.another_instance = applied != applied_partitions.end() && applied->second.czxid != entry.state->stat.czxid;
+            if (auto applied = applied_partitions.find(partition_id); applied != applied_partitions.end())
+                applied_czxid = applied->second.czxid;
         }
         std::set<MergeTreeData::DataPartPtr> stale_parts;
 
@@ -775,11 +776,12 @@ SharedMergeTreePartsUpdater::CatchUpPlan SharedMergeTreePartsUpdater::makePlan()
             for (const auto & part : local_by_partition[partition_id])
             {
                 auto commit = local_commits.find(part->name);
-                if (entry.another_instance
-                    && (commit == local_commits.end() || commit->second.partition_czxid != entry.state->stat.czxid))
+                const int64_t part_czxid = commit != local_commits.end() ? commit->second.partition_czxid : applied_czxid;
+                if (entry.state && part_czxid != entry.state->stat.czxid
+                    && !(commit != local_commits.end() && isLocalCommitProtected(commit->second, plan.snapshot)))
                 {
                     stale_parts.insert(part);
-                    entry.to_remove.push_back(part);
+                    entry.to_replace.push_back(part);
                     continue;
                 }
                 if (wanted.contains(part->name))
@@ -820,7 +822,7 @@ bool SharedMergeTreePartsUpdater::switchPartition(const CatchUpPlan::Partition &
     /// together.
     std::lock_guard lock(switch_mutex);
     const VirtualParts::Partition * state = partition.state ? &*partition.state : nullptr;
-    if (to_add.empty() && partition.to_remove.empty())
+    if (to_add.empty() && partition.to_remove.empty() && partition.to_replace.empty())
     {
         noteApplied(partition.partition_id, state);
         return false;
@@ -842,9 +844,13 @@ bool SharedMergeTreePartsUpdater::switchPartition(const CatchUpPlan::Partition &
             blocking_elapsed.emplace(ProfileEvents::SharedMergeTreeHandleBlockingPartsMicroseconds);
             ProfileEvents::increment(ProfileEvents::SharedMergeTreeHandleBlockingParts, partition.blocking_parts_removed);
         }
-        if (partition.another_instance)
-            storage.forgetPartsOfRemovedPartition(partition.to_remove, to_add);
-        storage.switchSharedParts(to_add, partition.to_remove);
+        storage.switchSharedParts(to_add, partition.to_remove, partition.to_replace);
+        if (!partition.to_replace.empty())
+        {
+            std::lock_guard commits_lock(local_commits_mutex);
+            for (const auto & part : partition.to_replace)
+                local_commits.erase(part->name);
+        }
     }
     noteApplied(partition.partition_id, state);
     return true;
@@ -855,7 +861,7 @@ void SharedMergeTreePartsUpdater::finishCatchUp(const CatchUpPlan & plan, bool c
     /// Every partition of this view is applied here: the whole view, up to its zxid (design 6.2, "不认识的名字").
     if (complete && plan.snapshot.incomplete.empty() && plan.snapshot.listing_round != 0)
     {
-        storage.restoring_after_absence = false;
+        storage.finishRestoring(plan.snapshot.listing_round);
         std::lock_guard lock(applied_mutex);
         applied_view_zxid = std::max(applied_view_zxid, plan.snapshot.listing_zxid);
         /// The whole view of the round is switched: the partition commands up to the version read before the listing are
@@ -1126,7 +1132,7 @@ SharedMergeTreePartsUpdater::CatchUpResult SharedMergeTreePartsUpdater::schedule
             result.switched = true;
             forgetLoaded(partition.to_load);
         }
-        else if (!to_add.empty() || !partition.to_remove.empty())
+        else if (!to_add.empty() || !partition.to_remove.empty() || !partition.to_replace.empty())
             complete = false;   /// Postponed (its partition changed): the loaded parts are kept for the next run.
     }
 
@@ -1224,7 +1230,7 @@ bool SharedMergeTreePartsUpdater::catchUpLocally(bool force, bool startup)
         }
         if (switchPartition(partition, to_add))
             forgetLoaded(partition.to_load);
-        else if (!to_add.empty() || !partition.to_remove.empty())
+        else if (!to_add.empty() || !partition.to_remove.empty() || !partition.to_replace.empty())
             complete = false;
     }
     finishCatchUp(plan, complete);

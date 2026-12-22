@@ -75,6 +75,8 @@ public:
     void noteLocalCommit(const String & part_name, const String & partition_id, int64_t partition_czxid);
 
     ActionBlocker & getBlocker() { return update_blocker; }
+    /// The number of the last round of the first stage that has started.
+    UInt64 getLastRound() const { return rounds_started.load(); }
     /// SYSTEM STOP FETCHES (ActionLocks::PartsFetch, design 2.5): only the loads of new parts stop - the background loads
     /// and the on-demand load of a distributed read. The view update, the removals, the switches of partitions whose parts
     /// are all loaded, sessions and cleanup go on. A synchronous catch-up asked for explicitly (activation, SYSTEM SYNC
@@ -153,8 +155,8 @@ private:
             MergeTreeData::DataPartsVector to_remove;
             /// Of `to_remove`: the parts covered by a drop range (blocking part) of the view, moved out of the active set here.
             size_t blocking_parts_removed = 0;
-            /// `state` is another instance of the partition than the one applied here before: `to_remove` are the parts of the old one.
-            bool another_instance = false;
+            /// The local parts of another instance of the partition: replaced by the parts of `state`, which can have their names.
+            MergeTreeData::DataPartsVector to_replace;
         };
         VirtualParts::Snapshot snapshot;
         std::vector<Partition> partitions;

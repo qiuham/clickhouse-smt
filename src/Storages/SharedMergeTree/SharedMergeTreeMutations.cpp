@@ -419,6 +419,25 @@ void SharedMergeTreeMutations::updateImpl(const zkutil::ZooKeeperPtr & zookeeper
         if (!status->is_done && !status->entry->is_killed && checkDone(zookeeper, *status->entry))
             done_now.push_back(status);
 
+    /// Before the new entries are used: are ALTERs gone that the local parts still need? Only if this replica was away for longer
+    /// than the others wait for it, then its parts were replaced meanwhile. The entries and `removed` change in one multi, so
+    /// `removed` read after the listing covers everything missing in it.
+    const bool alter_gone = std::ranges::any_of(old, [&](const auto & item)
+    {
+        return item.second->entry->isAlterMutation() && !fresh.contains(item.first);
+    });
+    if (storage.parts_loaded_once && (alter_gone || was_away))
+    {
+        const auto history = SharedMergeTreeAlterHistory::parse(zookeeper->get(fs::path(storage.zookeeper_path) / "alter_history"));
+        if (storage.getMinMetadataVersionOfLocalParts() < history.removed)
+        {
+            LOG_WARNING(log, "The ALTER entries needed by the parts of this replica are removed, no reads until the parts are updated");
+            storage.startRestoring();
+            storage.parts_updater.trigger();
+        }
+    }
+    was_away = false;
+
     {
         std::lock_guard lock(mutex);
         for (const auto & [name, status] : read_again)
@@ -632,9 +651,11 @@ MergeTreeData::MutationsSnapshotPtr SharedMergeTreeMutations::getSnapshot(const 
     if (params.need_patch_parts)
         patches = storage.getPatchPartsVectorForInternalUsage();
     /// The patches are read through the ALTERs too, and can be older than every regular part.
+    /// (A merge asks for the ALTERs of the patches it applies without asking for the patches.)
     Int64 min_part_metadata_version = params.min_part_metadata_version;
-    for (const auto & patch : patches)
-        min_part_metadata_version = std::min<Int64>(min_part_metadata_version, patch->getMetadataVersion());
+    if (params.need_patch_parts || params.need_alter_mutations)
+        for (const auto & patch : params.need_patch_parts ? patches : storage.getPatchPartsVectorForInternalUsage())
+            min_part_metadata_version = std::min<Int64>(min_part_metadata_version, patch->getMetadataVersion());
     std::lock_guard lock(mutex);
     if (!params.need_data_mutations && !params.need_alter_mutations && min_part_metadata_version >= params.metadata_version
         && !has_clear_for_reads)
@@ -1508,6 +1529,7 @@ void SharedMergeTreeMutations::invalidateSession()
 {
     /// The `replicas/<r>/metadata_version` written by the old session may not have been applied: write it again in the new one.
     published_replica_metadata_version.store(-1, std::memory_order_relaxed);
+    was_away = true;
 }
 
 std::shared_ptr<const SharedMergeTreeMutations::MergeState> SharedMergeTreeMutations::getMergeState() const

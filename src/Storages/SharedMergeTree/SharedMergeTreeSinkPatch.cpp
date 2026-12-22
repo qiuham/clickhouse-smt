@@ -79,6 +79,9 @@ void SharedMergeTreeSinkPatch::undoParts()
     {
         try
         {
+            /// The disk transaction removes the objects (or keeps them, if the publish may have happened), not the part.
+            if (part_to_commit.temp_part->part)
+                part_to_commit.temp_part->part->is_temp = false;
             part_to_commit.temp_part->cancel();
         }
         catch (...)
@@ -208,8 +211,27 @@ void SharedMergeTreeSinkPatch::onFinish()
             storage.throwStructureTooOld(holder.metadata_version, history);
     };
     fiu_do_on(FailPoints::smt_add_part_sleep_after_add_before_commit, { sleepForSeconds(5); });
+    /// Nothing is published yet, so the whole statement can run again with new block numbers and the current structure: the same
+    /// as if the client repeated it. A patch of the old structure is never published behind the ALTER.
+    auto recompute = [&]
+    {
+        if (!allow_retry || holder.version_retries >= 3)
+            return false;
+        undoParts();
+        ++holder.version_retries;
+        holder.single.reset();
+        holder.all.reset();
+        patch_locks.clear();
+        if (!storage.retryLightweightUpdateOnce(commands, context, holder))
+            throw Exception(ErrorCodes::ABORTED, "A lightweight update cannot be retried: one of its source partitions is gone");
+        return true;
+    };
     if (read_replica_metadata_version() > holder.metadata_version)
+    {
+        if (recompute())
+            return;
         storage.throwStructureChangedDuringUpdate();
+    }
     check_alter_history();
 
     auto zookeeper = ZooKeeperWithFaultInjection::createInstance(0, 0, holder.zookeeper, "lightweight_update_publish", log);
@@ -424,7 +446,11 @@ void SharedMergeTreeSinkPatch::onFinish()
         {
             /// Classify every refusal, including the first one with a zero retry budget and the last allowed retry.
             if (structure_changed())
+            {
+                if (recompute())
+                    return;
                 storage.throwStructureChangedDuringUpdate();
+            }
             check_alter_history();
             if (++structure_guard_retries > context->getSettingsRef()[Setting::insert_keeper_max_retries])
                 break;
@@ -459,23 +485,11 @@ void SharedMergeTreeSinkPatch::onFinish()
     /// A user error: the multi was not applied. Classify by the failed request (agy M3.3): only the first request, the
     /// Check(alter_partition_version, V), means a concurrent partition command and a re-computation; an exhausted structure
     /// guard conflict or a conflict of the disk fails at once.
-    const bool version_conflict = failed_idx == 0;
-    if (!version_conflict || !allow_retry || holder.version_retries >= 3)
-    {
-        /// A source gone, a metadata conflict or exhausted: fail.
-        throw zkutil::KeeperException::fromPath(
-            outcome.code, getFirstFailedPath(outcome.code, outcome.responses, outcome.first_additional_request_idx, ops));
-    }
-    /// A partition conflict and a structure change may happen together. Never recompute the old UPDATE under newer columns.
-    if (structure_changed())
-        storage.throwStructureChangedDuringUpdate();
-    undoParts();
-    ++holder.version_retries;
-    holder.single.reset();
-    holder.all.reset();
-    patch_locks.clear();
-    if (!storage.retryLightweightUpdateOnce(commands, context, holder))
-        throw Exception(ErrorCodes::ABORTED, "A lightweight update cannot be retried: one of its source partitions is gone");
+    if (failed_idx == 0 && recompute())
+        return;
+    /// A source gone, a metadata conflict or exhausted: fail.
+    throw zkutil::KeeperException::fromPath(
+        outcome.code, getFirstFailedPath(outcome.code, outcome.responses, outcome.first_additional_request_idx, ops));
 }
 
 }

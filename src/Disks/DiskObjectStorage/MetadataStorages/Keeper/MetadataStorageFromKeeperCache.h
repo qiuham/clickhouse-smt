@@ -63,6 +63,8 @@ public:
     /// Forgets `path`, its children list and the children list of its parent, without blocking hints: for a path that did not
     /// exist before (created by our own commit), which the cache never gave a state of.
     void dropEntry(const String & path);
+    /// Forgets the nodes before they are read again by the caller. Not an invalidation: the reads of others are not refused.
+    void eraseNodes(const Strings & paths);
     void drop();
 
     /// Drops everything if the last refresh was at least `not_sooner_than_milliseconds` ago.

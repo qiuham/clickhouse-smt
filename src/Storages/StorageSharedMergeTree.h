@@ -32,6 +32,7 @@
 #include <deque>
 #include <expected>
 #include <list>
+#include <shared_mutex>
 
 
 namespace CurrentMetrics
@@ -139,8 +140,7 @@ public:
     bool isTableReadOnly() const { return is_readonly; }
     /// The setting `table_readonly`: as StorageMergeTree, no foreground modifications and no merges or mutations.
     bool isReadonlyBySetting() const;
-    /// Whether an ALTER entry above the structure version of a local part is removed from Keeper.
-    bool isAlterHistoryRemovedForLocalParts() const;
+    Int32 getMinMetadataVersionOfLocalParts() const;
     /// Neither the replica nor the table (the setting) is readonly.
     void assertNotReadonly() const;
     bool arePartsLoadedOnce() const { return parts_loaded_once; }
@@ -171,9 +171,9 @@ public:
     MutableDataPartPtr loadSharedPartObject(const String & part_name, const String & record, bool metadata_cache_updated = false,
         const std::map<String, String> * file_content_overrides = nullptr);
     /// Adds `to_add` (loaded from the shared tree) and makes `to_remove` Outdated, under one lock.
-    void switchSharedParts(MutableDataPartsVector & to_add, const DataPartsVector & to_remove);
-    /// The parts of an older instance of a partition: forgotten by this replica before the parts of the new one are added.
-    void forgetPartsOfRemovedPartition(const DataPartsVector & parts, const MutableDataPartsVector & replaced_by);
+    /// `to_replace`: the parts of an older instance of a partition; the new parts can have their names.
+    void switchSharedParts(MutableDataPartsVector & to_add, const DataPartsVector & to_remove, const DataPartsVector & to_replace = {});
+    void forgetPartUnlocked(const DataPartPtr & part, DataPartsLock & parts_lock);
     /// Forgets (in memory only) the Outdated parts older than `old_parts_lifetime`.
     void forgetOldOutdatedParts();
 
@@ -381,6 +381,7 @@ private:
     friend class OutdatedPartsQuorumThread;
     friend class SharedMergeTreePartsRemover;
     friend class SharedMergeTreeMutations;
+    friend class SharedMergeTreeSink;
     friend class SharedMergeTreeSinkPatch;
 
     void assertWritableForAlter() const;
@@ -570,8 +571,17 @@ private:
     int64_t replica_czxid = 0;
     /// The first full load of the parts finished: reads are allowed from then on.
     std::atomic<bool> parts_loaded_once {false};
-    /// The replica was away for so long that ALTER entries its parts need are gone: no reads until its parts are the current ones.
-    std::atomic<bool> restoring_after_absence {false};
+    /// The replica was away for so long that ALTER entries its parts need are gone: no reads until a complete round of the parts
+    /// updater that started after it was noticed is applied (0: not restoring).
+    std::atomic<UInt64> restoring_until_round {0};
+    std::atomic<UInt64> restorings_started {0};
+    void startRestoring();
+    void finishRestoring(UInt64 applied_round);
+    void assertNotRestoring() const;
+    /// Increased by every new activation, under the lock: a part published in an earlier one does not become active from the
+    /// memory of its INSERT, the current state in Keeper decides.
+    std::shared_mutex activation_mutex;
+    UInt64 activation = 0;
 
     struct LockToRelease
     {

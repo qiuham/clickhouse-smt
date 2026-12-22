@@ -154,6 +154,7 @@ void OutdatedPartsQuorumThread::stop()
 {
     task->deactivate();
     /// After deactivate(): the task does not run now.
+    storage.reported_outdated_parts.set(0);
     cached_stats_for_deduplication_hashes.clear();
 }
 

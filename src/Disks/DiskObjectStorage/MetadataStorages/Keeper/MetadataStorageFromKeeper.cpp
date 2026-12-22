@@ -1139,6 +1139,7 @@ void MetadataStorageFromKeeper::updateCache(
         zookeeper->sync(root);
 
     MetadataStorageFromKeeperCache::Nodes loaded;
+    /// Taken once for a path: whatever is invalidated during its load is not filled again by it.
     UInt64 generation = 0;
 
     /// One request for many nodes; returns the nodes in the order of the paths.
@@ -1148,7 +1149,7 @@ void MetadataStorageFromKeeper::updateCache(
         result.reserve(keeper_paths.size());
         if (keeper_paths.empty())
             return result;
-        const size_t read_batch = KeeperBlobManager::multiReadBatch(*zookeeper, keeper_paths.size(), keeper_paths.front().size() + 64);
+        const size_t read_batch = KeeperBlobManager::multiReadBatch(*zookeeper, keeper_paths.size(), std::ranges::max(keeper_paths, {}, &String::size).size() + 64);
         for (size_t begin = 0; begin < keeper_paths.size(); begin += read_batch)
         {
             Strings batch(keeper_paths.begin() + begin, keeper_paths.begin() + std::min(keeper_paths.size(), begin + read_batch));
@@ -1196,16 +1197,14 @@ void MetadataStorageFromKeeper::updateCache(
             /// refill (a concurrent invalidation) leaves no entry and reads go to Keeper, never an old record.
             if (!links.empty())
             {
-                for (const auto & link_path : links)
-                    cache.invalidate(link_path);
-                generation = cache.generation();
+                cache.eraseNodes(links);
                 load_nodes(links);
             }
 
             level.clear();
             if (directories.empty())
                 break;
-            const size_t read_batch = KeeperBlobManager::multiReadBatch(*zookeeper, directories.size(), directories.front().size() + 64);
+            const size_t read_batch = KeeperBlobManager::multiReadBatch(*zookeeper, directories.size(), std::ranges::max(directories, {}, &String::size).size() + 64);
             for (size_t begin = 0; begin < directories.size(); begin += read_batch)
             {
                 Strings batch(directories.begin() + begin, directories.begin() + std::min(directories.size(), begin + read_batch));

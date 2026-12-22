@@ -90,7 +90,7 @@ void MergeWorker::run()
             request.replica_generation = storage.replica_generation;
             request.capacity = storage.getMaxMergeTasks();
             request.running = storage.getClaimedAndRunningMerges();
-            request.accepts = !storage.merger_mutator.merges_blocker.isCancelled()
+            request.accepts = !storage.merger_mutator.merges_blocker.isCancelled() && !storage.isReadonlyBySetting()
                 && !(*settings)[MergeTreeSetting::shared_merge_tree_disable_merges_and_mutations_assignment];
             {
                 /// Outcomes are for the coordinator that assigned them; another one never knew them. They are copied: cleared

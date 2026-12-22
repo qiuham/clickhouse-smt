@@ -485,6 +485,11 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
     CommitState state;
     MergeTreeData::Transaction transaction(storage, NO_TRANSACTION_RAW);
     const String partition_id_of_part = part->info.getPartitionId();
+    const UInt64 activation = [&]
+    {
+        std::shared_lock lock(storage.activation_mutex);
+        return storage.activation;
+    }();
 
     /// Releases the lock of the current attempt as its instance. If Keeper cannot be asked now, the storage keeps trying
     /// (a lock of a live session would make partition commands wait for it).
@@ -976,6 +981,13 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
         release_lock();
         if (!state.prepared || transaction.isEmpty())
             return finish_committed_without_local_part();
+        std::shared_lock activation_lock(storage.activation_mutex);
+        if (storage.activation != activation)
+        {
+            /// The replica was activated again since the part was prepared: it may be merged or dropped already.
+            activation_lock.unlock();
+            return finish_committed_without_local_part();
+        }
 
         /// The local commit of a published part. If it fails, the part is still published: it is loaded from the shared tree
         /// instead, and never rolled back as a local part.

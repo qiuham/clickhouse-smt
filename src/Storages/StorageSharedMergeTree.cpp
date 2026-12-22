@@ -1376,7 +1376,15 @@ StorageSnapshotPtr StorageSharedMergeTree::getStorageSnapshot(const StorageMetad
     if (!parts_loaded_once)
         throw Exception(ErrorCodes::NOT_INITIALIZED,
             "Table {} has not loaded its parts from Keeper yet (replica {})", getStorageID().getNameForLogs(), replica_path);
-    return MergeTreeData::getStorageSnapshot(metadata_snapshot, query_context);
+    /// The parts and the ALTER entries of the snapshot are taken one after the other: the restoring of the replica must not begin
+    /// before the first or run between them.
+    const UInt64 restorings = restorings_started;
+    assertNotRestoring();
+    auto snapshot = MergeTreeData::getStorageSnapshot(metadata_snapshot, query_context);
+    if (restorings != restorings_started)
+        throw Exception(ErrorCodes::ABORTED, "The replica of table {} was restored after a long absence during the query. You can retry this error",
+            getStorageID().getNameForLogs());
+    return snapshot;
 }
 
 void StorageSharedMergeTree::read(
@@ -1483,13 +1491,12 @@ void StorageSharedMergeTree::read(
         query_plan = std::move(*plan);
 }
 
-bool StorageSharedMergeTree::isAlterHistoryRemovedForLocalParts() const
+Int32 StorageSharedMergeTree::getMinMetadataVersionOfLocalParts() const
 {
-    const auto history = SharedMergeTreeAlterHistory::parse(getZooKeeper()->get(fs::path(zookeeper_path) / "alter_history"));
+    Int32 version = std::numeric_limits<Int32>::max();
     for (const auto & part : getDataPartsVectorForInternalUsage({DataPartState::Active}, {DataPartKind::Regular, DataPartKind::Patch}))
-        if (part->getMetadataVersion() < history.removed)
-            return true;
-    return false;
+        version = std::min(version, part->getMetadataVersion());
+    return version;
 }
 
 bool StorageSharedMergeTree::isReadonlyBySetting() const
@@ -2018,7 +2025,16 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::loadSharedPartObject(c
     return part;
 }
 
-void StorageSharedMergeTree::switchSharedParts(MutableDataPartsVector & to_add, const DataPartsVector & to_remove)
+void StorageSharedMergeTree::forgetPartUnlocked(const DataPartPtr & part, DataPartsLock & parts_lock)
+{
+    /// An outdated part leaves the memory at once, to make room for another part of the same name. The function is made for the
+    /// PreActive parts of a rollback, hence the state. The shared files are not touched.
+    modifyPartState(part, DataPartState::PreActive, parts_lock);
+    removePartsFromWorkingSetImmediatelyAndSetTemporaryState({part}, parts_lock);
+}
+
+void StorageSharedMergeTree::switchSharedParts(
+    MutableDataPartsVector & to_add, const DataPartsVector & to_remove, const DataPartsVector & to_replace)
 {
     /// All at once: a reader sees the partition either before or after the switch.
     MergeTreeData::Transaction transaction(*this, NO_TRANSACTION_RAW);
@@ -2029,10 +2045,29 @@ void StorageSharedMergeTree::switchSharedParts(MutableDataPartsVector & to_add, 
     DataPartsVector single(1);
     try
     {
+        /// In the same critical section as the new parts: no reader sees the partition without either.
+        DataPartsVector old_parts;
+        for (const auto & part : to_replace)
+            if (part->getState() == DataPartState::Active)
+                old_parts.push_back(part);
+        if (!old_parts.empty())
+        {
+            LOG_INFO(log, "A partition was removed and created again, replacing {} parts: {}", old_parts.size(), fmt::join(getPartsNames(old_parts), ", "));
+            removePartsFromWorkingSet(nullptr, old_parts, /*clear_without_timeout=*/ true, parts_lock);
+            for (const auto & part : old_parts)
+                forgetPartUnlocked(part, parts_lock);
+        }
         for (auto & part : to_add)
         {
-            if (getPartIfExistsUnlocked(part->info, {DataPartState::PreActive, DataPartState::Active, DataPartState::Outdated}, parts_lock))
+            if (getPartIfExistsUnlocked(part->info, {DataPartState::PreActive, DataPartState::Active}, parts_lock))
                 continue;
+            if (auto outdated = getPartIfExistsUnlocked(part->info, {DataPartState::Outdated}, parts_lock))
+            {
+                /// Covered here by a newer part: not wanted back. Otherwise it is a part of an older instance of the partition.
+                if (getActiveContainingPart(part->info, DataPartState::Active, parts_lock))
+                    continue;
+                forgetPartUnlocked(outdated, parts_lock);
+            }
             addTempPart(part, transaction, parts_lock, nullptr);
         }
         transaction.commit(parts_lock);
@@ -2074,29 +2109,26 @@ void StorageSharedMergeTree::switchSharedParts(MutableDataPartsVector & to_add, 
     }
 }
 
-void StorageSharedMergeTree::forgetPartsOfRemovedPartition(const DataPartsVector & parts, const MutableDataPartsVector & replaced_by)
+void StorageSharedMergeTree::startRestoring()
 {
-    /// A new part can have the name of an old one, so the old ones leave the memory at once, also the outdated ones of these
-    /// names. No reads until the view is complete again (SharedMergeTreePartsUpdater::finishCatchUp).
-    restoring_after_absence = true;
-    DataPartsVector old_parts;
-    {
-        auto parts_lock = lockParts();
-        for (const auto & part : parts)
-            if (part->getState() == DataPartState::Active)
-                old_parts.push_back(part);
-        removePartsFromWorkingSet(nullptr, old_parts, /*clear_without_timeout=*/ true, parts_lock);
-        for (const auto & part : replaced_by)
-            if (auto outdated = getPartIfExistsUnlocked(part->info, {DataPartState::Outdated}, parts_lock); outdated
-                && std::ranges::find(old_parts, outdated) == old_parts.end())
-                old_parts.push_back(outdated);
-        for (const auto & part : old_parts)
-            modifyPartState(part, DataPartState::Deleting, parts_lock);
-    }
-    removePartsFinally(old_parts);
-    LOG_INFO(log, "A partition was removed and created again, {} old parts are forgotten", old_parts.size());
-    for (const auto & part : old_parts)
-        invalidateMetadataCache(fs::path(relative_data_path) / part->name, /*recursive=*/ true);
+    ++restorings_started;
+    /// Only a round that starts now or later sees the parts that replaced the old ones.
+    restoring_until_round = parts_updater.getLastRound() + 1;
+}
+
+void StorageSharedMergeTree::finishRestoring(UInt64 applied_round)
+{
+    UInt64 round = restoring_until_round.load();
+    while (round && applied_round >= round && !restoring_until_round.compare_exchange_weak(round, 0))
+        ;
+}
+
+void StorageSharedMergeTree::assertNotRestoring() const
+{
+    if (restoring_until_round)
+        throw Exception(ErrorCodes::ABORTED,
+            "The replica of table {} is being restored after a long absence, its parts are not up to date yet. You can retry this error",
+            getStorageID().getNameForLogs());
 }
 
 void StorageSharedMergeTree::forgetOldOutdatedParts()
@@ -2174,10 +2206,7 @@ DataPartPtr StorageSharedMergeTree::tryLoadMissingPartForDistributedRead(const S
 
 MergeTreeData::MutationsSnapshotPtr StorageSharedMergeTree::getMutationsSnapshot(const IMutationsSnapshot::Params & params) const
 {
-    if (restoring_after_absence)
-        throw Exception(ErrorCodes::ABORTED,
-            "The replica of table {} is being restored after a long absence, its parts are not up to date yet. You can retry this error",
-            getStorageID().getNameForLogs());
+    assertNotRestoring();
     return mutations.getSnapshot(params);
 }
 
@@ -3042,6 +3071,11 @@ void StorageSharedMergeTree::backupData(
 
 void StorageSharedMergeTree::restoreDataFromBackup(RestorerFromBackup & restorer, const String & data_path_in_backup, const std::optional<ASTs> & partitions)
 {
+    /// As MergeTreeData::restoreDataFromBackup.
+    if (isReadonlyBySetting() && restorer.getRestoreSettings().create_table != RestoreTableCreationMode::kCreate)
+        throw Exception(ErrorCodes::TABLE_IS_PERMANENTLY_READ_ONLY,
+            "Table is in readonly mode: RESTORE adds data to a table with `table_readonly` only if it creates the table, "
+            "with the setting `create_table = 'create'`");
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::restoreDataFromBackup");
     if (!restorer.getRestoreCoordination()->acquireInsertingDataIntoReplicatedTable(zookeeper_path))
     {

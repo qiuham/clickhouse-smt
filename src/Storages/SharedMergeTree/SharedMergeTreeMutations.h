@@ -202,6 +202,8 @@ private:
 
     mutable std::mutex mutex;
     std::map<String, StatusPtr> by_znode;
+    /// Set for a new session: ALTER entries may have come and gone while this replica was away.
+    std::atomic<bool> was_away {false};
     /// The entries to execute: not killed, in the current instance of the partition.
     ByPartition by_partition;
     /// The data entries for the reads (on-fly conversions), in their current partition instances.
