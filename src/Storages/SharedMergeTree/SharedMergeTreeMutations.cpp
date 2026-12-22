@@ -108,10 +108,14 @@ public:
     using AlterByVersion = std::map<Int32, SharedMergeTreeMutationEntryPtr>;
 
     Snapshot() = default;
-    Snapshot(Params params_, MutationCounters counters_, ByVersion by_partition_, AlterByVersion alters_, MergeTreeData::DataPartsVector patches_)
+    using PartitionInstances = std::map<String, int64_t>;
+
+    Snapshot(Params params_, MutationCounters counters_, ByVersion by_partition_, AlterByVersion alters_,
+        PartitionInstances partition_instances_, MergeTreeData::DataPartsVector patches_)
         : MutationsSnapshotBase(std::move(params_), std::move(counters_), std::move(patches_))
         , by_partition(std::move(by_partition_))
-        , alter_mutations_by_version(std::move(alters_)) {}
+        , alter_mutations_by_version(std::move(alters_))
+        , partition_instances(std::move(partition_instances_)) {}
 
     MutationCommands getOnFlyMutationCommandsForPart(const MergeTreeData::DataPartPtr & part) const override
     {
@@ -134,9 +138,15 @@ public:
         {
             if (alter_version > params.metadata_version)
                 continue;
+            /// The block numbers of a partition created again start from 0: the number taken in the old instance says nothing
+            /// about the updates and patches of the new one, which are all later than the ALTER.
             Int64 mutation_version = 0;
-            if (auto it = entry->block_numbers.find(partition_id); it != entry->block_numbers.end())
-                mutation_version = it->second;
+            auto block_number = entry->block_numbers.find(partition_id);
+            auto instance = entry->partition_instances.find(partition_id);
+            auto current = partition_instances.find(partition_id);
+            if (block_number != entry->block_numbers.end() && instance != entry->partition_instances.end()
+                && current != partition_instances.end() && instance->second == current->second)
+                mutation_version = block_number->second;
             entries.push_back({entry, mutation_version});
         }
         if (auto in_partition = by_partition.find(partition_id); in_partition != by_partition.end())
@@ -201,6 +211,7 @@ public:
 private:
     ByVersion by_partition;
     AlterByVersion alter_mutations_by_version;
+    PartitionInstances partition_instances;   /// Only with ALTERs.
 };
 
 SharedMergeTreeMutations::SharedMergeTreeMutations(StorageSharedMergeTree & storage_)
@@ -618,7 +629,8 @@ MergeTreeData::MutationsSnapshotPtr SharedMergeTreeMutations::getSnapshot(const 
         patches = storage.getPatchPartsVectorForInternalUsage();
     std::lock_guard lock(mutex);
     if (!params.need_data_mutations && !params.need_alter_mutations && params.min_part_metadata_version >= params.metadata_version)
-        return std::make_shared<Snapshot>(params, std::move(snapshot_counters), std::move(snapshot), std::move(alter_snapshot), std::move(patches));
+        return std::make_shared<Snapshot>(params, std::move(snapshot_counters), std::move(snapshot), std::move(alter_snapshot),
+            Snapshot::PartitionInstances{}, std::move(patches));
 
     for (const auto & [alter_version, status] : alter_mutations_by_version | std::views::reverse)
     {
@@ -666,8 +678,9 @@ MergeTreeData::MutationsSnapshotPtr SharedMergeTreeMutations::getSnapshot(const 
             }
         }
     }
-    return std::make_shared<Snapshot>(
-        params, std::move(snapshot_counters), std::move(snapshot), std::move(alter_snapshot), std::move(patches));
+    auto snapshot_instances = alter_snapshot.empty() ? Snapshot::PartitionInstances{} : partition_instances;
+    return std::make_shared<Snapshot>(params, std::move(snapshot_counters), std::move(snapshot), std::move(alter_snapshot),
+        std::move(snapshot_instances), std::move(patches));
 }
 
 std::map<String, MutationCommands> SharedMergeTreeMutations::getUnfinishedCommands() const
