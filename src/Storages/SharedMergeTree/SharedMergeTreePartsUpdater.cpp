@@ -277,12 +277,15 @@ bool SharedMergeTreePartsUpdater::pullVirtualPartsDirect()
 bool SharedMergeTreePartsUpdater::tryUpdateFromKeeper(bool startup)
 {
     bool complete = false;
+    CatchUpPlan plan;
     {
         std::lock_guard lock(update_mutex);
         /// SYSTEM SYNC REPLICA and the activation read Keeper directly (design 5.10 bypass list).
         complete = updateVirtualParts(/*force_direct=*/ true);
+        /// Before another round begins: the plan is of the whole round just read.
+        plan = makePlan();
     }
-    return catchUpLocally(/*force=*/ true, startup) && complete;
+    return catchUpLocally(std::move(plan), /*force=*/ true, startup) && complete;
 }
 
 bool SharedMergeTreePartsUpdater::updateFromKeeper(bool force, bool startup)
@@ -298,7 +301,7 @@ bool SharedMergeTreePartsUpdater::updateFromKeeper(bool force, bool startup)
                 std::lock_guard lock(update_mutex);
                 complete = updateVirtualParts();
             }
-            return catchUpLocally(/*force=*/ false) && complete;
+            return catchUpLocally(makePlan(), /*force=*/ false) && complete;
         }
         if (tryUpdateFromKeeper(startup))
             return true;
@@ -593,6 +596,7 @@ bool SharedMergeTreePartsUpdater::updateVirtualParts(bool force_direct)
             {
                 /// An older state than the known one: the known one stays, and so does the incomplete mark if it has one.
                 LOG_DEBUG(log, "Dropped an older state of partition {}", changed[i]);
+                complete = false;   /// The known one was not checked in this round.
             }
             if (has_drop_range)
                 storage.reduce_blocking_parts_task.trigger();
@@ -733,6 +737,13 @@ SharedMergeTreePartsUpdater::CatchUpPlan SharedMergeTreePartsUpdater::makePlan()
             }
         }
 
+        if (boundary_partition_id != partition_id)
+        {
+            entry.boundary_partition_id = boundary_partition_id;
+            if (boundary_state)
+                entry.boundary_state = *boundary_state;
+        }
+
         /// A patch part is covered by the original partition's drop range when its data version is inside it (its block
         /// range lives in the patch partition, a different namespace), design 5.9.
         auto covered_by_drop_range = [&](const MergeTreePartInfo & info)
@@ -837,7 +848,10 @@ bool SharedMergeTreePartsUpdater::switchPartition(const CatchUpPlan::Partition &
     }
     /// The switch of the partition, at once (design 5.4, second stage, item 5), only if the known state of the partition is
     /// still exactly the one this switch was computed from: an old load never brings back a part (item 7).
-    if (!virtual_parts.isSame(partition.partition_id, state))
+    /// So is the original partition of a patch partition: its drop ranges decide which patches are visible.
+    if (!virtual_parts.isSame(partition.partition_id, state)
+        || (!partition.boundary_partition_id.empty()
+            && !virtual_parts.isSame(partition.boundary_partition_id, partition.boundary_state ? &*partition.boundary_state : nullptr)))
     {
         LOG_DEBUG(log, "Partition {} changed during the load, its switch is postponed", partition.partition_id);
         return false;
@@ -864,7 +878,7 @@ bool SharedMergeTreePartsUpdater::switchPartition(const CatchUpPlan::Partition &
     return true;
 }
 
-void SharedMergeTreePartsUpdater::finishCatchUp(const CatchUpPlan & plan, bool complete)
+bool SharedMergeTreePartsUpdater::finishCatchUp(const CatchUpPlan & plan, bool complete)
 {
     /// Every partition of this view is applied here: the whole view, up to its zxid (design 6.2, "不认识的名字").
     /// The listing of a round is known before its partitions are read, so a plan made in between has the number of the new round and
@@ -873,7 +887,8 @@ void SharedMergeTreePartsUpdater::finishCatchUp(const CatchUpPlan & plan, bool c
     {
         return partition.second.verified_round >= plan.snapshot.listing_round;
     });
-    if (complete && all_verified && plan.snapshot.incomplete.empty() && plan.snapshot.listing_round != 0)
+    const bool applied = complete && all_verified && plan.snapshot.incomplete.empty() && plan.snapshot.listing_round != 0;
+    if (applied)
     {
         storage.finishRestoring(plan.snapshot.listing_round);
         std::lock_guard lock(applied_mutex);
@@ -910,6 +925,7 @@ void SharedMergeTreePartsUpdater::finishCatchUp(const CatchUpPlan & plan, bool c
     /// Protections that the known states made unnecessary (also of partitions that are gone).
     std::lock_guard lock(local_commits_mutex);
     std::erase_if(local_commits, [&](const auto & commit) { return !isLocalCommitProtected(commit.second, plan.snapshot); });
+    return applied;
 }
 
 /// The registration of a load in `fetches`: whoever holds it loads the part. When it goes away without a result (the task was
@@ -1003,6 +1019,36 @@ MergeTreeData::MutableDataPartPtr SharedMergeTreePartsUpdater::loadPart(
     return storage.loadSharedPartObject(name, record, metadata_cache_updated, nullptr);
 }
 
+bool SharedMergeTreePartsUpdater::installPart(
+    const String & partition_id, const String & name, int64_t record_czxid, const MergeTreeData::MutableDataPartPtr & part)
+{
+    /// With the switches of the partitions: what is known of the partition now decides, not the record read before the load. A
+    /// removal known here may be applied already (or never had anything to remove here), so nobody would remove the part again.
+    std::lock_guard lock(switch_mutex);
+    const auto view = virtual_parts.get();
+    auto known = view.partitions.find(partition_id);
+    /// Every publish sets the node of the partition, so a state with a smaller mzxid was read before the part appeared: its removal,
+    /// if any, comes with a later state and is applied then.
+    const int64_t known_zxid = known != view.partitions.end() ? known->second.stat.mzxid : view.listing_zxid;
+    if (known_zxid >= record_czxid)
+    {
+        const VirtualParts::Record * record = nullptr;
+        if (known != view.partitions.end())
+            if (auto it = known->second.records.find(name); it != known->second.records.end())
+                record = &it->second;
+        if (!record || record->stat.czxid != record_czxid)
+        {
+            LOG_DEBUG(log, "Part {} was removed while it was loaded", name);
+            return false;
+        }
+    }
+    if (storage.partCoveredByDropRange(part->info))
+        return false;
+    MergeTreeData::MutableDataPartsVector to_add{part};
+    storage.switchSharedParts(to_add, {});
+    return true;
+}
+
 MergeTreeData::DataPartPtr SharedMergeTreePartsUpdater::loadPartForDistributedRead(
     const String & partition_id, const String & name, const String & record, int64_t record_czxid)
 {
@@ -1019,9 +1065,10 @@ MergeTreeData::DataPartPtr SharedMergeTreePartsUpdater::loadPartForDistributedRe
     /// switch), so no extra reference keeps the part alive once it is outdated (isSharedPtrUnique, the outdated parts quorum).
     auto switch_in = [&](const MergeTreeData::MutableDataPartPtr & loaded) -> MergeTreeData::DataPartPtr
     {
-        MergeTreeData::MutableDataPartsVector to_add{loaded};
-        storage.switchSharedParts(to_add, {});
+        const bool installed = installPart(partition_id, name, record_czxid, loaded);
         forgetLoaded({part});
+        if (!installed)
+            return nullptr;
         if (auto active = storage.getPartIfExists(name, {MergeTreeDataPartState::Active}))
             return active;
         return nullptr;   /// Not active (covered meanwhile): the coordinator's part is not readable here, retry.
@@ -1154,12 +1201,11 @@ SharedMergeTreePartsUpdater::CatchUpResult SharedMergeTreePartsUpdater::schedule
     return result;
 }
 
-bool SharedMergeTreePartsUpdater::catchUpLocally(bool force, bool startup)
+bool SharedMergeTreePartsUpdater::catchUpLocally(CatchUpPlan plan, bool force, bool startup)
 {
     /// Synchronous (activation, SYSTEM SYNC REPLICA): a complete view is needed before going on (design 5.11). The parts are
     /// shared with the background: a part loaded by it is taken, a part it is loading is waited for, the others are loaded
     /// here (with the same registration, so the background does not load them too).
-    auto plan = makePlan();
     bool complete = plan.complete;
     std::exception_ptr first_error;
 
@@ -1247,10 +1293,11 @@ bool SharedMergeTreePartsUpdater::catchUpLocally(bool force, bool startup)
         else if (!to_add.empty() || !partition.to_remove.empty() || !partition.to_replace.empty())
             complete = false;
     }
-    finishCatchUp(plan, complete);
+    const bool applied = finishCatchUp(plan, complete);
     if (force && first_error)
         std::rethrow_exception(first_error);
-    return complete;
+    /// Forced: the whole view must be applied, up to its zxid.
+    return force ? applied : complete;
 }
 
 void SharedMergeTreePartsUpdater::clearLoaded()

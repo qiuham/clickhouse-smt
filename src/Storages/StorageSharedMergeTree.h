@@ -165,7 +165,8 @@ public:
 
     /// Loads the active part `part_name` from the shared tree and adds it to the working set, unless the part (or a part that
     /// covers it) is there already. `record` is the value of parts/<partition>/<part name>.
-    void loadSharedPart(const String & part_name, const String & record);
+    /// Returns whether the part (or a part that covers it) is active now.
+    bool loadSharedPart(const String & part_name, const String & record, int64_t record_czxid);
     /// Builds a part object of the shared tree and loads its metadata (not its data). `metadata_cache_updated`: a metadata
     /// hint or a peer fetch already installed the disk metadata cache of this part (step 11).
     MutableDataPartPtr loadSharedPartObject(const String & part_name, const String & record, bool metadata_cache_updated = false,

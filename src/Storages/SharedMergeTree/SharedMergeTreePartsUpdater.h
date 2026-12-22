@@ -123,6 +123,9 @@ public:
     };
     AppliedState getAppliedState(const String & partition_id) const;
 
+    /// Makes a part loaded outside of a catch-up plan active, unless the known state of its partition says it is gone.
+    bool installPart(const String & partition_id, const String & name, int64_t record_czxid, const MergeTreeData::MutableDataPartPtr & part);
+
 private:
     struct LocalCommit
     {
@@ -136,7 +139,6 @@ private:
     /// Both return whether every partition was handled (none left for a later round). `force_direct` bypasses the leader
     /// snapshot (SYSTEM SYNC REPLICA, activation, sequential consistency, the merge predicate candidates, design 5.10).
     bool updateVirtualParts(bool force_direct = false);
-    bool catchUpLocally(bool force, bool startup = false);
 
     /// What the second stage has to do for the current view.
     struct CatchUpPlan
@@ -151,6 +153,9 @@ private:
         {
             String partition_id;
             std::optional<VirtualParts::Partition> state;   /// Empty: the partition is gone.
+            /// Of a patch partition: its original partition and the state of it the plan was made with.
+            String boundary_partition_id;
+            std::optional<VirtualParts::Partition> boundary_state;
             std::vector<PartToLoad> to_load;
             MergeTreeData::DataPartsVector to_remove;
             /// Of `to_remove`: the parts covered by a drop range (blocking part) of the view, moved out of the active set here.
@@ -165,8 +170,10 @@ private:
         UInt64 id = 0;
     };
     CatchUpPlan makePlan() const;
+    bool catchUpLocally(CatchUpPlan plan, bool force, bool startup = false);
     bool switchPartition(const CatchUpPlan::Partition & partition, MergeTreeData::MutableDataPartsVector & to_add);
-    void finishCatchUp(const CatchUpPlan & plan, bool complete);
+    /// Returns whether the whole view of the plan is applied now.
+    bool finishCatchUp(const CatchUpPlan & plan, bool complete);
     MergeTreeData::MutableDataPartPtr loadPart(
         const String & partition_id, const String & name, const String & record, int64_t record_czxid, bool startup);
 

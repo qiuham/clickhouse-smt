@@ -638,7 +638,7 @@ void SharedMergeTreeDataPartsFetchEndpoint::processQuery(const HTMLForm & params
           >> "metadata_version: " >> request.metadata_version >> "\n"
           >> "expected_generation: " >> request.expected_generation >> "\n";
 
-    /// Pure in-memory endpoint: every check below is against the local virtual-part view and the cached replica set; a
+    /// Pure in-memory endpoint: every check below is against the local virtual-part view and the generation of this replica; a
     /// miss returns found=0 without any Keeper read. The small metadata/index file contents are sent raw; nothing is
     /// written into the receiver's metadata cache (its real Keeper metadata records stay untouched).
     PartFetchResponse response;

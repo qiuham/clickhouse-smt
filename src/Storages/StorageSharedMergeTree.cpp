@@ -2149,12 +2149,12 @@ void StorageSharedMergeTree::forgetOldOutdatedParts()
     removePartsFinally(parts);
 }
 
-void StorageSharedMergeTree::loadSharedPart(const String & part_name, const String & record)
+bool StorageSharedMergeTree::loadSharedPart(const String & part_name, const String & record, int64_t record_czxid)
 {
-    if (getActiveContainingPart(MergeTreePartInfo::fromPartName(part_name, format_version)))
-        return;
-    MutableDataPartsVector parts{loadSharedPartObject(part_name, record)};
-    switchSharedParts(parts, {});
+    const auto part_info = MergeTreePartInfo::fromPartName(part_name, format_version);
+    if (getActiveContainingPart(part_info))
+        return true;
+    return parts_updater.installPart(part_info.getPartitionId(), part_name, record_czxid, loadSharedPartObject(part_name, record));
 }
 
 bool StorageSharedMergeTree::addPartUnderFinalName(MutableDataPartPtr & part, Transaction & transaction)
@@ -2167,12 +2167,14 @@ bool StorageSharedMergeTree::loadSharedPartFromKeeper(const String & part_name)
 {
     auto part_info = MergeTreePartInfo::fromPartName(part_name, format_version);
     String record;
-    if (!getZooKeeper()->tryGet(fs::path(zookeeper_path) / "parts" / part_info.getPartitionId() / part_name, record))
+    Coordination::Stat stat;
+    if (!getZooKeeper()->tryGet(fs::path(zookeeper_path) / "parts" / part_info.getPartitionId() / part_name, record, &stat))
     {
         LOG_INFO(log, "Part {} is not active in Keeper any more", part_name);
         return false;
     }
-    loadSharedPart(part_name, record);
+    if (!loadSharedPart(part_name, record, stat.czxid))
+        return false;   /// Removed meanwhile.
     /// The record is there: the part (or a part that covers it) must be active here now, or the caller must not report success.
     if (!getActiveContainingPart(part_info))
         throw Exception(ErrorCodes::NO_SUCH_DATA_PART, "Part {} is in Keeper, but it is not active on this replica after loading", part_name);
