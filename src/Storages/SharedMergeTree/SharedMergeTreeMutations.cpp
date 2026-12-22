@@ -290,8 +290,10 @@ void SharedMergeTreeMutations::updateImpl(const zkutil::ZooKeeperPtr & zookeeper
     std::vector<size_t> to_read_index;
     for (size_t i = 0; i < names.size(); ++i)
     {
-        if (stats[i].error != Coordination::Error::ZOK)
+        if (stats[i].error == Coordination::Error::ZNONODE)
             continue;
+        if (stats[i].error != Coordination::Error::ZOK)
+            throw zkutil::KeeperException::fromPath(stats[i].error, paths[i]);
         auto it = old.find(names[i]);
         if (it == old.end() || it->second->node_version != stats[i].stat.version)
         {
@@ -312,19 +314,14 @@ void SharedMergeTreeMutations::updateImpl(const zkutil::ZooKeeperPtr & zookeeper
     std::vector<std::pair<String, StatusPtr>> read_again;
     for (size_t j = 0; j < to_read.size(); ++j)
     {
-        if (values[j].error != Coordination::Error::ZOK)
+        if (values[j].error == Coordination::Error::ZNONODE)
             continue;   /// Truncated meanwhile.
+        if (values[j].error != Coordination::Error::ZOK)
+            throw zkutil::KeeperException::fromPath(values[j].error, to_read[j]);
         const String & name = names[to_read_index[j]];
         auto status = std::make_shared<Status>();
-        try
-        {
-            status->entry = std::make_shared<const SharedMergeTreeMutationEntry>(SharedMergeTreeMutationEntry::parse(values[j].data, name));
-        }
-        catch (...)
-        {
-            tryLogCurrentException(log, "Cannot parse mutation " + name);
-            continue;
-        }
+        /// Throws as ReplicatedMergeTreeQueue::updateMutations: an entry that cannot be read must not look like a finished one.
+        status->entry = std::make_shared<const SharedMergeTreeMutationEntry>(SharedMergeTreeMutationEntry::parse(values[j].data, name));
         status->node_version = values[j].stat.version;
         if (auto it = old.find(name); it != old.end())
         {
