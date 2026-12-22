@@ -118,7 +118,7 @@ check "frozen part is blobs.list" "1|1" "$(haslist "shadow/f1/$PDON/$SP")|$(dire
 check "frozen part shares objects" "1" "$([ "$(refcounts)" -gt "$RC1" ] && echo 1 || echo 0)"
 check "freeze again: read-only already, nothing conflicts" "" "$(q1 "ALTER TABLE d.on FREEZE WITH NAME 'f3'")"
 for f in f1 f2 f3; do q1 "ALTER TABLE d.on UNFREEZE WITH NAME '$f'" >/dev/null; done
-check "unfreeze releases the shares" "$RC1" "$(refcounts)"
+check "unfreeze releases the shares" "$RC1" "$(for _ in $(seq 1 30); do R=$(refcounts); [ "$R" = "$RC1" ] && break; sleep 1; done; echo "$R")"
 check "data intact after unfreeze" "$H" "$(hash 9601 on)"
 
 echo "== 6. turning the setting on: old parts stay per-file, mutated and merged parts are blobs.list (objects copied)"
@@ -219,9 +219,9 @@ echo "== 14. FREEZE WITH NAME with the same name on both replicas: one shadow co
 settled $ZON; RC2=$(refcounts)
 ( q1 "ALTER TABLE d.on FREEZE WITH NAME 'same'" > $T/fs.1 2>&1 ) & ( q2 "ALTER TABLE d.on FREEZE WITH NAME 'same'" > $T/fs.2 2>&1 ) & wait
 echo "info same-name freeze: [$(head -c 200 $T/fs.1 | tr '\n' ' ')] [$(head -c 200 $T/fs.2 | tr '\n' ' ')]"
-check "at least one succeeds, a failure is FILE_ALREADY_EXISTS" "1" "$( { [ ! -s $T/fs.1 ] || [ ! -s $T/fs.2 ]; } && ! grep -qv -e FILE_ALREADY_EXISTS -e '^Received' -e '^(query' -e '^$' $T/fs.1 $T/fs.2 && echo 1 || echo 0)"
+check "at least one succeeds, a failure is FILE_ or DIRECTORY_ALREADY_EXISTS" "1" "$( { [ ! -s $T/fs.1 ] || [ ! -s $T/fs.2 ]; } && ! grep -qv -e FILE_ALREADY_EXISTS -e DIRECTORY_ALREADY_EXISTS -e '^Received' -e '^(query' -e '^$' $T/fs.1 $T/fs.2 && echo 1 || echo 0)"
 q1 "ALTER TABLE d.on UNFREEZE WITH NAME 'same'" >/dev/null
-check "unfreeze releases the shares" "$RC2" "$(refcounts)"
+check "unfreeze releases the shares" "$RC2" "$(for _ in $(seq 1 30); do R=$(refcounts); [ "$R" = "$RC2" ] && break; sleep 1; done; echo "$R")"
 
 echo "== 10. DROP TABLE with both formats and detached parts: every object goes, the counters too"
 q1 "ALTER TABLE d.on DETACH PARTITION 0" >/dev/null

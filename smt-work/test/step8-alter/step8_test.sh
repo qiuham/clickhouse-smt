@@ -145,7 +145,7 @@ check "the other partition stays" "9" "$(q1 "SELECT sum(k) FROM d.e")"
 
 echo "== 14. ALTER ADD / MODIFY COLUMN while both replicas insert: only the structure ABORTED may be retried with the same token"
 mk c "$WAYA" "(k UInt64, v String DEFAULT 'c', n UInt32 DEFAULT 1)"; ZC=$Z
-STRUCTURE_ABORTED='The structure of the table changed during the insert; this part was not committed and the insert can be retried'
+STRUCTURE_ABORTED='The structure of the table changed during the insert; this part was not committed. You can retry this error'
 structure_writer() {  # structure_writer <table> <port> <from> <count> <token prefix>
     local table=$1 port=$2 from=$3 count=$4 tag=$5
     local errors=$T/${tag}_other_errors aborts=$T/${tag}_aborted

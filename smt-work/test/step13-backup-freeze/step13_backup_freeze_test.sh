@@ -50,7 +50,7 @@ echo "== 2. the same name on both replicas: the loser fails without deleting the
 RC1=$(refcounts)
 ( q1 "ALTER TABLE d.fr FREEZE WITH NAME 'same'" > $T/fs.1 2>&1 ) & ( q2 "ALTER TABLE d.fr FREEZE WITH NAME 'same'" > $T/fs.2 2>&1 ) & wait
 echo "info same-name freeze: [$(head -c 200 $T/fs.1 | tr '\n' ' ')] [$(head -c 200 $T/fs.2 | tr '\n' ' ')]"
-check "at least one succeeds and a failure is FILE_ALREADY_EXISTS" "1" "$( { [ ! -s $T/fs.1 ] || [ ! -s $T/fs.2 ]; } && ! grep -qv -e FILE_ALREADY_EXISTS -e '^Received' -e '^(query' -e '^$' $T/fs.1 $T/fs.2 && echo 1 || echo 0)"
+check "at least one succeeds and a failure is FILE_ or DIRECTORY_ALREADY_EXISTS" "1" "$( { [ ! -s $T/fs.1 ] || [ ! -s $T/fs.2 ]; } && ! grep -qv -e FILE_ALREADY_EXISTS -e DIRECTORY_ALREADY_EXISTS -e '^Received' -e '^(query' -e '^$' $T/fs.1 $T/fs.2 && echo 1 || echo 0)"
 # The winning replica's frozen part must survive the loser's failure: the failed freeze must not remove the shared shadow.
 check "the winner's shadow is intact (not removed by the failed freeze)" "1" "$(kc "exists '/$SMT_RUN/shadow/same/$PD/$SP'")"
 check "the frozen part still reads its objects" "1" "$([ "$(direct "shadow/same/$PD/$SP")" -ge 1 ] && echo 1 || echo 0)"

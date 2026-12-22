@@ -1,5 +1,5 @@
 #!/bin/bash
-# 并行跑 step2–step13、fix1、fixfull 和 blobs 六组：每组有自己的目录、端口段（96xx -> 1xxxx）和 S3 前缀，断言和等待时间不改。
+# 并行跑 step2–step13、fix1、fixfull 和 blobs 六组：每组有自己的目录、端口段（96xx -> 13xxx 起，避开 SeaweedFS 的 11111）和 S3 前缀，断言和等待时间不改。
 # 用法：run_parallel.sh <测试源目录> <二进制> <结果目录> [并发数，默认 8] [组名...]
 # 组名：step2 step3 ... step13_gc fix1 fixfull，带 -blobs 后缀的是 blobs.list 模式。不给就全跑。
 # 结果：<结果目录>/<组名>.out、<组名>.rc、summary.txt（每组必须有本轮的 PASS= 行，缺了记 NO-END）。
@@ -16,7 +16,7 @@ one() {  # <组名> <序号>
     cp "$SRC"/step2-engine/*.{sh,xml} "$T/cfg/"; find "$SRC" -name "${script}_test.sh" -exec cp {} "$T/cfg/" \;
     ln -s "$BIN" "$T/clickhouse"
     sed -i -e "s#/work/test-official-step2#$T#g" -e "s#/work/test-config-cloud#$SECRETS#g" \
-        -e "s/19181/$((30000 + idx))/g" -E -e "s/\b96([0-9]{2}|[0-9]\\$|[0-9]\\\$\{?)/$((100 + idx))\1/g" "$T"/cfg/*
+        -e "s/19181/$((30000 + idx))/g" -E -e "s/\b96([0-9]{2}|[0-9]\\$|[0-9]\\\$\{?)/$((130 + idx))\1/g" "$T"/cfg/*
     [ "$name" != "$script" ] && export SMT_BLOBS=1
     export SMT_RUN=par-$STAMP-$name
     cd "$T/cfg"; local t0=$SECONDS

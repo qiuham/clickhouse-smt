@@ -248,7 +248,7 @@ sleep 10
 check "B gone: pooled table still writes (pool on A)" "ok" "$(ins 5)"
 check "rows 3, 4, 5 once each (row 2 was not written)" "0|1|1|1" "$(q1 "SELECT countIf(k = 2), countIf(k = 3), countIf(k = 4), countIf(k = 5) FROM d.p1" | tr '\t' '|')"
 
-STRUCTURE_ABORTED='The structure of the table changed during the insert; this part was not committed and the insert can be retried'
+STRUCTURE_ABORTED='The structure of the table changed during the insert; this part was not committed. You can retry this error'
 kc() { timeout 30 "$CH" keeper-client --host 127.0.0.1 --port 9681 -q "$1" 2>&1 < /dev/null; }
 
 echo "== F9-M12/window 1. an unfinished MODIFY plus a later ADD does not block INSERT into a new partition"
@@ -474,6 +474,63 @@ check "the stale CREATE fails instead of registering v0" "1" "$(grep -Ec 'INCOMP
 check "no s2 replica node was left behind" "0" "$(q1 "SELECT count() FROM system.zookeeper WHERE path = '$Z/replicas' AND name = 's2'")"
 q2 "CREATE TABLE d.rg9 UUID '$U' (k UInt64, v String, z UInt32 DEFAULT 4) ENGINE = SharedMergeTree ORDER BY k SETTINGS $FAST"
 check "registration with the current structure succeeds" "1" "$(q1 "SELECT count() FROM system.zookeeper WHERE path = '$Z/replicas' AND name = 's2'")"
+
+echo "== F9 stateless 01114. CLEAR COLUMN IN PARTITION changes only that partition, on reads and after a merge"
+mk cl9 "$FAST" "(p UInt32, k UInt32, y UInt32, z UInt32)" "PARTITION BY p ORDER BY k"
+q1 "INSERT INTO d.cl9 $S VALUES (1, 1, 11, 5), (2, 1, 21, 5)"; q1 "INSERT INTO d.cl9 $S VALUES (2, 2, 22, 5)"
+q1 "ALTER TABLE d.cl9 CLEAR COLUMN y IN PARTITION 1 SETTINGS alter_sync = 2, mutations_sync = 2"
+check "cl9: only partition 1 is cleared on both replicas" "(1,1,0),(2,1,21),(2,2,22)|(1,1,0),(2,1,21),(2,2,22)" "$(q1 "SELECT p, k, y FROM d.cl9 ORDER BY p, k FORMAT Values")|$(q2 "SELECT p, k, y FROM d.cl9 ORDER BY p, k FORMAT Values")"
+q1 "OPTIMIZE TABLE d.cl9 PARTITION 2 FINAL"
+check "cl9: the merge of partition 2 keeps its values" "1|(2,1,21),(2,2,22)" "$(q1 "SELECT count() FROM system.parts WHERE database = 'd' AND table = 'cl9' AND active AND partition = '2'")|$(q1 "SELECT p, k, y FROM d.cl9 WHERE p = 2 ORDER BY p, k FORMAT Values")"
+q1 "INSERT INTO d.cl9 $S VALUES (3, 1, 31, 5)"; q1 "ALTER TABLE d.cl9 CLEAR COLUMN y SETTINGS alter_sync = 2, mutations_sync = 2"
+q1 "INSERT INTO d.cl9 $S VALUES (2, 3, 23, 5)"; q1 "ALTER TABLE d.cl9 DROP COLUMN z SETTINGS alter_sync = 2, mutations_sync = 2"
+check "cl9: CLEAR of all the partitions, then DROP" "(1,1,0),(2,1,0),(2,2,0),(2,3,23),(3,1,0)" "$(q1 "SELECT * FROM d.cl9 ORDER BY p, k FORMAT Values")"
+
+echo "== F9 review 6. the CLEAR commands of one ALTER keep their own partitions; DROP and RENAME of it are for all"
+CLV="SELECT p, k, y FROM d.TT ORDER BY p, k FORMAT Values"
+mk cm9 "$FAST, min_bytes_for_wide_part = 0, $LWS" "(p UInt32, k UInt32, y UInt32, z UInt32)" "PARTITION BY p ORDER BY k"
+q1 "INSERT INTO d.cm9 $S VALUES (1, 1, 11, 5), (2, 1, 21, 6)"
+q1 "SYSTEM STOP MERGES d.cm9"; q2 "SYSTEM STOP MERGES d.cm9"
+q1 "UPDATE d.cm9 SET y = y + 100 WHERE 1 SETTINGS enable_lightweight_update = 1"
+q1 "ALTER TABLE d.cm9 CLEAR COLUMN y IN PARTITION 1, DROP COLUMN z SETTINGS alter_sync = 0"
+check "cm9: both replicas have the structure before the mutation runs" "1|1" "$(wait_eq 9601 "SELECT value FROM system.zookeeper WHERE path = '$Z/replicas/s1' AND name = 'metadata_version'" 1 30)|$(wait_eq 9601 "SELECT value FROM system.zookeeper WHERE path = '$Z/replicas/s2' AND name = 'metadata_version'" 1 30)"
+check "cm9: on the fly only partition 1 is cleared, also over the patch" "(1,1,0),(2,1,121)|(1,1,0),(2,1,121)" "$(q1 "${CLV/TT/cm9}")|$(q2 "${CLV/TT/cm9}")"
+q1 "SYSTEM START MERGES d.cm9"; q2 "SYSTEM START MERGES d.cm9"
+check "cm9: the mutation finished" "0" "$(wait_eq 9601 "SELECT count() FROM system.mutations WHERE database = 'd' AND table = 'cm9' AND NOT is_done" 0 60)"
+q1 "OPTIMIZE TABLE d.cm9 FINAL"
+check "cm9: the same after the mutation and a merge" "(1,1,0),(2,1,121)|(1,1,0),(2,1,121)" "$(q1 "${CLV/TT/cm9}")|$(q2 "${CLV/TT/cm9}")"
+mk cv0 "$FAST, replicated_max_mutations_in_one_entry = 1" "(p UInt32, k UInt32, y UInt32, z UInt32)" "PARTITION BY p ORDER BY k"
+q1 "INSERT INTO d.cv0 $S VALUES (1, 1, 11, 5)"; wait_eq 9602 "SELECT count() FROM d.cv0" 1 30 >/dev/null
+q1 "SYSTEM STOP MERGES d.cv0"; q2 "SYSTEM STOP MERGES d.cv0"
+q1 "ALTER TABLE d.cv0 UPDATE z = 99 WHERE 1 SETTINGS mutations_sync = 0"; q1 "ALTER TABLE d.cv0 CLEAR COLUMN y SETTINGS alter_sync = 0"
+wait_eq 9601 "SELECT value FROM system.zookeeper WHERE path = '$Z/replicas/s1' AND name = 'metadata_version'" 1 30 >/dev/null
+check "cv0: a pending CLEAR is read as zero also without the other mutations" "(1,1,0)|(1,1,0)" "$(q1 "SELECT p, k, y FROM d.cv0 FORMAT Values")|$(q1 "SELECT p, k, y FROM d.cv0 SETTINGS apply_patch_parts = 0 FORMAT Values")"
+q1 "SYSTEM START MERGES d.cv0"; q2 "SYSTEM START MERGES d.cv0"
+R=""; for _ in $(seq 1 200); do V=$(q1 "SELECT y FROM d.cv0"); [ "$V" = 0 ] || R="$R $V"; [ "$(q1 "SELECT count() FROM system.mutations WHERE database = 'd' AND table = 'cv0' AND NOT is_done")" = 0 ] && break; done
+check "cv0: no read during the mutations returns the cleared value" "|0,99" "$R|$(q1 "SELECT y, z FROM d.cv0 FORMAT CSV")"
+mk ck9 "$FAST" "(p UInt32, k UInt32, y UInt32)" "PARTITION BY p ORDER BY k"
+q1 "INSERT INTO d.ck9 $S VALUES (1, 1, 11), (2, 1, 21)"; wait_eq 9602 "SELECT count() FROM d.ck9" 2 30 >/dev/null
+q1 "SYSTEM STOP MERGES d.ck9"; q2 "SYSTEM STOP MERGES d.ck9"
+q1 "ALTER TABLE d.ck9 CLEAR COLUMN y SETTINGS alter_sync = 0"
+check "ck9: the structure version advanced" "1" "$(wait_eq 9601 "SELECT value FROM system.zookeeper WHERE path = '$Z/replicas/s1' AND name = 'metadata_version'" 1 30)"
+q1 "KILL MUTATION WHERE database = 'd' AND table = 'ck9' SYNC" >/dev/null
+q1 "SYSTEM START MERGES d.ck9"; q2 "SYSTEM START MERGES d.ck9"
+check "ck9: a killed CLEAR changes nothing, also after a merge" "(1,1,11),(2,1,21)" "$(wait_eq 9601 "${CLV/TT/ck9}" "(1,1,11),(2,1,21)" 20)"
+q1 "OPTIMIZE TABLE d.ck9 FINAL"; check "ck9: the values stay after OPTIMIZE" "(1,1,11),(2,1,21)" "$(q1 "${CLV/TT/ck9}")"
+mk ca9 "$FAST, finished_mutations_to_keep = 0" "(p UInt32, k UInt32, y UInt32)" "PARTITION BY p ORDER BY k"
+q1 "INSERT INTO d.ca9 $S VALUES (1, 1, 77)"; q1 "ALTER TABLE d.ca9 DETACH PARTITION 1"
+q1 "ALTER TABLE d.ca9 CLEAR COLUMN y IN PARTITION 1 SETTINGS alter_sync = 2, mutations_sync = 2"
+q1 "ALTER TABLE d.ca9 ATTACH PARTITION 1"
+check "ca9: a part attached after CLEAR keeps its values" "(1,1,77)|(1,1,77)" "$(q1 "${CLV/TT/ca9}")|$(wait_eq 9602 "${CLV/TT/ca9}" "(1,1,77)" 30)"
+q1 "OPTIMIZE TABLE d.ca9 FINAL"; check "ca9: also after a merge" "(1,1,77)" "$(q1 "${CLV/TT/ca9}")"
+
+echo "== F9 review 6. a mutation that touches no rows clones an old-structure part with its structure version"
+mk cv9 "$FAST, finished_mutations_to_keep = 0" "(k UInt32, x UInt32, v String)" "PARTITION BY tuple() ORDER BY k"
+q1 "INSERT INTO d.cv9 $S VALUES (1, 1, 'sentinel')"; q1 "ALTER TABLE d.cv9 DETACH PARTITION tuple()"
+q1 "ALTER TABLE d.cv9 RENAME COLUMN v TO v2 SETTINGS alter_sync = 2, mutations_sync = 2"; q1 "ALTER TABLE d.cv9 ATTACH PARTITION tuple()"
+check "cv9: the attached part is read through the RENAME" "sentinel" "$(q1 "SELECT v2 FROM d.cv9")"
+q1 "ALTER TABLE d.cv9 UPDATE x = x + 1 WHERE k = 999 SETTINGS mutations_sync = 2"
+check "cv9: the clone keeps the structure version and the value" "1|sentinel|sentinel" "$(q1 "SELECT countIf(value LIKE '%metadata_version: 0%') FROM system.zookeeper WHERE path = '$Z/parts/all'")|$(q1 "SELECT v2 FROM d.cv9")|$(wait_eq 9602 "SELECT v2 FROM d.cv9" sentinel 30)"
 
 echo "== F9 review 2. a session lost while another replica ALTERs: the same process restores its structure and writes again"
 mk rc9 "$FAST" "(k UInt64, v String)" "ORDER BY k"
