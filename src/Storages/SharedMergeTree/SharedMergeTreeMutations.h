@@ -203,6 +203,7 @@ private:
     ByPartition by_partition;
     /// The data entries for the reads (on-fly conversions), in their current partition instances.
     ByPartition by_partition_for_reads;
+    bool has_clear_for_reads = false;   /// Some of them are the CLEAR commands of an ALTER.
     /// Table-wide ALTER entries for reads by structure version, independent of partitions and block numbers. Killed ALTERs
     /// remain because their structure is not rolled back.
     std::map<Int32, StatusPtr> alter_mutations_by_version;

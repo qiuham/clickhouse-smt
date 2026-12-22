@@ -124,7 +124,8 @@ public:
         const Int64 part_metadata_version = part->getMetadataVersion();
         bool seen_all_data_mutations = (!hasDataMutations() && !hasAlterMutations()) || part->info.isPatch();
         bool seen_all_metadata_mutations = part_metadata_version >= params.metadata_version;
-        if (seen_all_data_mutations && seen_all_metadata_mutations)
+        const auto in_partition = by_partition.find(partition_id);
+        if (seen_all_data_mutations && seen_all_metadata_mutations && in_partition == by_partition.end())
             return {};
 
         struct EntryToApply
@@ -149,7 +150,7 @@ public:
                 mutation_version = block_number->second;
             entries.push_back({entry, mutation_version});
         }
-        if (auto in_partition = by_partition.find(partition_id); in_partition != by_partition.end())
+        if (in_partition != by_partition.end())
             for (const auto & [mutation_version, entry] : in_partition->second)
                 entries.push_back({entry, mutation_version, /*clear=*/ entry->isAlterMutation()});
 
@@ -264,6 +265,7 @@ void SharedMergeTreeMutations::rebuildLocked()
 {
     by_partition.clear();
     by_partition_for_reads.clear();
+    has_clear_for_reads = false;
     alter_mutations_by_version.clear();
     counters = {};
     finished_alters_for_counters.clear();
@@ -286,8 +288,10 @@ void SharedMergeTreeMutations::rebuildLocked()
             if (!entry.is_killed)
             {
                 by_partition[partition_id][version] = status;
-                if (!entry.isAlterMutation() || !getClearCommands(entry, partition_id).empty())
+                const bool has_clear = entry.isAlterMutation() && !getClearCommands(entry, partition_id).empty();
+                if (!entry.isAlterMutation() || has_clear)
                     by_partition_for_reads[partition_id][version] = status;
+                has_clear_for_reads |= has_clear;
                 counted = true;
             }
         }
@@ -628,7 +632,8 @@ MergeTreeData::MutationsSnapshotPtr SharedMergeTreeMutations::getSnapshot(const 
     if (params.need_patch_parts)
         patches = storage.getPatchPartsVectorForInternalUsage();
     std::lock_guard lock(mutex);
-    if (!params.need_data_mutations && !params.need_alter_mutations && params.min_part_metadata_version >= params.metadata_version)
+    if (!params.need_data_mutations && !params.need_alter_mutations && params.min_part_metadata_version >= params.metadata_version
+        && !has_clear_for_reads)
         return std::make_shared<Snapshot>(params, std::move(snapshot_counters), std::move(snapshot), std::move(alter_snapshot),
             Snapshot::PartitionInstances{}, std::move(patches));
 
@@ -651,7 +656,6 @@ MergeTreeData::MutationsSnapshotPtr SharedMergeTreeMutations::getSnapshot(const 
     {
         const Int64 min_part_data_version = MergeTreeData::IMutationsSnapshot::getMinPartDataVersionForPartition(params, partition_id);
         const Int64 max_mutation_version_to_include = MergeTreeData::IMutationsSnapshot::getMaxMutationVersionForPartition(params, partition_id);
-        auto & partition_snapshot = snapshot[partition_id];
         for (const auto & [mutation_version, status] : mutations | std::views::reverse)
         {
             if (mutation_version > max_mutation_version_to_include)
@@ -666,14 +670,14 @@ MergeTreeData::MutationsSnapshotPtr SharedMergeTreeMutations::getSnapshot(const 
                 if (entry->alter_version <= params.metadata_version
                     && MergeTreeData::IMutationsSnapshot::needIncludeMutationToSnapshot(params, commands))
                 {
-                    partition_snapshot.emplace(mutation_version, entry);
+                    snapshot[partition_id].emplace(mutation_version, entry);
                     incrementMutationsCounters(snapshot_counters, commands);
                 }
                 continue;
             }
             if (MergeTreeData::IMutationsSnapshot::needIncludeMutationToSnapshot(params, entry->commands))
             {
-                partition_snapshot.emplace(mutation_version, entry);
+                snapshot[partition_id].emplace(mutation_version, entry);
                 incrementMutationsCounters(snapshot_counters, entry->commands);
             }
         }
