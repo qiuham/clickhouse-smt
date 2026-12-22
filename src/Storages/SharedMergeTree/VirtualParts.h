@@ -3,6 +3,7 @@
 #include <Common/ZooKeeper/IKeeper.h>
 #include <Core/Types.h>
 
+#include <functional>
 #include <map>
 #include <mutex>
 #include <set>
@@ -81,8 +82,14 @@ public:
         bool partition_known = false;
         int64_t partition_mzxid = 0;
         int64_t record_czxid = 0;   /// 0: no such record in the known state.
+        /// The partition, or its boundary partition, is not read consistently now.
+        bool incomplete = false;
+        /// A record of the boundary partition satisfies `is_boundary`.
+        bool covered = false;
     };
-    KnownRecord findRecord(const String & partition_id, const String & name) const;
+    /// All from one state. `boundary_partition_id`: the partition whose drop ranges cover the part (the original one of a patch).
+    KnownRecord findRecord(const String & partition_id, const String & name, const String & boundary_partition_id,
+        const std::function<bool(const String & record_name)> & is_boundary) const;
 
     static bool isNewer(const Coordination::Stat & lhs, const Coordination::Stat & rhs);
 

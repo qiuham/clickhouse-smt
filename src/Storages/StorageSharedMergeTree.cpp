@@ -2884,14 +2884,14 @@ bool StorageSharedMergeTree::partCoveredByDropRange(const MergeTreePartInfo & pa
     auto partition = parts_updater.getVirtualPartition(partition_id);
     if (!partition)
         return false;
-    for (const auto & [name, _] : partition->records)
-    {
-        auto info = MergeTreePartInfo::tryParsePartName(name, format_version);
-        if (info && info->isFakeDropRangePart()
-            && (part_info.isPatch() ? part_info.getDataVersion() <= info->max_block : info->contains(part_info)))
-            return true;
-    }
-    return false;
+    return std::ranges::any_of(partition->records, [&](const auto & record) { return isDropRangeOver(record.first, part_info); });
+}
+
+bool StorageSharedMergeTree::isDropRangeOver(const String & record_name, const MergeTreePartInfo & part_info) const
+{
+    auto info = MergeTreePartInfo::tryParsePartName(record_name, format_version);
+    return info && info->isFakeDropRangePart()
+        && (part_info.isPatch() ? part_info.getDataVersion() <= info->max_block : info->contains(part_info));
 }
 
 bool StorageSharedMergeTree::partIsAssignedToBackgroundOperation(const DataPartPtr & part) const

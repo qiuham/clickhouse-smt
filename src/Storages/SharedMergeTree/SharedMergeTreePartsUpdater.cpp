@@ -489,7 +489,13 @@ bool SharedMergeTreePartsUpdater::updateVirtualParts(bool force_direct)
         for (size_t i = 0; i < paths.size(); ++i)
         {
             if (stats[i].error == Coordination::Error::ZNONODE)
+            {
+                /// Its drop ranges go with it: the patches they covered are not known to be gone until their partitions are looked at.
+                for (const auto & partition_id : partitions)
+                    if (isPatchPartitionId(partition_id) && getOriginalPartitionIdOfPatch(partition_id) == absent[begin + i])
+                        virtual_parts.setIncomplete(partition_id, true);
                 virtual_parts.removeConfirmedAbsent(absent[begin + i]);
+            }
             else if (stats[i].error == Coordination::Error::ZOK)
                 complete = false;   /// Created again after the listing: the next listing reads it.
             else
@@ -1046,7 +1052,15 @@ bool SharedMergeTreePartsUpdater::installPart(
     /// With the switches of the partitions: what is known of the partition now decides, not the record read before the load. A
     /// removal known here may be applied already (or never had anything to remove here), so nobody would remove the part again.
     std::lock_guard lock(switch_mutex);
-    const auto known = virtual_parts.findRecord(partition_id, name);
+    const auto & info = part->info;
+    const bool is_patch = info.isPatch();
+    const auto known = virtual_parts.findRecord(partition_id, name, is_patch ? info.getOriginalPartitionId() : partition_id,
+        [&](const String & record_name) { return storage.isDropRangeOver(record_name, info); });
+    if (known.covered)
+        return false;
+    /// A patch is visible by the states of two partitions: not while one of them is ahead of the other.
+    if (is_patch && known.incomplete)
+        return false;
     bool removed = false;
     if (!known.partition_known)
     {
@@ -1064,8 +1078,6 @@ bool SharedMergeTreePartsUpdater::installPart(
         LOG_DEBUG(log, "Part {} was removed while it was loaded", name);
         return false;
     }
-    if (storage.partCoveredByDropRange(part->info))
-        return false;
     MergeTreeData::MutableDataPartsVector to_add{part};
     storage.switchSharedParts(to_add, {});
     return true;

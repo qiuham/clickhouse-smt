@@ -360,6 +360,8 @@ public:
     /// Whether the part is covered by a drop range (blocking part) of its partition in the current virtual parts (design 5.6):
     /// a part under a drop range that is not reduced yet must not be merged, claimed or counted as an active part.
     bool partCoveredByDropRange(const MergeTreePartInfo & part_info) const;
+    /// Whether the record (of the partition of the part, or of the original partition of a patch) is a drop range over the part.
+    bool isDropRangeOver(const String & record_name, const MergeTreePartInfo & part_info) const;
     /// The records of parts in a partition of the view (no intentions, no drop ranges, none covered by a drop range).
     size_t countVirtualPartRecords(const VirtualParts::Partition & partition) const;
     CursorPromotersMap buildPromoters() override;
