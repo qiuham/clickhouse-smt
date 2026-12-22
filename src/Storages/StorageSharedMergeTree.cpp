@@ -659,7 +659,8 @@ std::expected<String, SharedMergeTreeStartupResult> StorageSharedMergeTree::load
         Int32 metadata_version = checkTableStructure(zookeeper, metadata_snapshot, /*strict=*/ true);
         setInMemoryMetadata(metadata_snapshot->withMetadataVersion(metadata_version));
     }
-    replica_czxid = replica_stat.czxid;
+    if (!replica_czxid)   /// Checked above otherwise; other threads read it.
+        replica_czxid = replica_stat.czxid;
     has_metadata_in_zookeeper = true;
     setSharedPathOnDisk(path_on_disk);
     return path_on_disk;

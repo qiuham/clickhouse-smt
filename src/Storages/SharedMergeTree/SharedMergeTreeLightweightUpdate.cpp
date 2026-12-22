@@ -285,7 +285,12 @@ bool StorageSharedMergeTree::retryLightweightUpdateOnce(
     context_copy->setPartitionIdToMaxBlock(getStorageID().uuid, std::move(partitions));
     context_copy->setSetting("max_parallel_replicas", Field(1));
     discardSharedStorageSnapshot(context_copy);
+    /// The old UPDATE is never recomputed with a newer structure (plan 11.3). Compared with the snapshot this calculation really
+    /// uses, before the pipeline runs: a check before it would leave a window.
+    const Int32 first_metadata_version = holder.metadata_version;
     auto [pipeline, patch_metadata] = updateLightweightImpl(commands, context_copy, &holder.metadata_version);
+    if (holder.metadata_version != first_metadata_version)
+        throwStructureChangedDuringInsert();
     auto sink = std::make_shared<SharedMergeTreeSinkPatch>(*this, std::move(patch_metadata), std::move(holder), commands, context_copy, /*allow_retry=*/ true);
     pipeline.complete(std::move(sink));
     CompletedPipelineExecutor executor(pipeline);

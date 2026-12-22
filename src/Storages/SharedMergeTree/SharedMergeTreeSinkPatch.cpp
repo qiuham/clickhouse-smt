@@ -1,5 +1,6 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeSinkPatch.h>
 
+#include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <Storages/MergeTree/PatchParts/PatchPartIndex.h>
 #include <Storages/MergeTree/PatchParts/PatchPartsUtils.h>
@@ -14,6 +15,7 @@
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Common/FailPoint.h>
 #include <Common/logger_useful.h>
+#include <base/scope_guard.h>
 #include <base/sleep.h>
 
 #include <boost/algorithm/string/predicate.hpp>
@@ -110,7 +112,6 @@ void SharedMergeTreeSinkPatch::onFinish()
     /// 方案 A (design 5.9): first commit every patch part to the shared disk under its final name (independent directories),
     /// then one table-level Keeper multi publishes all the patch records atomically and removes all the block number locks.
     const fs::path table_path = storage.zookeeper_path;
-    const String attempt = toString(UUIDHelpers::generateV4());
 
     /// 1. The min_block / max_block of every patch part (from block_numbers/patch-...) and the disk commit of every part.
     struct Published
@@ -181,42 +182,66 @@ void SharedMergeTreeSinkPatch::onFinish()
     }
 
     /// 2. One table-level multi: the patch records, the notifications, the removal of all the block number locks (Op::Update
-    /// of the original partitions and the patch partitions), and the checks of the versions read for the calculation
-    /// (alter_partition_version and this replica's structure version), design 5.9. The Create requests of the first patch
-    /// partitions are recorded in `dir_create_indices` so a ZNODEEXISTS can be attributed to them (openai M2).
+    /// of the original partitions and the patch partitions), the checks of the versions read for the calculation
+    /// (alter_partition_version and this replica's structure version), and the memo id of this publish, design 5.9.
+
+    /// The objects are already committed to the disk: on every way out they are removed, unless the multi was applied or its
+    /// outcome is not known.
+    bool remove_on_exit = true;
     auto remove_uncommitted_parts = [&]
     {
         for (auto & part_to_commit : parts_to_commit)
-            if (part_to_commit.temp_part && part_to_commit.temp_part->part)
-                part_to_commit.temp_part->part->getDataPartStorage().removeSharedRecursive(false);
+        {
+            try
+            {
+                if (part_to_commit.temp_part && part_to_commit.temp_part->part)
+                    part_to_commit.temp_part->part->getDataPartStorage().removeSharedRecursive(false);
+            }
+            catch (...)
+            {
+                tryLogCurrentException(log, "Failed to remove a patch part that was not published");
+            }
+        }
+        parts_to_commit.clear();
     };
-    auto abort_for_structure_change = [&]
-    {
-        remove_uncommitted_parts();
-        storage.throwStructureChangedDuringInsert();
-    };
+    SCOPE_EXIT({
+        if (remove_on_exit)
+            remove_uncommitted_parts();
+    });
 
     Coordination::Stat replica_metadata_stat;
     auto read_replica_metadata_version = [&]
     {
-        try
-        {
-            return parse<Int32>(holder.zookeeper->get(fs::path(storage.replica_path) / "metadata_version", &replica_metadata_stat));
-        }
-        catch (...)
-        {
-            /// No multi was sent (or the preceding one was definitely refused): these objects are certainly uncommitted.
-            remove_uncommitted_parts();
-            throw;
-        }
+        return parse<Int32>(holder.zookeeper->get(fs::path(storage.replica_path) / "metadata_version", &replica_metadata_stat));
+    };
+    /// Whether the structure of this replica advanced past the calculation since the last read. A new node instance belongs to
+    /// a different replica and is not a refreshed guard.
+    auto structure_changed = [&]
+    {
+        const int64_t previous_czxid = replica_metadata_stat.czxid;
+        return read_replica_metadata_version() > holder.metadata_version || replica_metadata_stat.czxid != previous_czxid;
     };
     fiu_do_on(FailPoints::smt_add_part_sleep_after_add_before_commit, { sleepForSeconds(5); });
     if (read_replica_metadata_version() > holder.metadata_version)
-        abort_for_structure_change();
+        storage.throwStructureChangedDuringInsert();
+
+    auto zookeeper = ZooKeeperWithFaultInjection::createInstance(0, 0, holder.zookeeper, "lightweight_update_publish", log);
+    SharedMergeTreePublishMemo memo;
+    memo.id = toString(UUIDHelpers::generateV4());
+    auto choose_memo_bucket = [&]
+    {
+        if (!memo.chooseBucket(zookeeper, storage.zookeeper_path))
+            throw Exception(ErrorCodes::ABORTED, "The memo bucket of the current time is closed already (clock skew?)");
+    };
+    choose_memo_bucket();
 
     const size_t metadata_check_idx = 1;   /// Immediately after Check(alter_partition_version).
-    auto build_ops = [&](std::vector<size_t> & dir_create_indices)
+    /// The Create requests of the first patch partitions, so a ZNODEEXISTS can be attributed to them (openai M2).
+    std::vector<size_t> dir_create_indices;
+    size_t memo_check_idx = 0;
+    auto build_ops = [&]
     {
+        dir_create_indices.clear();
         Coordination::Requests ops;
         /// A concurrent partition command (DETACH/MOVE/REPLACE) or ALTER after the calculation makes the publish fail.
         ops.emplace_back(zkutil::makeCheckRequest(table_path / "alter_partition_version", holder.alter_partition_version));
@@ -257,7 +282,6 @@ void SharedMergeTreeSinkPatch::onFinish()
                     table_path / "parts" / p.part->patch_partition_id, -1, p.patch_partition_czxid));
             StorageSharedMergeTree::PartRecord record;
             record.metadata_version = holder.metadata_version;
-            record.attempt = attempt;
             ops.emplace_back(zkutil::makeCreateRequest(
                 table_path / "parts" / p.part->patch_partition_id / p.part->temp_part->part->name, record.toString(),
                 zkutil::CreateMode::Persistent));
@@ -269,6 +293,8 @@ void SharedMergeTreeSinkPatch::onFinish()
         ops.emplace_back(zkutil::makeSetRequest(table_path / "virtual_parts", "", -1));
         for (auto & patch_lock : patch_locks)
             patch_lock.getUnlockOp(ops);
+        memo_check_idx = ops.size();
+        memo.addRequests(ops, published.front().part->temp_part->part->name);
         return ops;
     };
 
@@ -282,12 +308,7 @@ void SharedMergeTreeSinkPatch::onFinish()
             for (const auto & op : ops_to_send)
                 ops_bytes += op->bytesSize() + 64;
             if (ops_bytes >= limit)
-            {
-                for (auto & part_to_commit : parts_to_commit)
-                    if (part_to_commit.temp_part && part_to_commit.temp_part->part)
-                        part_to_commit.temp_part->part->getDataPartStorage().removeSharedRecursive(false);
                 throw Exception(ErrorCodes::ABORTED, "A lightweight update with {} patch parts does not fit one Keeper request", published.size());
-            }
         }
     };
 
@@ -312,67 +333,7 @@ void SharedMergeTreeSinkPatch::onFinish()
         return p.patch_partition_czxid;
     };
 
-    auto zookeeper = ZooKeeperWithFaultInjection::createInstance(0, 0, holder.zookeeper, "lightweight_update_publish", log);
-    std::vector<size_t> dir_create_indices;
-    auto ops = build_ops(dir_create_indices);
-    check_size(ops);
-    Coordination::Responses responses;
-    fiu_do_on(FailPoints::smt_commit_write_zk_fail_before_op, { zookeeper->forceFailureBeforeOperation(); });
-    fiu_do_on(FailPoints::smt_commit_write_zk_fail_after_op, { zookeeper->forceFailureAfterOperation(); });
-    /// No-throw: a hardware error (lost response, session loss) is the result-unknown outcome below, not an exception.
-    auto code = Coordination::Error::ZOK;
-    auto send_with_directory_retries = [&]
-    {
-        responses.clear();
-        code = zookeeper->tryMultiNoThrow(ops, responses, /*check_session_valid=*/ true);
-        /// A bounded retry for concurrent first-creation races of the patch partition directories (agy S1): a concurrent update
-        /// may create one of the first directories between the existence check in step 1 and this multi (nothing was applied: the
-        /// multi is atomic). Only the ones that now really exist get their CheckStat and lose their Create (agy M7, openai M2).
-        for (size_t retry = 0;
-             retry < published.size() && code == Coordination::Error::ZNODEEXISTS && !responses.empty()
-                 && std::ranges::any_of(dir_create_indices, [&](size_t i) { return i == zkutil::getFailedOpIndex(code, responses); });
-             ++retry)
-        {
-            for (auto & p : published)
-            {
-                if (p.patch_partition_exists)
-                    continue;
-                Coordination::Stat stat;
-                if (holder.zookeeper->exists(table_path / "parts" / p.part->patch_partition_id, &stat))
-                {
-                    p.patch_partition_czxid = stat.czxid;
-                    p.patch_partition_exists = true;
-                }
-            }
-            dir_create_indices.clear();
-            ops = build_ops(dir_create_indices);
-            check_size(ops);
-            responses.clear();
-            code = zookeeper->tryMultiNoThrow(ops, responses, /*check_session_valid=*/ true);
-        }
-    };
-    send_with_directory_retries();
-
-    /// Only a failed per-replica structure CheckStat is resent this way. The multi was not applied, so the same committed
-    /// patch objects and the same attempt id are kept; a structure version beyond the patch aborts without recomputing it.
-    size_t structure_guard_retries = 0;
-    while (code == Coordination::Error::ZBADVERSION && !responses.empty()
-        && zkutil::getFailedOpIndex(code, responses) == metadata_check_idx)
-    {
-        /// Classify every refusal, including the first one with a zero retry budget and the last allowed retry. A new node
-        /// instance belongs to a different replica and must not be accepted as a refreshed guard.
-        const int64_t previous_czxid = replica_metadata_stat.czxid;
-        const Int32 current_version = read_replica_metadata_version();
-        if (current_version > holder.metadata_version || replica_metadata_stat.czxid != previous_czxid)
-            abort_for_structure_change();
-        if (++structure_guard_retries > context->getSettingsRef()[Setting::insert_keeper_max_retries])
-            break;
-        dir_create_indices.clear();
-        ops = build_ops(dir_create_indices);
-        check_size(ops);
-        send_with_directory_retries();
-    }
-    if (code == Coordination::Error::ZOK)
+    auto finish_committed = [&](const zkutil::ZooKeeperPtr & keeper)
     {
         /// Unlock first: a failure to load a patch into the local set must not leave the locks held or the commit reported as
         /// failed (agy M7).
@@ -385,7 +346,7 @@ void SharedMergeTreeSinkPatch::onFinish()
             part->is_temp = false;
             /// The real instance (czxid) of the patch partition, not 0: the local commit protection must not treat the commit
             /// as one into an older instance (agy M3.3, M7).
-            storage.parts_updater.noteLocalCommit(part->name, p.part->patch_partition_id, patch_partition_czxid(p, holder.zookeeper));
+            storage.parts_updater.noteLocalCommit(part->name, p.part->patch_partition_id, patch_partition_czxid(p, keeper));
             /// PartLog (agy S3), as ReplicatedMergeTreeSinkPatch.
             PartLog::addNewPart(storage.getContext(),
                 PartLog::PartLogEntry(part, p.part->watch.elapsedNanoseconds()), {}, ExecutionStatus(0));
@@ -405,93 +366,106 @@ void SharedMergeTreeSinkPatch::onFinish()
         }
         storage.parts_updater.trigger();
         storage.merge_selecting_task.trigger();
-        return;
-    }
-    if (Coordination::isHardwareError(code))
+    };
+
+    fiu_do_on(FailPoints::smt_commit_write_zk_fail_before_op, { zookeeper->forceFailureBeforeOperation(); });
+    fiu_do_on(FailPoints::smt_commit_write_zk_fail_after_op, { zookeeper->forceFailureAfterOperation(); });
+
+    Coordination::Requests ops;
+    Coordination::Responses responses;
+    auto code = Coordination::Error::ZOK;
+    size_t directory_retries = 0;
+    size_t structure_guard_retries = 0;
+    while (true)
     {
-        /// Unknown outcome (design 5.9): fence, then every patch record decides whether the multi was applied (openai M1).
-        auto fenced = storage.getZooKeeperAfterFence();
-        Strings paths;
-        paths.reserve(published.size());
-        for (const auto & p : published)
-            paths.push_back(table_path / "parts" / p.part->patch_partition_id / p.part->temp_part->part->name);
-        auto records = fenced->tryGet(paths);
-        bool all_committed = true;
-        bool all_absent = true;
-        for (size_t i = 0; i < records.size(); ++i)
+        ops = build_ops();
+        check_size(ops);
+        responses.clear();
+        /// No-throw: a hardware error (lost response, session loss) is the result-unknown outcome below, not an exception.
+        remove_on_exit = false;
+        code = zookeeper->tryMultiNoThrow(ops, responses, /*check_session_valid=*/ true);
+        if (code == Coordination::Error::ZOK)
+            return finish_committed(holder.zookeeper);
+
+        /// ZBADARGUMENTS: refused by the client before it was sent (bigger than `max_request_size`), as in SharedMergeTreeSink.
+        if (!Coordination::isUserError(code) && code != Coordination::Error::ZBADARGUMENTS)
         {
-            if (records[i].error == Coordination::Error::ZOK)
+            /// Unknown outcome (design 5.9): the fence, then the memo id decides. Not the patch records: a published patch may
+            /// be merged and moved to `outdated_parts` before it is looked for here.
+            std::optional<bool> committed;
+            zkutil::ZooKeeperPtr fenced;
+            try
             {
-                all_absent = false;
-                if (StorageSharedMergeTree::PartRecord::parse(records[i].data).attempt != attempt)
-                    all_committed = false;
+                fenced = storage.getZooKeeperAfterFence();
+                committed = memo.isCommitted(fenced);
             }
-            else if (records[i].error == Coordination::Error::ZNONODE)
+            catch (...)
             {
-                all_committed = false;
-            }
-            else
-            {
-                /// A read failed: the outcome cannot be determined. Keep the committed disk objects and report unknown.
                 throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
-                    "Cannot determine whether the lightweight update was committed: {}", Coordination::errorMessage(records[i].error));
+                    "Cannot determine whether the lightweight update was committed (memo id {}): {}", memo.id, getCurrentExceptionMessage(false));
             }
-        }
-        if (all_committed)
-        {
-            /// Committed: the multi was applied (all of it: it is atomic). Unlock first, then load (agy M7).
-            storage.markUpdateBlockNumbersUnlocked(holder);
-            for (auto & patch_lock : patch_locks)
-                patch_lock.assumeUnlocked();
-            for (auto & p : published)
-            {
-                auto & part = p.part->temp_part->part;
-                part->is_temp = false;
-                storage.parts_updater.noteLocalCommit(part->name, p.part->patch_partition_id, patch_partition_czxid(p, fenced));
-                PartLog::addNewPart(storage.getContext(),
-                    PartLog::PartLogEntry(part, p.part->watch.elapsedNanoseconds()), {}, ExecutionStatus(0));
-                storage.incrementInsertedPartsProfileEvent(part->getType());
-                try
-                {
-                    if (!storage.loadSharedPartFromKeeper(part->name))
-                        storage.parts_updater.trigger();
-                }
-                catch (Exception & e)
-                {
-                    storage.parts_updater.trigger();
-                    LOG_WARNING(log, "The patch part {} is committed, but was not loaded on this replica: {}", part->name, e.message());
-                }
-            }
-            storage.parts_updater.trigger();
-            storage.merge_selecting_task.trigger();
-            return;
-        }
-        if (all_absent)
-        {
-            /// The fence guarantees the old session is dead, so its ephemeral locks (Op::Update and the patch block locks) are
-            /// gone; with none of the patch records present the atomic multi was not applied. Remove the committed disk objects.
-            for (auto & part_to_commit : parts_to_commit)
-                if (part_to_commit.temp_part && part_to_commit.temp_part->part)
-                    part_to_commit.temp_part->part->getDataPartStorage().removeSharedRecursive(false);
+            if (!committed)
+                throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
+                    "Cannot determine whether the lightweight update was committed: memo id {} is not in bucket {}, and the bucket is not "
+                    "the instance seen before the commit", memo.id, memo.bucket_path);
+            if (*committed)
+                return finish_committed(fenced);
+            remove_on_exit = true;
             throw zkutil::KeeperException::fromPath(code, table_path / "parts");
         }
-        /// Some records exist with a different attempt (a later update reused the names after a rebuild) or a mixed state:
-        /// the outcome cannot be determined. Keep the disk objects (openai M1).
-        throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
-            "Cannot determine whether the lightweight update was committed: the patch records do not all match this attempt");
+
+        /// The multi was not applied: the same objects can be sent again.
+        remove_on_exit = true;
+        if (responses.empty())
+            break;
+        const size_t failed_idx = zkutil::getFailedOpIndex(code, responses);
+
+        if (failed_idx == metadata_check_idx && code == Coordination::Error::ZBADVERSION)
+        {
+            /// Classify every refusal, including the first one with a zero retry budget and the last allowed retry.
+            if (structure_changed())
+                storage.throwStructureChangedDuringInsert();
+            if (++structure_guard_retries > context->getSettingsRef()[Setting::insert_keeper_max_retries])
+                break;
+        }
+        else if (failed_idx == memo_check_idx)
+        {
+            LOG_INFO(log, "Memo bucket {} was closed, choosing a new one", memo.bucket_path);
+            choose_memo_bucket();
+        }
+        else if (code == Coordination::Error::ZNODEEXISTS && directory_retries < published.size()
+            && std::ranges::find(dir_create_indices, failed_idx) != dir_create_indices.end())
+        {
+            /// A concurrent update created one of the first directories of the patch partitions after the check in step 1 (agy
+            /// S1). Only the ones that now really exist get their CheckStat and lose their Create (agy M7, openai M2).
+            ++directory_retries;
+            for (auto & p : published)
+            {
+                if (p.patch_partition_exists)
+                    continue;
+                Coordination::Stat stat;
+                if (holder.zookeeper->exists(table_path / "parts" / p.part->patch_partition_id, &stat))
+                {
+                    p.patch_partition_czxid = stat.czxid;
+                    p.patch_partition_exists = true;
+                }
+            }
+        }
+        else
+            break;
     }
+
     /// A user error: the multi was not applied. Classify by the failed request (agy M3.3): only the first request, the
     /// Check(alter_partition_version, V), means a concurrent partition command and a re-computation; an exhausted structure
     /// guard conflict or an over-large multi fails at once.
     const size_t failed_idx = responses.empty() ? ops.size() : zkutil::getFailedOpIndex(code, responses);
     const bool version_conflict = failed_idx == 0;
-    remove_uncommitted_parts();
-    parts_to_commit.clear();
     if (!version_conflict || !allow_retry || holder.version_retries >= 3)
         zkutil::KeeperMultiException::check(code, ops, responses);   /// A source gone, a metadata conflict or exhausted: fail.
     /// A partition conflict and a structure change may happen together. Never recompute the old UPDATE under newer columns.
-    if (read_replica_metadata_version() > holder.metadata_version)
+    if (structure_changed())
         storage.throwStructureChangedDuringInsert();
+    remove_uncommitted_parts();
     ++holder.version_retries;
     holder.single.reset();
     holder.all.reset();

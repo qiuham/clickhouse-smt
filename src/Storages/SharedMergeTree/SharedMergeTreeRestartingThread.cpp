@@ -260,7 +260,11 @@ SharedMergeTreeStartupResult SharedMergeTreeRestartingThread::tryStartup()
         /// failure aborts the activation: the replica stays readonly and the restarting thread retries, it never loads
         /// new-structure parts with the old structure and becomes readable (openai M1).
         storage.mutations.update(storage.getZooKeeper(), {});
-        storage.mutations.applyStructure(storage.getZooKeeper());
+        if (!storage.mutations.applyStructure(storage.getZooKeeper()))
+        {
+            LOG_INFO(log, "The database cannot process metadata alters now, the replica is not activated with an old structure");
+            return SharedMergeTreeStartupResult::Failed;
+        }
 
         /// Before `is_active`: a replica that sees this one active may ask it about outdated parts at once.
         storage.registerOutdatedPartsEndpoint();

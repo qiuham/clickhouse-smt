@@ -4,7 +4,10 @@
 #include <Storages/MergeTree/MergeList.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
+#include <Databases/DatabaseReplicated.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/DatabaseCatalog.h>
+#include <Interpreters/DDLTask.h>
 #include <Interpreters/ProcessList.h>
 #include <Core/ServerSettings.h>
 #include <Common/AsyncLoader.h>
@@ -1030,7 +1033,6 @@ SharedMergeTreeStartupResult SharedMergeTreeMutations::restoreMetadataVersionAft
 {
     chassert(replica_version >= 0);
     std::lock_guard apply_lock(apply_structure_mutex);
-    update(zookeeper, {});
 
     /// Read the public pair as in applyStructure, but bounded: a constantly changing table goes through the normal restart
     /// backoff instead of holding the restart mutex forever.
@@ -1054,11 +1056,23 @@ SharedMergeTreeStartupResult SharedMergeTreeMutations::restoreMetadataVersionAft
         throw Exception(ErrorCodes::ABORTED, "The table structure kept changing while the replica was being restored");
     const Int32 keeper_version = keeper_metadata_stat.version;
 
+    /// The entries after the public pair, as in applyStructure(): an ALTER sets `metadata` and creates its entry in one multi, so
+    /// every entry with `alter_version <= keeper_version` that is not truncated is seen. In the other order an unfinished ALTER
+    /// created between the two reads would be missed and jumped over.
+    update(zookeeper, {});
+
     if (replica_version >= keeper_version)
     {
         /// No crash window to repair. Keep the existing strict compatibility check and initialize the in-session publication
         /// marker too, so the first applyStructure does not issue a redundant same-value Set.
         const Int32 metadata_version = storage.checkTableStructure(zookeeper, metadata_snapshot, /*strict=*/ true);
+        if (metadata_version != keeper_version)
+        {
+            /// The check read the public structure itself, and an ALTER came in between: its version is not proven here.
+            LOG_INFO(log, "The table structure changed (from version {} to {}) while the replica was being restored; trying again",
+                keeper_version, metadata_version);
+            return SharedMergeTreeStartupResult::Failed;
+        }
         storage.setInMemoryMetadata(metadata_snapshot->withMetadataVersion(metadata_version));
         published_replica_metadata_version.store(metadata_version, std::memory_order_relaxed);
         return SharedMergeTreeStartupResult::Started;
@@ -1114,7 +1128,9 @@ SharedMergeTreeStartupResult SharedMergeTreeMutations::restoreMetadataVersionAft
         }
         if (database.status == LoadStatus::PENDING)
             return SharedMergeTreeStartupResult::WaitDatabaseStartup;
-        if (storage.shutdown_called || storage.shutdown_prepared_called || storage.partial_shutdown_event.tryWait(0))
+        /// Not `partial_shutdown_event`: it is still set by the partial shutdown of the previous session, until this very startup
+        /// succeeds.
+        if (storage.shutdown_called || storage.shutdown_prepared_called)
             return SharedMergeTreeStartupResult::Failed;
 
         /// The first status is not a lifetime lock: recheck the same registered object immediately before alterTable may write .sql.
@@ -1131,8 +1147,9 @@ SharedMergeTreeStartupResult SharedMergeTreeMutations::restoreMetadataVersionAft
 
         LOG_INFO(log, "Replacing the unproven local structure with reachable version {} (replica node {}, Keeper {})",
             target_version, replica_version, keeper_version);
-        applyStructureVersion(zookeeper, target_version, target_metadata, target_columns,
-            /*allow_equal_version=*/ true, replica_stat.czxid, &version_stat);
+        if (!applyStructureVersion(zookeeper, target_version, target_metadata, target_columns,
+                replica_stat.czxid, /*allow_equal_version=*/ true, &version_stat))
+            return SharedMergeTreeStartupResult::Failed;
         auto current = storage.getInMemoryMetadataPtr(storage.getContext(), true);
         if (current->getMetadataVersion() != target_version)
         {
@@ -1214,14 +1231,14 @@ SharedMergeTreeStartupResult SharedMergeTreeMutations::restoreMetadataVersionAft
     return replace_with_target(restored_version, restored_metadata_str, restored_columns_str);
 }
 
-void SharedMergeTreeMutations::applyStructure(const zkutil::ZooKeeperPtr & zookeeper)
+bool SharedMergeTreeMutations::applyStructure(const zkutil::ZooKeeperPtr & zookeeper)
 {
     /// Not before the replica has loaded its parts once (the first activation finished): during the first activation the
     /// database startup is still running (DatabaseOrdinary::alterTable waits for it, waitDatabaseStarted), so replacing the
     /// structure through it there would deadlock; the structure is applied by the parts updater right after. On a later
     /// activation (a session expiry) `parts_loaded_once` is already set, and the structure is applied before the parts.
     if (!storage.parts_loaded_once)
-        return;
+        return true;
     std::lock_guard apply_lock(apply_structure_mutex);
     const fs::path table_path = storage.zookeeper_path;
     for (size_t step = 0; step < 100; ++step)
@@ -1236,7 +1253,8 @@ void SharedMergeTreeMutations::applyStructure(const zkutil::ZooKeeperPtr & zooke
         {
             auto current_columns = metadata_handle->getColumns().toString(true);
             publishReplicaMetadataVersion(
-                zookeeper, local_version, ReplicatedMergeTreeTableMetadata(storage, metadata_handle).toString(), current_columns);
+                zookeeper, local_version, ReplicatedMergeTreeTableMetadata(storage, metadata_handle).toString(), current_columns,
+                storage.replica_czxid);
         }
 
         /// `metadata` and `columns` as one pair: they change together in one multi (R:7129). Read both, then check that
@@ -1250,7 +1268,7 @@ void SharedMergeTreeMutations::applyStructure(const zkutil::ZooKeeperPtr & zooke
             continue;
         const Int32 latest_version = metadata_stat.version;
         if (latest_version <= local_version)
-            return;   /// Never back.
+            return true;   /// Never back.
 
         /// Refresh the entries before deciding the next version (agy M3): an ALTER sets `metadata` and creates its entry in one
         /// multi, so after observing `metadata` at `latest_version`, a linearizable read of `mutations` sees every ALTER entry
@@ -1272,7 +1290,7 @@ void SharedMergeTreeMutations::applyStructure(const zkutil::ZooKeeperPtr & zooke
                 {
                     /// The data stage of a version at or below the local one is not done everywhere yet: stay, do not jump.
                     if (!status->is_done && !entry.is_killed)
-                        return;
+                        return true;
                     continue;
                 }
                 if (entry.alter_version > latest_version)
@@ -1283,17 +1301,43 @@ void SharedMergeTreeMutations::applyStructure(const zkutil::ZooKeeperPtr & zooke
                     next_alter = status;
             }
         }
-        if (next_alter && !(*next_alter)->entry->metadata_str.empty())
-            applyStructureVersion(zookeeper, (*next_alter)->entry->alter_version, (*next_alter)->entry->metadata_str, (*next_alter)->entry->columns_str);
-        else
-            applyStructureVersion(zookeeper, latest_version, metadata_str, columns_str);
+        const bool applied = next_alter && !(*next_alter)->entry->metadata_str.empty()
+            ? applyStructureVersion(zookeeper, (*next_alter)->entry->alter_version, (*next_alter)->entry->metadata_str,
+                (*next_alter)->entry->columns_str, storage.replica_czxid)
+            : applyStructureVersion(zookeeper, latest_version, metadata_str, columns_str, storage.replica_czxid);
+        if (!applied)
+            return false;
     }
+    return true;
 }
 
-void SharedMergeTreeMutations::applyStructureVersion(
+bool SharedMergeTreeMutations::applyStructureVersion(
     const zkutil::ZooKeeperPtr & zookeeper, Int32 version, const String & metadata_str, const String & columns_str,
-    bool allow_equal_version, int64_t expected_replica_czxid, const Coordination::Stat * expected_version_stat)
+    int64_t expected_replica_czxid, bool allow_equal_version, const Coordination::Stat * expected_version_stat)
 {
+    /// As ReplicatedMergeTreeQueue::shouldExecuteLogEntry (ALTER_METADATA): not before a Replicated database is initialized.
+    const auto table_id = storage.getStorageID();
+    const auto database = DatabaseCatalog::instance().getDatabase(table_id.database_name);
+    if (!database->canExecuteReplicatedMetadataAlter())
+    {
+        LOG_TRACE(log, "Cannot apply the structure of version {} because database {} cannot process metadata alters now",
+            version, table_id.database_name);
+        return false;
+    }
+
+    /// As StorageReplicatedMergeTree::executeMetadataAlter: a Replicated database commits its digest in this transaction. The
+    /// version of this replica is not a part of it (RMT adds it): here it is published only after the local structure was
+    /// replaced, never before.
+    ContextPtr alter_context = storage.getContext();
+    if (const auto * replicated = dynamic_cast<const DatabaseReplicated *>(database.get()))
+    {
+        auto mutable_alter_context = Context::createCopy(alter_context);
+        mutable_alter_context->makeQueryContext();
+        mutable_alter_context->initZooKeeperMetadataTransaction(std::make_shared<ZooKeeperMetadataTransaction>(
+            zookeeper, replicated->getZooKeeperPath(), /*is_initial_query=*/ false, /*task_zk_path=*/ ""));
+        alter_context = mutable_alter_context;
+    }
+
     /// As StorageReplicatedMergeTree::executeMetadataAlter: the structure is built and checked in memory, replaced locally at
     /// once, and only then `replicas/<r>/metadata_version` (and the per-replica copies, if the table has them) is set.
     auto parse_metadata = storage.getInMemoryMetadataPtr(storage.getContext(), true);
@@ -1314,22 +1358,22 @@ void SharedMergeTreeMutations::applyStructureVersion(
             || (current_metadata->getMetadataVersion() == version && !allow_equal_version))
         {
             LOG_INFO(log, "The structure of version {} is already applied (local version {})", version, current_metadata->getMetadataVersion());
-            return;
+            return true;
         }
         LOG_INFO(log, "Applying the structure of version {} (local version {})", version, current_metadata->getMetadataVersion());
         const auto table_metadata = ReplicatedMergeTreeTableMetadata(storage, current_metadata);
         auto diff = table_metadata.checkAndFindDiff(metadata_from_keeper, current_metadata->columns, current_metadata->virtuals,
             storage.getStorageID().getNameForLogs(), storage.getContext());
-        storage.setTableStructure(storage.getStorageID(), storage.getContext(), std::move(columns), diff, version);
+        storage.setTableStructure(table_id, alter_context, std::move(columns), diff, version);
     }
     {
         auto parts_lock = storage.lockParts();
         storage.resetSerializationHints(parts_lock);
     }
 
-    const int64_t replica_czxid = expected_replica_czxid >= 0 ? expected_replica_czxid : storage.replica_czxid;
-    publishReplicaMetadataVersion(zookeeper, version, metadata_str, columns_str, replica_czxid, expected_version_stat);
+    publishReplicaMetadataVersion(zookeeper, version, metadata_str, columns_str, expected_replica_czxid, expected_version_stat);
     LOG_INFO(log, "Applied the structure of version {}", version);
+    return true;
 }
 
 void SharedMergeTreeMutations::publishReplicaMetadataVersion(
@@ -1338,8 +1382,7 @@ void SharedMergeTreeMutations::publishReplicaMetadataVersion(
 {
     const fs::path replica_path = storage.replica_path;
     Coordination::Requests ops;
-    if (expected_replica_czxid >= 0)
-        ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(replica_path, -1, expected_replica_czxid));
+    ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(replica_path, -1, expected_replica_czxid));
     if (expected_version_stat)
         ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(
             replica_path / "metadata_version", expected_version_stat->version, expected_version_stat->czxid));

@@ -73,8 +73,9 @@ public:
     void update(const zkutil::ZooKeeperPtr & zookeeper, Coordination::WatchCallbackPtr watch);
     /// Applies the next structure version(s) of the table (design 5.7, ReplicatedMergeTreeAltersSequence). Called only by the
     /// paths that may advance the structure: the parts updater after update(), the waits of ALTER and the startup. It is never
-    /// called from update(), so alter() may update() while it holds the alter lock.
-    void applyStructure(const zkutil::ZooKeeperPtr & zookeeper);
+    /// called from update(), so alter() may update() while it holds the alter lock. Returns false if the database cannot process
+    /// metadata alters now (IDatabase::canExecuteReplicatedMetadataAlter): the next round tries again.
+    bool applyStructure(const zkutil::ZooKeeperPtr & zookeeper);
     /// A new Keeper session: what this replica published about itself is gone with the old session.
     void invalidateSession();
     /// During startup, proves the local .sql version or replaces it with a reachable target before activation. Waiting for the
@@ -170,16 +171,18 @@ private:
     /// committing block number below the version, then (2) read directly from Keeper: no part record (not covered by a drop
     /// range) and no intention result with a data version below it. Patch parts come with step 9.
     bool checkDone(const zkutil::ZooKeeperPtr & zookeeper, const SharedMergeTreeMutationEntry & entry) const;
-    void applyStructureVersion(
+    /// Returns false if the database cannot process metadata alters now; nothing was changed then.
+    bool applyStructureVersion(
         const zkutil::ZooKeeperPtr & zookeeper, Int32 version, const String & metadata_str, const String & columns_str,
-        bool allow_equal_version = false, int64_t expected_replica_czxid = -1,
+        int64_t expected_replica_czxid, bool allow_equal_version = false,
         const Coordination::Stat * expected_version_stat = nullptr);
     /// Writes `replicas/<r>/metadata_version` (and the per-replica copies of `metadata` and `columns`, if they exist) and
     /// remembers the published version: a failed write is retried by the next applyStructure() even if the local version
-    /// did not grow (design 5.7, as executeMetadataAlter).
+    /// did not grow (design 5.7, as executeMetadataAlter). Always checks the replica instance: another replica may have been
+    /// created under the same name meanwhile.
     void publishReplicaMetadataVersion(
         const zkutil::ZooKeeperPtr & zookeeper, Int32 version, const String & metadata_str, const String & columns_str,
-        int64_t expected_replica_czxid = -1, const Coordination::Stat * expected_version_stat = nullptr);
+        int64_t expected_replica_czxid, const Coordination::Stat * expected_version_stat = nullptr);
     /// Rebuilds the indices from `by_znode` and `partition_instances`.
     void rebuildLocked();
     void checkWaitInterrupted(const ContextPtr & query_context) const;

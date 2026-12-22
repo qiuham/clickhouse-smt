@@ -53,7 +53,7 @@ enum class LoadStatus : uint8_t;
   *   parts                             the partitions; parts/<partition>/<part name> is an active part with its attributes
   *   virtual_parts                     every multi that changes a part record sets it, to notify the other replicas
   *   deduplication_hashes              unified deduplication hashes of inserts (sync and async), value: the part name
-  *   memo_ids/<bucket>/<memo id>       one per published insert multi, value: the part name; it decides an unknown outcome
+  *   memo_ids/<bucket>/<memo id>       one per published insert or patch multi, value: the (first) part name; it decides an unknown outcome
   *   mutations, lightweight_updates, alter_partition_version, outdated_parts, condemned_parts, snapshot_parts,
   *   parts_update_leaders, merge_coordinator    used by merges, mutations, partition commands and part removal
   */

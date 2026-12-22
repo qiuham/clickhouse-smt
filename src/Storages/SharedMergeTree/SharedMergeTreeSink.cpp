@@ -92,10 +92,7 @@ enum class PublishState : uint8_t
 /// One part through all its attempts.
 struct CommitState
 {
-    /// The memo id M of this publish and its bucket B (design 5.3): M is chosen once, B before the first send.
-    String memo_id;
-    String bucket_path;
-    Coordination::Stat bucket_stat;
+    SharedMergeTreePublishMemo memo;
 
     /// The block number lock of the current attempt: its path, the czxid of its node and the session that owns it. It is
     /// released only as this instance (design 5.3, "块号锁怎么收尾").
@@ -117,6 +114,43 @@ struct CommitState
     std::vector<DeduplicationHash> conflicts;
 };
 
+}
+
+bool SharedMergeTreePublishMemo::chooseBucket(const ZooKeeperWithFaultInjectionPtr & zookeeper, const String & zookeeper_path)
+{
+    const time_t bucket_start = time(nullptr) / MEMO_BUCKET_SECONDS * MEMO_BUCKET_SECONDS;
+    const String path = fs::path(zookeeper_path) / "memo_ids" / toString(bucket_start);
+    zookeeper->createIfNotExists(path, MEMO_BUCKET_OPEN);
+    Coordination::Stat stat;
+    if (zookeeper->get(path, &stat) != MEMO_BUCKET_OPEN)
+        return false;
+    bucket_path = path;
+    bucket_stat = stat;
+    return true;
+}
+
+void SharedMergeTreePublishMemo::addRequests(Coordination::Requests & ops, const String & value) const
+{
+    ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(bucket_path, bucket_stat.version, bucket_stat.czxid));
+    ops.emplace_back(zkutil::makeCreateRequest(fs::path(bucket_path) / id, value, zkutil::CreateMode::Persistent));
+}
+
+std::optional<bool> SharedMergeTreePublishMemo::isCommitted(const zkutil::ZooKeeperPtr & fenced_zookeeper) const
+{
+    /// M first, then B: if B is still the same open instance after M was not found, no child of B was removed meanwhile.
+    auto responses = fenced_zookeeper->tryGet(Strings{fs::path(bucket_path) / id, bucket_path});
+    for (size_t i = 0; i < responses.size(); ++i)
+        if (Coordination::isHardwareError(responses[i].error))
+            throw zkutil::KeeperException(responses[i].error);
+
+    if (responses[0].error == Coordination::Error::ZOK)
+        return true;
+
+    const auto & bucket = responses[1];
+    if (responses[0].error == Coordination::Error::ZNONODE && bucket.error == Coordination::Error::ZOK
+        && bucket.data == MEMO_BUCKET_OPEN && bucket.stat.czxid == bucket_stat.czxid && bucket.stat.version == bucket_stat.version)
+        return false;
+    return std::nullopt;
 }
 
 SharedMergeTreeSink::SharedMergeTreeSink(
@@ -515,27 +549,12 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
 
         /// The main session: after a real timeout or a lost connection it is a new session, whose initSession() made the
         /// old request fail for good; after an injected error it is the same session, which handles requests in order.
-        auto main_zookeeper = storage.getZooKeeperAfterFence();
-        const String memo_path = fs::path(state.bucket_path) / state.memo_id;
-        /// M first, then B: if B is still the same open instance after M was not found, no child of B was removed meanwhile.
-        auto responses = main_zookeeper->tryGet(Strings{memo_path, state.bucket_path});
-
-        for (size_t i = 0; i < responses.size(); ++i)
-            if (Coordination::isHardwareError(responses[i].error))
-                throw zkutil::KeeperException(responses[i].error);
-
-        if (responses[0].error == Coordination::Error::ZOK)
-            return true;
-
-        const auto & bucket = responses[1];
-        if (responses[0].error == Coordination::Error::ZNONODE && bucket.error == Coordination::Error::ZOK
-            && bucket.data == MEMO_BUCKET_OPEN && bucket.stat.czxid == state.bucket_stat.czxid
-            && bucket.stat.version == state.bucket_stat.version)
-            return false;
+        if (auto committed = state.memo.isCommitted(storage.getZooKeeperAfterFence()))
+            return *committed;
 
         throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_INSERT,
             "Unknown status of part {}: memo id {} is not in bucket {}, and the bucket is not the instance seen before the commit",
-            part->name, state.memo_id, state.bucket_path);
+            part->name, state.memo.id, state.memo.bucket_path);
     };
 
     try
@@ -558,26 +577,17 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
         const String temporary_part_dir = part->getDataPartStorage().getPartDirectory();
         const String temporary_part_name = part->name;
         const auto disk = storage.getSharedDisk();
-        state.memo_id = toString(UUIDHelpers::generateV4());
+        state.memo.id = toString(UUIDHelpers::generateV4());
         bool use_deduplication_cache = is_async_insert && settings[Setting::async_insert_use_deduplication_cache];
         size_t structure_guard_retries = 0;
 
         auto choose_memo_bucket = [&]
         {
-            const time_t bucket_start = time(nullptr) / MEMO_BUCKET_SECONDS * MEMO_BUCKET_SECONDS;
-            const String bucket_path = table_path / "memo_ids" / toString(bucket_start);
-            zookeeper->createIfNotExists(bucket_path, MEMO_BUCKET_OPEN);
-            Coordination::Stat stat;
-            String data = zookeeper->get(bucket_path, &stat);
-            if (data != MEMO_BUCKET_OPEN)
-            {
-                retries_ctl.setUserError(Exception(ErrorCodes::UNEXPECTED_ZOOKEEPER_ERROR,
-                    "Memo bucket {} of the current time is closed already (clock skew?)", bucket_path));
-                return false;
-            }
-            state.bucket_path = bucket_path;
-            state.bucket_stat = stat;
-            return true;
+            if (state.memo.chooseBucket(zookeeper, storage.zookeeper_path))
+                return true;
+            retries_ctl.setUserError(Exception(ErrorCodes::UNEXPECTED_ZOOKEEPER_ERROR,
+                "The memo bucket of the current time is closed already (clock skew?)"));
+            return false;
         };
 
         /// Takes a block number and puts the part under its final name: renamed in the disk transaction (once, never over an
@@ -693,7 +703,7 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
 
                 /// The bucket is chosen after the objects are uploaded and before the first send; kept by all attempts until
                 /// it is proved closed.
-                if (state.bucket_path.empty() && !choose_memo_bucket())
+                if (state.memo.bucket_path.empty() && !choose_memo_bucket())
                     return;
 
                 if (!state.prepared)
@@ -743,9 +753,7 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
                 ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(state.lock_path, -1, state.lock_czxid, state.lock_owner));
                 ops.emplace_back(zkutil::makeRemoveRequest(state.lock_path, -1));
                 const size_t bucket_check_idx = ops.size();
-                ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(state.bucket_path, state.bucket_stat.version, state.bucket_stat.czxid));
-                ops.emplace_back(zkutil::makeCreateRequest(
-                    fs::path(state.bucket_path) / state.memo_id, part->name, zkutil::CreateMode::Persistent));
+                state.memo.addRequests(ops, part->name);
 
                 fiu_do_on(FailPoints::smt_commit_exception_before_op,
                 {
@@ -781,7 +789,7 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
 
                 if (Coordination::isHardwareError(outcome.code))
                 {
-                    LOG_INFO(log, "Outcome of the commit of part {} is unknown ({}), will check memo id {}", part->name, outcome.code, state.memo_id);
+                    LOG_INFO(log, "Outcome of the commit of part {} is unknown ({}), will check memo id {}", part->name, outcome.code, state.memo.id);
                     throw zkutil::KeeperException::fromMessage(outcome.code, fmt::format("Commit of part {} has unknown outcome", part->name));
                 }
 
@@ -824,8 +832,8 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
                 {
                     /// The bucket was closed: surely not committed (design 5.3). Keep the lock, the number and the objects;
                     /// send again with the open bucket.
-                    LOG_INFO(log, "Memo bucket {} was closed, choosing a new one", state.bucket_path);
-                    state.bucket_path.clear();
+                    LOG_INFO(log, "Memo bucket {} was closed, choosing a new one", state.memo.bucket_path);
+                    state.memo.bucket_path.clear();
                     continue;
                 }
 
@@ -899,7 +907,7 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
             {
                 if (resolve_unknown_outcome())
                 {
-                    LOG_INFO(log, "Part {} was committed (memo id {} found)", part->name, state.memo_id);
+                    LOG_INFO(log, "Part {} was committed (memo id {} found)", part->name, state.memo.id);
                     /// The commit multi removed the lock.
                     if (state.lock)
                         state.lock->assumeUnlocked();
@@ -908,7 +916,7 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
                     state.prepared = false;
                     return;
                 }
-                LOG_INFO(log, "Part {} was not committed (memo id {} not found), retrying", part->name, state.memo_id);
+                LOG_INFO(log, "Part {} was not committed (memo id {} not found), retrying", part->name, state.memo.id);
                 state.publish = PublishState::NotSent;
                 /// Its lock may be gone with the old session: another block number, so the part is written again.
                 state.need_rewrite = true;
@@ -948,11 +956,11 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
                 storage.parts_updater.trigger();
                 throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_INSERT,
                     "Unknown status of part {} (memo id {}): {}. The data may be in the table",
-                    part->name, state.memo_id, getExceptionMessage(error, false));
+                    part->name, state.memo.id, getExceptionMessage(error, false));
             }
             if (committed)
             {
-                LOG_INFO(log, "Part {} was committed (memo id {} found after the error)", part->name, state.memo_id);
+                LOG_INFO(log, "Part {} was committed (memo id {} found after the error)", part->name, state.memo.id);
                 if (state.lock)
                     state.lock->assumeUnlocked();
                 state.lock.reset();
