@@ -504,7 +504,7 @@ Coordination::RequestPtr StorageSharedMergeTree::makeCheckStatRequest(
 void StorageSharedMergeTree::throwStructureChangedDuringInsert()
 {
     throw Exception(ErrorCodes::ABORTED,
-        "The structure of the table changed during the insert; this part was not committed and the insert can be retried");
+        "The structure of the table changed during the insert; this part was not committed. You can retry this error");
 }
 
 String StorageSharedMergeTree::createTableAndReplicaIfNotExist(const StorageMetadataPtr & metadata_snapshot)
