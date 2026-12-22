@@ -11541,6 +11541,9 @@ std::pair<MergeTreeData::MutableDataPartPtr, scope_guard> MergeTreeData::cloneAn
     dst_data_part->is_temp = true;
 
     dst_data_part->loadColumnsChecksumsIndexes(require_part_metadata, true);
+    /// SharedMergeTree has no file with the metadata version in the part, so it is not cloned with the files.
+    if (params.keep_metadata_version)
+        dst_data_part->setMetadataVersion(src_part->getMetadataVersion());
     dst_data_part->modification_time = dst_part_storage->getLastModified().epochTime();
     return std::make_pair(dst_data_part, std::move(temporary_directory_lock));
 }

@@ -10,6 +10,9 @@
 #include <Interpreters/DDLTask.h>
 #include <Interpreters/ProcessList.h>
 #include <Core/ServerSettings.h>
+#include <Parsers/ASTAlterQuery.h>
+#include <Parsers/ASTLiteral.h>
+#include <Parsers/ASTPartition.h>
 #include <Common/AsyncLoader.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
@@ -20,6 +23,8 @@
 #include <IO/ReadHelpers.h>
 #include <base/sleep.h>
 
+#include <algorithm>
+#include <iterator>
 #include <ranges>
 #include <tuple>
 
@@ -68,6 +73,33 @@ std::optional<Int64> lockNumber(const String & name)
 }
 }
 
+/// An ALTER can have both kinds of commands. The structure commands (DROP, RENAME, a new type) belong to the structure version:
+/// every part below it needs them. CLEAR changes the data and not the structure: like an UPDATE it belongs to the parts below
+/// the block number of its partition, and with IN PARTITION only to that one.
+static MutationCommands getStructureCommands(const SharedMergeTreeMutationEntry & entry)
+{
+    MutationCommands result;
+    std::ranges::copy_if(entry.commands, std::back_inserter(result), [](const auto & command) { return !command.clear; });
+    return result;
+}
+
+static MutationCommands getClearCommands(const SharedMergeTreeMutationEntry & entry, const String & partition_id)
+{
+    MutationCommands result;
+    for (const auto & command : entry.commands)
+    {
+        if (!command.clear)
+            continue;
+        const auto ast = command.ast();
+        const auto * partition = ast && ast->partition ? ast->partition->as<ASTPartition>() : nullptr;
+        /// The ALTER replaced a partition value by its ID (rewritePartitionScopesToIds).
+        if (partition && partition->id && partition->id->as<ASTLiteral &>().value.safeGet<String>() != partition_id)
+            continue;
+        result.push_back(command);
+    }
+    return result;
+}
+
 /// The mutations for the reads, as ReplicatedMergeTreeQueue::MutationsSnapshot.
 class SharedMergeTreeMutations::Snapshot final : public MergeTreeData::MutationsSnapshotBase
 {
@@ -95,6 +127,7 @@ public:
         {
             SharedMergeTreeMutationEntryPtr entry;
             Int64 mutation_version = 0;
+            bool clear = false;   /// The CLEAR commands of an ALTER, not its structure commands.
         };
         std::vector<EntryToApply> entries;
         for (const auto & [alter_version, entry] : alter_mutations_by_version)
@@ -108,7 +141,7 @@ public:
         }
         if (auto in_partition = by_partition.find(partition_id); in_partition != by_partition.end())
             for (const auto & [mutation_version, entry] : in_partition->second)
-                entries.push_back({entry, mutation_version});
+                entries.push_back({entry, mutation_version, /*clear=*/ entry->isAlterMutation()});
 
         /// Data mutations and ALTERs still execute in their global mutation order. Their znode names order them; an alter
         /// version and a partition block number are different domains and must never be compared with each other.
@@ -117,28 +150,26 @@ public:
             return left.entry->znode_name > right.entry->znode_name;
         });
         MutationCommands result;
-        for (const auto & [entry, mutation_version] : entries)
+        for (const auto & [entry, mutation_version, clear] : entries)
         {
+            /// As the mutation itself: only the parts below its block number (also the patches made before it).
+            if (clear)
+            {
+                if (mutation_version > part_data_version)
+                    addSupportedCommands(getClearCommands(*entry, partition_id), mutation_version, result);
+                continue;
+            }
             if (seen_all_data_mutations && seen_all_metadata_mutations)
-                break;
+                continue;
             const auto alter_version = entry->alter_version;
             if (alter_version != -1)
             {
                 if (seen_all_metadata_mutations || alter_version > params.metadata_version)
                     continue;
-                if (alter_version <= part_metadata_version)
-                    seen_all_metadata_mutations = true;
-                else if (entry->block_numbers.contains(partition_id))
-                    addSupportedCommands(entry->commands, mutation_version, result);
+                if (alter_version > part_metadata_version)
+                    addSupportedCommands(getStructureCommands(*entry), mutation_version, result);
                 else
-                {
-                    /// CLEAR changes the data and not the structure: it belongs only to the partitions the ALTER was assigned to
-                    /// (one of them with IN PARTITION, and none that was created later).
-                    MutationCommands structure_commands;
-                    std::ranges::copy_if(entry->commands, std::back_inserter(structure_commands),
-                        [](const MutationCommand & command) { return !command.clear; });
-                    addSupportedCommands(structure_commands, mutation_version, result);
-                }
+                    seen_all_metadata_mutations = true;
             }
             else if (!seen_all_data_mutations)
             {
@@ -244,7 +275,7 @@ void SharedMergeTreeMutations::rebuildLocked()
             if (!entry.is_killed)
             {
                 by_partition[partition_id][version] = status;
-                if (!entry.isAlterMutation())
+                if (!entry.isAlterMutation() || !getClearCommands(entry, partition_id).empty())
                     by_partition_for_reads[partition_id][version] = status;
                 counted = true;
             }
@@ -596,10 +627,11 @@ MergeTreeData::MutationsSnapshotPtr SharedMergeTreeMutations::getSnapshot(const 
         if (alter_version <= params.min_part_metadata_version)
             break;
         const auto & entry = status->entry;
-        if (MergeTreeData::IMutationsSnapshot::needIncludeMutationToSnapshot(params, entry->commands))
+        const auto commands = getStructureCommands(*entry);
+        if (MergeTreeData::IMutationsSnapshot::needIncludeMutationToSnapshot(params, commands))
         {
             alter_snapshot.emplace(alter_version, entry);
-            incrementMutationsCounters(snapshot_counters, entry->commands);
+            incrementMutationsCounters(snapshot_counters, commands);
         }
     }
 
@@ -615,6 +647,18 @@ MergeTreeData::MutationsSnapshotPtr SharedMergeTreeMutations::getSnapshot(const 
             if (mutation_version <= min_part_data_version)
                 break;
             const auto & entry = status->entry;
+            if (entry->isAlterMutation())
+            {
+                /// Its CLEAR commands, visible together with the structure of the ALTER.
+                const auto commands = getClearCommands(*entry, partition_id);
+                if (entry->alter_version <= params.metadata_version
+                    && MergeTreeData::IMutationsSnapshot::needIncludeMutationToSnapshot(params, commands))
+                {
+                    partition_snapshot.emplace(mutation_version, entry);
+                    incrementMutationsCounters(snapshot_counters, commands);
+                }
+                continue;
+            }
             if (MergeTreeData::IMutationsSnapshot::needIncludeMutationToSnapshot(params, entry->commands))
             {
                 partition_snapshot.emplace(mutation_version, entry);
@@ -911,6 +955,10 @@ void SharedMergeTreeMutations::truncate(const zkutil::ZooKeeperPtr & zookeeper)
         return;
     const size_t to_remove = entries.size() - to_keep;
 
+    /// ATTACH can publish a part of an old structure into a partition that was already scanned: it sets this node.
+    Coordination::Stat partition_commands_stat;
+    zookeeper->get(fs::path(storage.zookeeper_path) / "alter_partition_version", &partition_commands_stat);
+
     /// Read every registered replica first, including offline ones, then parts and outdated parts. If an INSERT publishes
     /// between the replica read and the parts read, its per-replica CheckStat proves that its old-structure part is safe to
     /// see here; if the replica advances instead, this round's minimum keeps the ALTER entry.
@@ -1025,6 +1073,8 @@ void SharedMergeTreeMutations::truncate(const zkutil::ZooKeeperPtr & zookeeper)
     const size_t remove_count = ops.size() / 2;
     /// A replica registered during the scans was not included in the minimum above: retry the whole round instead.
     ops.emplace_back(zkutil::makeCheckRequest(fs::path(storage.zookeeper_path) / "replicas", replicas_version));
+    ops.emplace_back(zkutil::makeCheckRequest(
+        fs::path(storage.zookeeper_path) / "alter_partition_version", partition_commands_stat.version));
     ops.emplace_back(zkutil::makeSetRequest(mutationsPath(storage), "", -1));
     Coordination::Responses responses;
     auto code = zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
