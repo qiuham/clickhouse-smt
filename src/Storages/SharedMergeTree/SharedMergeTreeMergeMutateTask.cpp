@@ -1,0 +1,533 @@
+#include <Storages/SharedMergeTree/SharedMergeTreeMergeMutateTask.h>
+
+#include <Storages/StorageSharedMergeTree.h>
+#include <Storages/MergeTree/Compaction/CompactionStatistics.h>
+#include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Core/Settings.h>
+#include <Interpreters/Context.h>
+#include <Interpreters/PartLog.h>
+#include <Disks/DiskCommitTransactionOptions.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
+#include <IO/Operators.h>
+#include <IO/WriteBufferFromString.h>
+#include <Common/FailPoint.h>
+#include <Common/ProfileEvents.h>
+#include <Common/ThreadGroupSwitcher.h>
+#include <Common/ZooKeeper/KeeperException.h>
+#include <Common/ZooKeeper/ZooKeeperCommon.h>
+#include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
+#include <Common/logger_useful.h>
+#include <base/sleep.h>
+
+
+namespace ProfileEvents
+{
+    extern const Event SharedMergeTreeMergePartsMovedToOudated;
+}
+
+namespace DB
+{
+
+namespace FailPoints
+{
+    extern const char smt_merge_task_sleep_in_prepare[];
+    extern const char smt_commit_merge_mutate_zk_fail_before_op[];
+    extern const char smt_commit_merge_mutate_zk_fail_after_op[];
+    extern const char smt_commit_merge_change_version_before_op[];
+}
+
+namespace Setting
+{
+    extern const SettingsSeconds lock_acquire_timeout;
+}
+
+namespace ErrorCodes
+{
+    extern const int ABORTED;
+    extern const int DIRECTORY_ALREADY_EXISTS;
+    extern const int LOGICAL_ERROR;
+    extern const int UNKNOWN_STATUS_OF_INSERT;
+}
+
+namespace
+{
+constexpr size_t MAX_COMMIT_ATTEMPTS = 20;
+}
+
+SharedMergeTreeMergeMutateTask::SharedMergeTreeMergeMutateTask(
+    StorageSharedMergeTree & storage_, ClaimedIntentionPtr claimed_, IExecutableTask::TaskResultCallback task_result_callback_)
+    : storage(storage_)
+    , claimed(std::move(claimed_))
+    , task_result_callback(std::move(task_result_callback_))
+{
+    for (const auto & part : claimed->future_part->parts)
+        priority.value += part->getBytesOnDisk();
+    query_id = storage.getStorageID().getShortName() + "::" + claimed->future_part->name;
+    /// Counted while the task exists, however it ends (the executor does not call onCompleted for a failed or cancelled task).
+    ++storage.running_merges;
+}
+
+SharedMergeTreeMergeMutateTask::~SharedMergeTreeMergeMutateTask()
+{
+    --storage.running_merges;
+}
+
+ClaimedIntentionPtr SharedMergeTreeMergeMutateTask::takeClaimed()
+{
+    return std::move(claimed);
+}
+
+StorageID SharedMergeTreeMergeMutateTask::getStorageID() const
+{
+    return storage.getStorageID();
+}
+
+String SharedMergeTreeMergeMutateTask::getQueryId() const
+{
+    /// Also called by the executor after cancel() and after takeClaimed().
+    return query_id;
+}
+
+void SharedMergeTreeMergeMutateTask::onCompleted()
+{
+    task_result_callback(state == State::SUCCESS);
+}
+
+void SharedMergeTreeMergeMutateTask::cancel() noexcept
+{
+    if (merge_task)
+        merge_task->cancel();
+    merge_task.reset();
+    if (mutate_task)
+        mutate_task->cancel();
+    mutate_task.reset();
+    /// The intention is released by its holder.
+    claimed.reset();
+}
+
+bool SharedMergeTreeMergeMutateTask::executeStep()
+{
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeMergeMutateTask::executeStep");
+    std::optional<ThreadGroupSwitcher> switcher;
+    if (merge_list_entry)
+        switcher.emplace((*merge_list_entry)->thread_group, ThreadName::MERGE_MUTATE, /*allow_existing_group*/ true);
+
+    try
+    {
+        switch (state)
+        {
+            case State::NEED_PREPARE:
+                prepare();
+                state = State::NEED_EXECUTE;
+                return true;
+            case State::NEED_EXECUTE:
+                if (mutate_task ? mutate_task->execute() : merge_task->execute())
+                    return true;
+                state = State::NEED_COMMIT;
+                return true;
+            case State::NEED_COMMIT:
+                commit();
+                state = State::SUCCESS;
+                return false;
+            case State::SUCCESS:
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Task with state SUCCESS mustn't be executed again");
+        }
+    }
+    catch (const Exception & e)
+    {
+        /// The failure of a part mutation stays in the memory of this replica (system.mutations, design 5.7); a mutation that
+        /// was given up (killed, changed, cancelled) is not a failure.
+        if (claimed && claimed->state.intention.isMutation() && e.code() != ErrorCodes::ABORTED)
+            storage.mutations.noteFailure(mutation_ids, claimed->future_part->name, e.code(), e.message());
+        throw;
+    }
+}
+
+void SharedMergeTreeMergeMutateTask::prepare()
+{
+    stopwatch = std::make_unique<Stopwatch>();
+    const auto & future_part = claimed->future_part;
+    const auto & intention = claimed->state.intention;
+
+    /// As rmt_merge_task_sleep_in_prepare in MergeFromLogEntryTask.
+    fiu_do_on(FailPoints::smt_merge_task_sleep_in_prepare, { sleepForMilliseconds(3000); });
+
+    if (storage.merger_mutator.merges_blocker.isCancelled())
+        throw Exception(ErrorCodes::ABORTED, "Cancelled merging parts");
+
+    auto metadata_handle = storage.getInMemoryMetadataPtr(storage.getContext(), false);
+    metadata_snapshot = metadata_handle;
+    if (intention.isMutation())
+    {
+        /// The data part of ALTER k runs with the structure of version k exactly (ReplicatedMergeTreeAltersSequence).
+        if (intention.alter_version != -1 && intention.alter_version != metadata_snapshot->getMetadataVersion())
+            throw Exception(ErrorCodes::ABORTED, "Mutation {} needs the structure of version {}, this replica has {}",
+                future_part->name, intention.alter_version, metadata_snapshot->getMetadataVersion());
+        auto commands = storage.mutations.getCommandsForPart(future_part->parts.front(), intention.mutation_version);
+        if (!commands || commands->commands.empty() || !commands->partition_instance)
+            throw Exception(ErrorCodes::ABORTED, "Mutation {} is not needed any more (killed, truncated or another partition instance)",
+                future_part->name);
+        mutation_entries = std::move(commands->entries);
+        mutation_ids = std::move(commands->ids);
+        mutation_partition_instance = commands->partition_instance;
+        table_lock_holder = storage.lockForShare(RWLockImpl::NO_QUERY, storage.getContext()->getSettingsRef()[Setting::lock_acquire_timeout]);
+        task_context = Context::createCopy(storage.getContext()->getBackgroundContext());
+        task_context->makeQueryContextForMutate(*storage.getSettings());
+        task_context->setCurrentQueryId(getQueryId());
+        merge_list_entry = storage.getContext()->getMergeList().insert(storage.getStorageID(), future_part, task_context);
+        auto reservation = storage.reserveSpace(CompactionStatistics::estimateNeededDiskSpace(future_part->parts, false));
+        mutate_task = storage.merger_mutator.mutatePartToTemporaryPart(
+            future_part, metadata_snapshot, std::make_shared<MutationCommands>(std::move(commands->commands)), merge_list_entry.get(),
+            time(nullptr), task_context, NO_TRANSACTION_PTR, std::move(reservation), table_lock_holder);
+        return;
+    }
+    table_lock_holder = storage.lockForShare(RWLockImpl::NO_QUERY, storage.getContext()->getSettingsRef()[Setting::lock_acquire_timeout]);
+
+    task_context = Context::createCopy(storage.getContext()->getBackgroundContext());
+    task_context->makeQueryContextForMerge(*storage.getSettings());
+    task_context->setCurrentQueryId(getQueryId());
+
+    /// Account a TTL merge right before its entry: the merge list counts it down when the entry goes (as MergeFromLogEntryTask).
+    if (isTTLMergeType(future_part->merge_type))
+        storage.getContext()->getMergeList().bookMergeWithTTL();
+    merge_list_entry = storage.getContext()->getMergeList().insert(storage.getStorageID(), future_part, task_context);
+    auto reservation = storage.reserveSpace(CompactionStatistics::estimateNeededDiskSpace(future_part->parts, true));
+
+    merge_task = storage.merger_mutator.mergePartsToTemporaryPart(
+        future_part,
+        metadata_snapshot,
+        merge_list_entry.get(),
+        {} /* projection_merge_list_element */,
+        table_lock_holder,
+        time(nullptr),
+        task_context,
+        std::move(reservation),
+        intention.deduplicate,
+        intention.deduplicate_by_columns,
+        intention.cleanup,
+        storage.merging_params,
+        NO_TRANSACTION_PTR);
+}
+
+void SharedMergeTreeMergeMutateTask::commit()
+{
+    auto & intention_state = claimed->state;
+    const auto & intention = intention_state.intention;
+    const bool is_mutation = intention.isMutation();
+    MergeTreeData::MutableDataPartPtr part = is_mutation ? mutate_task->getFuture().get() : merge_task->getFuture().get();
+    part->is_prewarmed = true;
+    merge_task.reset();
+    mutate_task.reset();
+
+    auto write_part_log = [&](const ExecutionStatus & status)
+    {
+        storage.writePartLog(is_mutation ? PartLogElement::MUTATE_PART : PartLogElement::MERGE_PARTS, status, stopwatch->elapsed(),
+            claimed->future_part->name, part, claimed->future_part->parts, merge_list_entry.get(), nullptr, mutation_ids, {});
+    };
+
+    /// Never over an existing directory (a directory of an older part with this name can still be in the shared tree, or the
+    /// executor that took this merge over has already published it). Nothing was sent before the commit below, so on any
+    /// failure up to it these objects are surely not committed and are removed. The cache entry is dropped first, as in
+    /// the sink.
+    auto fail_before_send = [&](int code, const String & reason)
+    {
+        part->getDataPartStorage().undoTransaction();
+        write_part_log(ExecutionStatus(code, reason));
+    };
+    try
+    {
+        storage.getSharedDisk()->getMetadataStorage()->invalidateCache(fs::path(storage.getRelativeDataPath()) / part->name);
+        part->renameTo(part->name, /*remove_new_dir_if_exists=*/ false);
+    }
+    catch (const Exception & e)
+    {
+        if (e.code() == ErrorCodes::DIRECTORY_ALREADY_EXISTS)
+        {
+            /// Taken over and published by another executor (or an old directory): this merge is not needed (design 5.5).
+            fail_before_send(ErrorCodes::ABORTED, "the result directory already exists");
+            throw Exception(ErrorCodes::ABORTED, "Merge {} was not committed: the result directory already exists ({})",
+                part->name, e.message());
+        }
+        fail_before_send(e.code(), e.message());
+        throw;
+    }
+
+    MergeTreeData::Transaction transaction(storage, NO_TRANSACTION_RAW);
+    auto unregister = [&] { if (!transaction.isEmpty()) transaction.rollbackPartsToTemporaryState(); };
+    /// The result (or a part covering it) is already here: another executor committed it after a takeover.
+    bool added = false;
+    try
+    {
+        added = storage.addPartUnderFinalName(part, transaction);
+    }
+    catch (const Exception & e)
+    {
+        unregister();
+        fail_before_send(e.code(), e.message());
+        throw;
+    }
+    if (!added)
+    {
+        fail_before_send(ErrorCodes::ABORTED, "the result is already covered by an active part");
+        throw Exception(ErrorCodes::ABORTED, "Merge {} was not committed: the result is already covered by an active part", part->name);
+    }
+
+    const fs::path table_path = storage.zookeeper_path;
+    const fs::path partition_path = table_path / "parts" / intention_state.partition_id;
+    const String intention_path = partition_path / MergeMutateIntention::nodeName(intention.result_name);
+    const String attempt = toString(UUIDHelpers::generateV4());
+
+    /// Per source a CheckStat (the czxid of the instance) and a Remove (the version after the lock): Remove cannot check a
+    /// czxid, and a record removed and created again under the same name may have the same version (design 5.5).
+    Coordination::Requests ops;
+    const size_t intention_check_idx = ops.size();
+    ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(intention_path, intention_state.intention_version, intention_state.intention_czxid));
+    ops.emplace_back(zkutil::makeRemoveRequest(intention_path, intention_state.intention_version));
+    for (size_t i = 0; i < intention.sources.size(); ++i)
+    {
+        const String source_path = partition_path / intention.sources[i].name;
+        ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(source_path, intention_state.source_versions[i], intention.sources[i].czxid));
+        ops.emplace_back(zkutil::makeRemoveRequest(source_path, intention_state.source_versions[i]));
+    }
+    StorageSharedMergeTree::PartRecord record;
+    /// A patch-patch merge runs with the synthetic patch metadata (version 0); the record must carry the table's metadata
+    /// version, or the ALTER truncation would block forever and old ALTERs would be re-applied to the patch (agy S2).
+    record.metadata_version = claimed->future_part->part_info.isPatch() ? metadata_snapshot->getMetadataVersion() : part->getMetadataVersion();
+    record.merged_by = intention.id;
+    record.attempt = attempt;
+    ops.emplace_back(zkutil::makeCreateRequest(partition_path / part->name, record.toString(), zkutil::CreateMode::Persistent));
+    {
+        /// The sources leave the set of parts: a batch of `outdated_parts` (design 6.1), read by OutdatedPartsQuorumThread.
+        OutdatedPartsBatch batch{.partition_id = intention_state.partition_id, .parts = {}, .min_metadata_version = {}};
+        for (const auto & source : intention.sources)
+            batch.parts.push_back({.name = source.name, .record_czxid = source.czxid});
+        /// The structure versions of the sources, if every record was read (otherwise the batch blocks ALTER truncation).
+        bool all_known = !intention_state.source_records.empty();
+        for (const auto & source_record : intention_state.source_records)
+        {
+            if (source_record.empty())
+            {
+                all_known = false;
+                break;
+            }
+            Int32 version = StorageSharedMergeTree::PartRecord::parse(source_record).metadata_version;
+            batch.min_metadata_version = batch.min_metadata_version ? std::min(*batch.min_metadata_version, version) : version;
+        }
+        if (!all_known)
+            batch.min_metadata_version.reset();
+        batch.addCreateRequests(table_path, OutdatedPartsBatch::useCompactFormat(storage), ops);
+    }
+    /// A merge or a data mutation (alter_version == -1) publishes the structure it was made with; an ALTER mutation
+    /// (alter_version != -1) must not: the table metadata may already be at a newer version while its data stage is still
+    /// running (design 5.7, ReplicatedMergeTreeAltersSequence), and the entry versions checked below protect it (an unfinished
+    /// ALTER is never truncated). The result carries `metadata_version = alter_version` (the structure the part was made with).
+    const size_t metadata_check_idx = (!is_mutation || intention.alter_version == -1) ? ops.size() : std::numeric_limits<size_t>::max();
+    if (!is_mutation || intention.alter_version == -1)
+        ops.emplace_back(zkutil::makeCheckRequest(table_path / "metadata", metadata_snapshot->getMetadataVersion()));
+    /// A part mutation: the entries it applies are still the versions it read (a KILL changes the version), in the same
+    /// instance of the partition (design 5.7).
+    const size_t mutation_check_idx = ops.size();
+    for (const auto & [entry_path, entry_version] : mutation_entries)
+        ops.emplace_back(zkutil::makeCheckRequest(entry_path, entry_version));
+    if (is_mutation)
+        ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(
+            table_path / "block_numbers" / intention_state.partition_id, -1, mutation_partition_instance));
+    const size_t mutation_check_end = ops.size();
+    ops.emplace_back(zkutil::makeSetRequest(partition_path, "", -1));
+    ops.emplace_back(zkutil::makeSetRequest(table_path / "virtual_parts", "", -1));
+
+    fiu_do_on(FailPoints::smt_commit_merge_change_version_before_op,
+    {
+        /// The intention changes as under a takeover: the commit must fail on its version.
+        auto zookeeper = storage.getZooKeeper();
+        String value;
+        if (zookeeper->tryGet(intention_path, value))
+            zookeeper->set(intention_path, value);
+    });
+
+    /// The outcome of the sends so far. Unknown after a send that may have happened; decided by a read (design 5.5).
+    enum class Outcome : uint8_t { Committed, CommittedByRead, NotCommitted, Unknown };
+    Outcome outcome = Outcome::Unknown;
+    String failure_reason;
+    bool may_be_sent = false;
+
+    /// Reads the result record and the intention after a send that may have happened (a new session: the old one is fenced).
+    /// Returns Committed / NotCommitted (the intention is still the same instance and version: nothing was applied) /
+    /// Unknown (the intention changed or is gone without our attempt id, or Keeper cannot be read).
+    auto decide_by_read = [&]() -> Outcome
+    {
+        try
+        {
+            auto main_zookeeper = storage.getZooKeeperAfterFence();
+            auto responses = main_zookeeper->tryGet(Strings{partition_path / part->name, intention_path});
+            for (size_t i = 0; i < responses.size(); ++i)
+                if (Coordination::isHardwareError(responses[i].error))
+                    return Outcome::Unknown;
+            if (responses[0].error == Coordination::Error::ZOK && StorageSharedMergeTree::PartRecord::parse(responses[0].data).attempt == attempt)
+                return Outcome::CommittedByRead;
+            if (responses[1].error == Coordination::Error::ZOK && responses[1].stat.czxid == intention_state.intention_czxid
+                && responses[1].stat.version == intention_state.intention_version)
+                return Outcome::NotCommitted;
+            failure_reason = "the intention changed or is gone";
+            return Outcome::Unknown;
+        }
+        catch (...)
+        {
+            tryLogCurrentException(storage.log.load(), "Cannot read the outcome of merge " + part->name);
+            return Outcome::Unknown;
+        }
+    };
+
+    for (size_t attempt_number = 0; attempt_number < MAX_COMMIT_ATTEMPTS; ++attempt_number)
+    {
+        if (attempt_number > 0)
+            sleepForMilliseconds(100 * std::min<size_t>(attempt_number, 50));
+
+        if (may_be_sent)
+        {
+            outcome = decide_by_read();
+            if (outcome == Outcome::CommittedByRead)
+                break;
+            if (outcome == Outcome::Unknown && !failure_reason.empty())
+                break;   /// Changed by someone else: nothing to resend, and not provably ours.
+            if (outcome == Outcome::Unknown)
+                continue;   /// Keeper is not readable now: read again.
+            /// Not committed: the same objects are sent again.
+        }
+
+        MetaInKeeperCommitOutcome send_outcome;
+        try
+        {
+            /// The wrapper only for the forced failures of the official fail points (no random faults here).
+            auto zookeeper = std::make_shared<ZooKeeperWithFaultInjection>(storage.getZooKeeper());
+            fiu_do_on(FailPoints::smt_commit_merge_mutate_zk_fail_before_op, { zookeeper->forceFailureBeforeOperation(); });
+            fiu_do_on(FailPoints::smt_commit_merge_mutate_zk_fail_after_op, { zookeeper->forceFailureAfterOperation(); });
+            /// The objects stay until the result is proved not committed (design 4.2, 5.5).
+            TransactionCommitOptionsVariant options = MetaInKeeperCommitOptions<ZooKeeperWithFaultInjection>{
+                .need_rollback_blobs = false,
+                .may_retry = true,
+                .zookeeper = zookeeper.get(),
+                .additional_requests = ops,
+            };
+            may_be_sent = true;
+            send_outcome = getKeeperOutcome(part->getDataPartStorage().tryCommitTransaction(options));
+        }
+        catch (...)
+        {
+            /// No Keeper session for the send (or a failure around it): decided by a read.
+            tryLogCurrentException(storage.log.load(), "Commit of merge " + part->name + " failed");
+            outcome = Outcome::Unknown;
+            continue;
+        }
+
+        if (send_outcome.code == Coordination::Error::ZOK)
+        {
+            outcome = Outcome::Committed;
+            break;
+        }
+        if (Coordination::isHardwareError(send_outcome.code))
+        {
+            outcome = Outcome::Unknown;
+            continue;
+        }
+        if (Coordination::isUserError(send_outcome.code) || send_outcome.code == Coordination::Error::ZBADARGUMENTS)
+        {
+            /// Refused as a whole. Every earlier send of these objects was proved not committed before this one was made.
+            outcome = Outcome::NotCommitted;
+            failure_reason = fmt::format("{}", send_outcome.code);
+            if (Coordination::isUserError(send_outcome.code) && !send_outcome.responses.empty())
+            {
+                const size_t failed = zkutil::getFailedOpIndex(send_outcome.code, send_outcome.responses);
+                if (failed >= send_outcome.first_additional_request_idx)
+                {
+                    const size_t failed_additional = failed - send_outcome.first_additional_request_idx;
+                    if (failed_additional == metadata_check_idx)
+                        failure_reason = "the structure of the table changed";
+                    else if (failed_additional >= mutation_check_idx && failed_additional < mutation_check_end)
+                        failure_reason = "a mutation entry was killed or truncated, or the partition is another instance";
+                    else if (failed_additional >= intention_check_idx && failed_additional < intention_check_idx + 2)
+                        failure_reason = "the intention was taken over or removed";
+                    else
+                        failure_reason += ", path " + ops.at(failed_additional)->getPath();
+                }
+            }
+            break;
+        }
+        /// Any other code: not known whether it was applied.
+        outcome = Outcome::Unknown;
+    }
+
+    /// Never sent (no Keeper session for any attempt): surely not committed.
+    if (!may_be_sent)
+        outcome = Outcome::NotCommitted;
+
+    if (outcome == Outcome::NotCommitted)
+    {
+        /// Proved not committed: the objects are removed; the intention stays ours and is released by its holder.
+        unregister();
+        part->getDataPartStorage().undoTransaction();
+        if (failure_reason.empty())
+            failure_reason = "it could not be sent in " + std::to_string(MAX_COMMIT_ATTEMPTS) + " attempts";
+        write_part_log(ExecutionStatus(ErrorCodes::ABORTED, failure_reason));
+        throw Exception(ErrorCodes::ABORTED, "Merge {} was not committed: {}", part->name, failure_reason);
+    }
+
+    if (outcome == Outcome::Unknown)
+    {
+        /// Not known: the objects stay (they may be the published result) and are never undone; the local part is not used.
+        /// The intention is left to its holder: if it is still the same instance and version (nothing was applied) it is
+        /// released, otherwise it is not touched (released later in the background, or published, or taken over).
+        part->is_temp = false;
+        unregister();
+        write_part_log(ExecutionStatus(ErrorCodes::UNKNOWN_STATUS_OF_INSERT, "Unknown status of the merge"));
+        storage.parts_updater.trigger();
+        throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_INSERT, "Unknown status of merge {} (attempt {}){}", part->name, attempt,
+            failure_reason.empty() ? "" : ": " + failure_reason);
+    }
+
+    /// Published: the intention is gone with the commit. From here the objects are the published result: never undone.
+    claimed->finished = true;
+    ProfileEvents::increment(ProfileEvents::SharedMergeTreeMergePartsMovedToOudated, intention.sources.size());
+    storage.parts_updater.noteLocalCommit(part->name, intention_state.partition_id, intention_state.partition_czxid);
+
+    auto use_shared_part = [&]
+    {
+        /// The local object is not used: the part is loaded from the shared tree (as finish_committed_without_local_part of
+        /// the sink). `is_temp` is cleared first, so that dropping the local object does not remove the published files.
+        part->is_temp = false;
+        unregister();
+        try
+        {
+            if (!storage.loadSharedPartFromKeeper(part->name))
+                storage.parts_updater.trigger();
+        }
+        catch (...)
+        {
+            tryLogCurrentException(storage.log.load(), "The merge is committed, but the result was not loaded on this replica");
+            storage.parts_updater.trigger();
+        }
+    };
+
+    if (outcome == Outcome::CommittedByRead)
+    {
+        /// The disk transaction of these objects is not finished (it is kept for a retry): it is not committed locally.
+        LOG_INFO(storage.log.load(), "Merge {} was committed (attempt {} found)", part->name, attempt);
+        use_shared_part();
+    }
+    else
+    {
+        try
+        {
+            transaction.commit();
+        }
+        catch (...)
+        {
+            tryLogCurrentException(storage.log.load(), "Local commit of a published merge failed, loading it from the shared tree");
+            use_shared_part();
+        }
+    }
+    write_part_log({});
+    LOG_DEBUG(storage.log.load(), "Merged {} parts into {}", intention.sources.size(), part->name);
+}
+
+}

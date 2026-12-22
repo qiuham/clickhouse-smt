@@ -8,6 +8,10 @@
 #include <Storages/StorageMergeTree.h>
 #include <Storages/StorageReplicatedMergeTree.h>
 #include <Storages/TableZnodeInfo.h>
+#include "config.h"
+#if CLICKHOUSE_CLOUD
+#include <Storages/StorageSharedMergeTree.h>
+#endif
 
 #include <Compression/CompressionFactory.h>
 #include <Core/ServerSettings.h>
@@ -211,9 +215,21 @@ static void evaluateEngineArgs(ASTs & engine_args, const ContextPtr & context)
     }
 }
 
+#if CLICKHOUSE_CLOUD
+static bool isShared(const String & engine_name)
+{
+    return engine_name.starts_with("Shared") && engine_name.ends_with("MergeTree");
+}
+#endif
+
 /// Returns whether this is a Replicated table engine?
 static bool isReplicated(const String & engine_name)
 {
+#if CLICKHOUSE_CLOUD
+    /// Shared engines take the arguments of Replicated ones (path in Keeper, replica name) and their settings.
+    if (isShared(engine_name))
+        return true;
+#endif
     return engine_name.starts_with("Replicated") && engine_name.ends_with("MergeTree");
 }
 
@@ -223,6 +239,10 @@ static std::string_view getNamePart(const String & engine_name)
     std::string_view name_part = engine_name;
     if (name_part.starts_with("Replicated"))
         name_part.remove_prefix(strlen("Replicated"));
+#if CLICKHOUSE_CLOUD
+    else if (name_part.starts_with("Shared"))
+        name_part.remove_prefix(strlen("Shared"));
+#endif
 
     if (name_part.ends_with("MergeTree"))
         name_part.remove_suffix(strlen("MergeTree"));
@@ -1180,6 +1200,20 @@ static StoragePtr create(const StorageFactory::Arguments & args)
     {
         merging_params.allow_tuple_element_aggregation = false;
     }
+
+#if CLICKHOUSE_CLOUD
+    if (isShared(args.engine_name))
+        return std::make_shared<StorageSharedMergeTree>(
+            zookeeper_info,
+            args.mode,
+            args.table_id,
+            args.relative_data_path,
+            metadata,
+            context,
+            date_column_name,
+            merging_params,
+            std::move(storage_settings));
+#endif
 
     if (replicated)
     {
@@ -4725,6 +4759,19 @@ If the data in ClickHouse Keeper was lost or damaged, you can save data by movin
         .description = "Replicated version of the VersionedCollapsingMergeTree engine.",
         .syntax = "ENGINE = ReplicatedVersionedCollapsingMergeTree('zoo_path', 'replica_name', sign, version) ORDER BY expr",
         .related = {"VersionedCollapsingMergeTree"}});
+
+#if CLICKHOUSE_CLOUD
+    /// "There is a SharedMergeTree analog for every specific MergeTree engine type" (docs, SharedMergeTree table engine).
+    /// The arguments after the path and the replica name are those of the same Replicated engine.
+    for (const auto & [name_part, arguments] : std::initializer_list<std::pair<const char *, const char *>>{
+            {"", ""}, {"Collapsing", ", sign"}, {"Replacing", "[, ver [, is_deleted]]"}, {"Aggregating", ""},
+            {"Summing", "[, columns]"}, {"Coalescing", "[, columns]"}, {"Graphite", ", config_section"},
+            {"VersionedCollapsing", ", sign, version"}})
+        factory.registerStorage(fmt::format("Shared{}MergeTree", name_part), create, features, Documentation{
+            .description = fmt::format("Shared version of the {}MergeTree engine: all replicas share the data in object storage.", name_part),
+            .syntax = fmt::format("ENGINE = Shared{}MergeTree(['zoo_path', 'replica_name']{}) ORDER BY expr", name_part, arguments),
+            .related = {fmt::format("{}MergeTree", name_part)}});
+#endif
 }
 
 }

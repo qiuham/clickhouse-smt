@@ -2,6 +2,7 @@
 
 #include <Interpreters/Context_fwd.h>
 #include <Storages/StorageWithCommonVirtualColumns.h>
+#include "config.h"
 
 
 namespace DB
@@ -65,7 +66,11 @@ private:
   *  and also written to a file-backup, for recovery after a restart.
   * Reading from the table is not possible directly - it is possible to specify only the right part of the IN statement.
   */
+#if CLICKHOUSE_CLOUD
+class StorageSet : public StorageSetOrJoinBase
+#else
 class StorageSet final : public StorageSetOrJoinBase
+#endif
 {
 public:
     StorageSet(

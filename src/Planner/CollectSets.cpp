@@ -118,7 +118,7 @@ public:
 
             auto ast = in_second_argument->toAST();
 #if CLICKHOUSE_CLOUD
-            if (storage_set->getName() == "SharedSet")
+            if (storage_set && storage_set->getName() == "SharedSet")
                 sets.addFromStorage(set_key, std::move(ast), static_cast<StorageSharedSet *>(storage_set)->getSet(planner_context.getQueryContext()), second_argument_table->getStorageID());
             else
 #endif

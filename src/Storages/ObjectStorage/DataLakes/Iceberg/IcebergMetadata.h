@@ -29,6 +29,9 @@
 #include <Storages/ObjectStorage/DataLakes/Iceberg/PersistentTableComponents.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/StatelessMetadataFileGetter.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/Utils.h>
+#if CLICKHOUSE_CLOUD
+#include <Storages/ObjectStorage/DataLakes/Iceberg/CompactionCloud.h>
+#endif
 
 
 namespace DB
@@ -228,6 +231,10 @@ private:
     const DataLakeStorageSettings & data_lake_settings;
     const String write_format;
     BackgroundSchedulePoolTaskHolder background_metadata_prefetch_task;
+#if CLICKHOUSE_CLOUD
+    bool compaction_enabled = false;
+    std::shared_ptr<Iceberg::CompactionMetadataGenerator> iceberg_compaction_metadata_generator;
+#endif
     ObjectIterator prepared_iterator;
 
     KeyDescription getSortingKey(ContextPtr local_context, Iceberg::TableStateSnapshot actual_table_state_snapshot) const;

@@ -13,6 +13,10 @@
 #include <Storages/System/StorageSystemReplicas.h>
 #include <Storages/StorageProxy.h>
 #include <Storages/StorageReplicatedMergeTree.h>
+#include "config.h"
+#if CLICKHOUSE_CLOUD
+#include <Storages/StorageSharedMergeTree.h>
+#endif
 #include <Storages/VirtualColumnUtils.h>
 #include <Storages/System/StatusRequestsPool.h>
 #include <Interpreters/ProcessList.h>
@@ -194,7 +198,11 @@ void StorageSystemReplicas::readImpl(
         const bool check_access_for_tables = check_access_for_databases && !access->isGranted(AccessType::SHOW_TABLES, db.first);
         for (auto iterator = db.second->getTablesIterator(context); iterator->isValid(); iterator->next())
         {
-            auto table = castStorage<StorageReplicatedMergeTree>(iterator->table(), DeferredTable::Skip);
+            StoragePtr table = castStorage<StorageReplicatedMergeTree>(iterator->table(), DeferredTable::Skip);
+#if CLICKHOUSE_CLOUD
+            if (!table)
+                table = castStorage<StorageSharedMergeTree>(iterator->table(), DeferredTable::Skip);
+#endif
             if (!table)
                 continue;
             if (check_access_for_tables && !access->isGranted(AccessType::SHOW_TABLES, db.first, iterator->name()))

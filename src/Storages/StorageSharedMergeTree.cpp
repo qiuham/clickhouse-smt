@@ -1,0 +1,2403 @@
+#include <Storages/StorageSharedMergeTree.h>
+
+#include <Storages/SharedMergeTree/SharedMergeTreeMergeMutateTask.h>
+#include <Storages/SharedMergeTree/PartsKillerThread.h>
+#include <Storages/SharedMergeTree/SharedMergeTreePartsRemover.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
+#include <Storages/MergeTree/MergeTreeDataSelectExecutor.h>
+#include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
+#include <Storages/MergeTree/ReplicatedMergeTreeAddress.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/Keeper/MetadataStorageFromKeeper.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/Keeper/MetadataStorageFromKeeperCache.h>
+#include <Storages/MergeTree/Streaming/Cursors/CursorPromoter.h>
+#include <Interpreters/ClusterProxy/executeQuery.h>
+#include <Interpreters/Context.h>
+#include <Interpreters/ProcessList.h>
+#include <Interpreters/MergeTreeTransaction/VersionMetadata.h>
+#include <Core/ServerUUID.h>
+#include <Core/ServerSettings.h>
+#include <Core/Settings.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
+#include <Disks/SingleDiskVolume.h>
+#include <IO/Operators.h>
+#include <IO/ReadBufferFromString.h>
+#include <IO/ReadHelpers.h>
+#include <IO/WriteHelpers.h>
+#include <Processors/QueryPlan/QueryPlan.h>
+#include <Common/ZooKeeper/KeeperException.h>
+#include <Common/ZooKeeper/ZooKeeperCommon.h>
+#include <Common/ZooKeeper/ZooKeeperPathUtils.h>
+#include <Common/logger_useful.h>
+#include <base/isSharedPtrUnique.h>
+#include <Common/FailPoint.h>
+#include <Common/ProfileEvents.h>
+#include <Common/ElapsedTimeProfileEventIncrement.h>
+#include <Common/Stopwatch.h>
+#include <Common/scope_guard_safe.h>
+#include <base/sleep.h>
+
+
+namespace CurrentMetrics
+{
+    extern const Metric SharedMergeTreeOutdatedPartsInKeeper;
+    extern const Metric SharedMergeTreeCondemnedPartsInKeeper;
+    extern const Metric SharedMergeTreeBrokenCondemnedPartsInKeeper;
+}
+
+namespace ProfileEvents
+{
+    extern const Event SharedMergeTreeMetadataCacheHintLoadedFromCache;
+    extern const Event SharedMergeTreeDataPartsFetchAttempt;
+    extern const Event SharedMergeTreeDataPartsFetchFromPeer;
+    extern const Event SharedMergeTreeDataPartsFetchFromPeerMicroseconds;
+    extern const Event SharedMergeTreeDataPartsFetchFromS3;
+    extern const Event SharedMergeTreeScheduleDataProcessingJob;
+    extern const Event SharedMergeTreeScheduleDataProcessingJobNothingToScheduled;
+    extern const Event SharedMergeTreeScheduleDataProcessingJobMicroseconds;
+    extern const Event SharedMergeTreeTryUpdateDiskMetadataCacheForPartMicroseconds;
+    extern const Event SharedMergeTreeLoadChecksumAndIndexesMicroseconds;
+    extern const Event SharedMergeTreeOptimizeAsync;
+    extern const Event SharedMergeTreeOptimizeSync;
+}
+
+namespace DB
+{
+
+namespace Setting
+{
+    extern const SettingsUInt64 alter_sync;
+    extern const SettingsBool optimize_throw_if_noop;
+    extern const SettingsBool optimize_skip_merged_partitions;
+    extern const SettingsSeconds lock_acquire_timeout;
+    extern const SettingsBool allow_experimental_analyzer;
+    extern const SettingsUInt64 max_partitions_per_insert_block;
+    extern const SettingsBool select_sequential_consistency;
+}
+
+namespace FailPoints
+{
+    extern const char smt_merge_mutate_intention_freeze_in_destructor[];
+    extern const char smt_sleep_in_schedule_data_processing_job[];
+}
+
+namespace ServerSetting
+{
+    extern const ServerSettingsUInt64 max_zookeeper_pooled_connections;
+}
+
+namespace MergeTreeSetting
+{
+    extern const MergeTreeSettingsBool shared_merge_tree_use_blobs_list_for_parts;
+    extern const MergeTreeSettingsUInt64 shared_merge_tree_blobs_list_inline_file_max_bytes;
+    extern const MergeTreeSettingsBool shared_merge_tree_use_metadata_hints_cache;
+    extern const MergeTreeSettingsBool shared_merge_tree_try_fetch_part_in_memory_data_from_replicas;
+    extern const MergeTreeSettingsBool shared_merge_tree_try_fetch_part_in_memory_data_from_replicas_on_startup;
+    extern const MergeTreeSettingsBool shared_merge_tree_use_zookeeper_connection_pool;
+    extern const MergeTreeSettingsSeconds old_parts_lifetime;
+    extern const MergeTreeSettingsBool shared_merge_tree_enable_coordinated_merges;
+    extern const MergeTreeSettingsBool shared_merge_tree_activate_coordinated_merges_tasks;
+    extern const MergeTreeSettingsUInt64 max_replicated_merges_in_queue;
+    extern const MergeTreeSettingsBool shared_merge_tree_use_too_many_parts_count_from_virtual_parts;
+    extern const MergeTreeSettingsString disk;
+    extern const MergeTreeSettingsString storage_policy;
+    extern const MergeTreeSettingsBool shared_merge_tree_create_per_replica_metadata_nodes;
+    extern const MergeTreeSettingsBool table_readonly;
+}
+
+namespace ActionLocks
+{
+    extern const StorageActionBlockType VirtualPartsUpdate;
+    extern const StorageActionBlockType PartsMerge;
+    extern const StorageActionBlockType PartsTTLMerge;
+    extern const StorageActionBlockType ReduceBlockingParts;
+    extern const StorageActionBlockType Cleanup;
+}
+
+namespace ErrorCodes
+{
+    extern const int BAD_ARGUMENTS;
+    extern const int CANNOT_ASSIGN_OPTIMIZE;
+    extern const int INCOMPATIBLE_COLUMNS;
+    extern const int LOGICAL_ERROR;
+    extern const int NO_SUCH_DATA_PART;
+    extern const int NO_ZOOKEEPER;
+    extern const int NOT_IMPLEMENTED;
+    extern const int NOT_INITIALIZED;
+    extern const int REPLICA_ALREADY_EXISTS;
+    extern const int TABLE_IS_READ_ONLY;
+}
+
+namespace
+{
+
+/// A table without its own storage policy or disk lives on the disk of <shared_merge_tree><disk> (design 5.1).
+std::unique_ptr<MergeTreeSettings> withSharedMergeTreeDisk(std::unique_ptr<MergeTreeSettings> settings, const ContextPtr & context)
+{
+    if (!(*settings)[MergeTreeSetting::storage_policy].changed && !(*settings)[MergeTreeSetting::disk].changed)
+    {
+        String disk_name = context->getConfigRef().getString("shared_merge_tree.disk", "");
+        if (!disk_name.empty())
+            (*settings)[MergeTreeSetting::disk] = disk_name;
+    }
+    return settings;
+}
+
+constexpr auto PART_RECORD_FORMAT = "format version: 1\n";
+
+}
+
+StorageSharedMergeTree::StorageSharedMergeTree(
+    const TableZnodeInfo & zookeeper_info_,
+    LoadingStrictnessLevel mode,
+    const StorageID & table_id_,
+    const String & /*relative_data_path_*/,
+    const StorageInMemoryMetadata & metadata_,
+    ContextMutablePtr context_,
+    const String & date_column_name,
+    const MergingParams & merging_params_,
+    std::unique_ptr<MergeTreeSettings> settings_)
+    : MergeTreeData(
+        table_id_,
+        metadata_,
+        context_,
+        date_column_name,
+        merging_params_,
+        withSharedMergeTreeDisk(std::move(settings_), context_),
+        /*require_part_metadata_=*/ true,
+        mode)
+    , zookeeper_path(zookeeper_info_.path)
+    , replica_name(zookeeper_info_.replica_name)
+    , replica_path(fs::path(zookeeper_path) / "replicas" / replica_name)
+    , writer(*this)
+    , replica_set(*this)
+    , mutations(*this)
+    , parts_updater(*this)
+    , parts_update_leader(*this)
+    , deduplication_hashes_cache(*this, "deduplication_hashes")
+    , merger_mutator(*this)
+    , merge_selecting_task(*this)
+    , merge_coordinator(*this)
+    , merge_worker(*this)
+    , reduce_blocking_parts_task(*this)
+    , outdated_parts_quorum_thread(*this)
+    , zookeeper_info(zookeeper_info_)
+    , restarting_thread(*this)
+{
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::StorageSharedMergeTree");
+    date_column_name_for_initialization = date_column_name;
+
+    /// Only the default Keeper (02442, 02735), only Atomic-like databases with table UUIDs (01320).
+    if (zookeeper_info.zookeeper_name != zkutil::DEFAULT_ZOOKEEPER_NAME)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "SharedMergeTree works only with the default Keeper, not with '{}'", zookeeper_info.zookeeper_name);
+    if (!table_id_.hasUUID())
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "SharedMergeTree is not supported in databases without table UUIDs (Ordinary)");
+
+    /// One shared disk whose files are in the same Keeper as the table: the disk takes the table requests into its multi.
+    auto disks = getDisks();
+    if (disks.size() != 1)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "SharedMergeTree needs exactly one disk, the storage policy has {}", disks.size());
+    const auto & disk = disks.front();
+    if (disk->getDataSourceDescription().metadata_type != MetadataStorageType::Keeper)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk {} is not", disk->getName());
+    if (disk->getMetadataStorage()->getZooKeeperName() != zookeeper_info.zookeeper_name)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Disk {} keeps its metadata in Keeper '{}', the table uses Keeper '{}'",
+            disk->getName(), disk->getMetadataStorage()->getZooKeeperName(), zookeeper_info.zookeeper_name);
+
+    /// As StorageReplicatedMergeTree (R:467-468): `table_readonly` is not supported, except for FORCE_ATTACH / FORCE_RESTORE.
+    if (mode <= LoadingStrictnessLevel::ATTACH && (*getSettings())[MergeTreeSetting::table_readonly])
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The `table_readonly` setting is not supported for SharedMergeTree");
+
+    const bool attach = LoadingStrictnessLevel::ATTACH <= mode;
+
+    try
+    {
+        setZooKeeper();
+    }
+    catch (...)
+    {
+        if (!attach)
+            throw;
+        tryLogCurrentException(log, "Cannot connect to Keeper, the table will be readonly until it can");
+    }
+
+    /// The directory of the table on the shared disk is `path_on_disk` of the table in Keeper, the same for all replicas
+    /// (design 5.1). Until it is read, the table touches no directory on the shared disk.
+    auto zookeeper = tryGetZooKeeper();
+    if (!attach)
+    {
+        if (!zookeeper)
+            throw Exception(ErrorCodes::NO_ZOOKEEPER, "Can't create SharedMergeTree table without Keeper");
+        auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), false);
+        initializeSharedDirectory(createTableAndReplicaIfNotExist(metadata_snapshot), /*table_is_visible=*/ false);
+    }
+    else if (zookeeper)
+    {
+        try
+        {
+            initializeSharedDirectory(loadReplicaFromKeeper(zookeeper), /*table_is_visible=*/ false);
+        }
+        catch (...)
+        {
+            tryLogCurrentException(log, "Cannot load the table from Keeper, the table will be readonly until it can");
+        }
+    }
+}
+
+StorageSharedMergeTree::~StorageSharedMergeTree()
+{
+    try
+    {
+        shutdown(false);
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log);
+    }
+    unregisterBlobsListTable();
+
+    /// As StorageReplicatedMergeTree: the assignee stops before the members are destroyed even if shutdown threw (finish is
+    /// idempotent). The interserver endpoints must not stay registered pointing at this storage if shutdown threw before it
+    /// removed them (idempotent: the second call sees them gone). Nothing may throw in a destructor.
+    background_operations_assignee.finish();
+    try
+    {
+        unregisterAllInterserverEndpoints();
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log);
+    }
+}
+
+void StorageSharedMergeTree::setZooKeeper()
+{
+    /// With `shared_merge_tree_use_zookeeper_connection_pool` the whole table uses one of the server-level pooled sessions
+    /// (official setting semantics, step 11): is_active, watches, temporary locks, intentions and the disk multi all
+    /// belong to this one session. Otherwise the main session of the server is used.
+    const auto settings = getSettings();
+    UInt64 pooled_generation = 0;
+    zkutil::ZooKeeperPtr new_keeper;
+    if ((*settings)[MergeTreeSetting::shared_merge_tree_use_zookeeper_connection_pool]
+        && getContext()->getServerSettings()[ServerSetting::max_zookeeper_pooled_connections] > 0)
+    {
+        auto pooled = getContext()->getPooledZooKeeper(zookeeper_path);
+        new_keeper = pooled.zookeeper;
+        pooled_generation = pooled.generation;
+    }
+    else
+        new_keeper = getContext()->getZooKeeper();
+    {
+        std::lock_guard lock(current_zookeeper_mutex);
+        current_zookeeper = new_keeper;
+    }
+    std::lock_guard pool_lock(pooled_session_mutex);
+    pooled_zookeeper_generation = pooled_generation;
+}
+
+zkutil::ZooKeeperPtr StorageSharedMergeTree::tryGetZooKeeper() const
+{
+    std::lock_guard lock(current_zookeeper_mutex);
+    return current_zookeeper;
+}
+
+zkutil::ZooKeeperPtr StorageSharedMergeTree::getZooKeeperIfTableShutDown() const
+{
+    /// As StorageReplicatedMergeTree::getZooKeeperIfTableShutDown: the session of the server, also when the table has none.
+    return getContext()->getZooKeeper();
+}
+
+zkutil::ZooKeeperPtr StorageSharedMergeTree::getZooKeeperAfterFence() const
+{
+    const auto settings = getSettings();
+    if ((*settings)[MergeTreeSetting::shared_merge_tree_use_zookeeper_connection_pool]
+        && getContext()->getServerSettings()[ServerSetting::max_zookeeper_pooled_connections] > 0)
+    {
+        /// Fence the table's bound pooled session: an expired slot session is replaced by startNewSession() in the pool
+        /// (generation grows). The returned new session is only for the caller's fence read; `current_zookeeper` and
+        /// `pooled_zookeeper_generation` are updated exclusively by RestartingThread::setZooKeeper() after
+        /// partialShutdown -> readonly -> re-activate, so no concurrent write can use the new session before recovery.
+        auto pooled = getContext()->getPooledZooKeeper(zookeeper_path);
+        if (!pooled.zookeeper)
+            return getContext()->getZooKeeper();
+        bool changed = false;
+        {
+            std::lock_guard pool_lock(pooled_session_mutex);
+            changed = pooled.generation != pooled_zookeeper_generation;
+        }
+        if (changed)
+            const_cast<StorageSharedMergeTree *>(this)->restarting_thread.noteSessionLost();
+        return pooled.zookeeper;
+    }
+    /// The main session of the server: a lost session is replaced through initSession(), which is the fence of the commit
+    /// multis (`check_session_valid`, design 4.3). A read made with it after an unknown outcome is ordered after any request
+    /// of the old session.
+    return getContext()->getZooKeeper();
+}
+
+zkutil::ZooKeeperPtr StorageSharedMergeTree::getZooKeeper() const
+{
+    auto res = tryGetZooKeeper();
+    if (!res)
+        throw Exception(ErrorCodes::NO_ZOOKEEPER, "Cannot get ZooKeeper");
+    /// Unified table-session entry invariant for the pooled setting: a generation change means the bound session was
+    /// renewed elsewhere (expiry or another table sharing the slot). Make the table readonly immediately and schedule the
+    /// RestartingThread recovery; never hand out the new session before partialShutdown/re-activation completed.
+    const auto settings = getSettings();
+    if ((*settings)[MergeTreeSetting::shared_merge_tree_use_zookeeper_connection_pool]
+        && getContext()->getServerSettings()[ServerSetting::max_zookeeper_pooled_connections] > 0)
+    {
+        auto pooled = getContext()->getPooledZooKeeper(zookeeper_path);
+        if (pooled.zookeeper && pooled.generation != 0)
+        {
+            bool changed = false;
+            {
+                std::lock_guard pool_lock(pooled_session_mutex);
+                changed = pooled.generation != pooled_zookeeper_generation;
+            }
+            if (changed)
+            {
+                const_cast<StorageSharedMergeTree *>(this)->restarting_thread.noteSessionLost();
+                /// Return the previous (fenced/expired) session: the caller fails its Keeper request instead of writing
+                /// with a session whose `is_active`, watches and caches have not been restored yet.
+                return res;
+            }
+        }
+    }
+    return res;
+}
+
+void StorageSharedMergeTree::initializeSharedDirectory(const String & path_on_disk, bool table_is_visible)
+{
+    std::lock_guard lock(shared_directory_mutex);
+    /// A table that queries can see changes its directory only under its exclusive lock (readers hold the shared one).
+    TableExclusiveLockHolder table_lock;
+    if (table_is_visible && !shared_directory_initialized)
+        table_lock = lockExclusively(RWLockImpl::NO_QUERY, getContext()->getSettingsRef()[Setting::lock_acquire_timeout]);
+    if (shared_directory_initialized)
+    {
+        if (path_on_disk != relative_data_path)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Table {} works in directory {}, but its directory in Keeper is {} now",
+                getStorageID().getNameForLogs(), relative_data_path, path_on_disk);
+        return;
+    }
+    initializeDirectoriesAndFormatVersion(path_on_disk, /*attach=*/ true, date_column_name_for_initialization);
+    shared_directory_initialized = true;
+    /// The format of the new parts (design 4.7): the disk reads the settings when it creates a part directory of this table.
+    registerBlobsListTable();
+}
+
+void StorageSharedMergeTree::invalidateMetadataCache(const String & path, bool recursive) const
+{
+    try
+    {
+        auto disk = getSharedDisk();
+        if (!disk)
+            return;
+        auto * metadata_storage = dynamic_cast<MetadataStorageFromKeeper *>(disk->getMetadataStorage().get());
+        if (!metadata_storage)
+        {
+            disk->getMetadataStorage()->invalidateCache(path);
+            return;
+        }
+        if (recursive)
+            metadata_storage->invalidateCacheSubtree(path);
+        else
+            metadata_storage->invalidateCache(path);
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, "Cannot invalidate the metadata cache of " + path);
+    }
+}
+
+void StorageSharedMergeTree::registerBlobsListTable()
+{
+    auto disk = getSharedDisk();
+    auto * metadata_storage = disk ? dynamic_cast<MetadataStorageFromKeeper *>(disk->getMetadataStorage().get()) : nullptr;
+    if (!metadata_storage)
+        return;
+    /// The disk calls the getter under the lock that unregisterBlobsListTable() takes (shutdown, destructor).
+    metadata_storage->registerBlobsListTable(relative_data_path, [this]
+    {
+        MetadataStorageFromKeeper::BlobsListTableSettings result;
+        const auto settings = getSettings();
+        result.use_blobs_list = (*settings)[MergeTreeSetting::shared_merge_tree_use_blobs_list_for_parts];
+        result.inline_file_max_bytes = (*settings)[MergeTreeSetting::shared_merge_tree_blobs_list_inline_file_max_bytes];
+        return result;
+    }, disk->getObjectStorage());
+    blobs_list_registered_path = relative_data_path;
+}
+
+void StorageSharedMergeTree::unregisterBlobsListTable()
+{
+    if (blobs_list_registered_path.empty())
+        return;
+    try
+    {
+        auto disk = getSharedDisk();
+        if (auto * metadata_storage = disk ? dynamic_cast<MetadataStorageFromKeeper *>(disk->getMetadataStorage().get()) : nullptr)
+            metadata_storage->unregisterBlobsListTable(blobs_list_registered_path);
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, "Cannot unregister the table directory on its disk");
+    }
+    blobs_list_registered_path.clear();
+}
+
+DiskPtr StorageSharedMergeTree::getSharedDisk() const
+{
+    return getDisks().front();
+}
+
+Coordination::RequestPtr StorageSharedMergeTree::makeCheckStatRequest(const String & path, int32_t version, int64_t czxid, int64_t ephemeral_owner)
+{
+    /// Only the given fields are compared; the others are -1 (checkNodeStat in KeeperStorageImpl.cpp).
+    Coordination::Stat stat{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    stat.version = version;
+    stat.czxid = czxid;
+    stat.ephemeralOwner = ephemeral_owner;
+    return zkutil::makeCheckRequest(path, -1, /*not_exists=*/ false, stat);
+}
+
+String StorageSharedMergeTree::createTableAndReplicaIfNotExist(const StorageMetadataPtr & metadata_snapshot)
+{
+    auto zookeeper = getZooKeeper();
+    const fs::path table_path = zookeeper_path;
+    zookeeper->createAncestors(zookeeper_path);
+
+    for (size_t i = 0; i < 1000; ++i)
+    {
+        if (auto process_list_element = getContext()->getProcessListElementSafe())
+            process_list_element->checkTimeLimit();
+
+        /// As StorageReplicatedMergeTree: `replicas` exists only while the table exists and is not being removed.
+        if (zookeeper->exists(table_path / "replicas"))
+            break;
+
+        /// As StorageReplicatedMergeTree::createTableIfNotExistsAttempt: leftovers of an incompletely dropped table.
+        if (zookeeper->exists(table_path / "dropped"))
+        {
+            LOG_WARNING(log, "Removing leftovers from table {} (this might take several minutes)", zookeeper_path);
+            String drop_lock_path = table_path / "dropped" / "lock";
+            Coordination::Error code = zookeeper->tryCreate(drop_lock_path, "", zkutil::CreateMode::Ephemeral);
+
+            if (code == Coordination::Error::ZNONODE || code == Coordination::Error::ZNODEEXISTS)
+            {
+                LOG_WARNING(log, "The leftovers from table {} were removed by another replica", zookeeper_path);
+            }
+            else if (code != Coordination::Error::ZOK)
+            {
+                throw Coordination::Exception::fromPath(code, drop_lock_path);
+            }
+            else
+            {
+                auto metadata_drop_lock = zkutil::EphemeralNodeHolder::existing(drop_lock_path, *zookeeper);
+                if (!removeTableNodesFromZooKeeper(zookeeper, metadata_drop_lock, /*expected_path_on_disk=*/ {}))
+                {
+                    /// Someone is recursively removing table right now, we cannot create new table until old one is removed
+                    continue;
+                }
+            }
+        }
+
+        /// Parents before children (design 5.1). Partitions (parts/<p>, block_numbers/<p>) come with their first block number.
+        /// The directory of the table on the shared disk does not depend on the local path of any replica: the local path
+        /// of a dropped table is removed by DatabaseCatalog on every disk, which must not touch the shared data.
+        const String path_on_disk = fs::path("shared_merge_tree") / toString(UUIDHelpers::generateV4()) / "";
+
+        Coordination::Requests ops;
+        ops.emplace_back(zkutil::makeCreateRequest(zookeeper_path, "", zkutil::CreateMode::Persistent));
+        ops.emplace_back(zkutil::makeCreateRequest(table_path / "metadata",
+            ReplicatedMergeTreeTableMetadata(*this, metadata_snapshot).toString(), zkutil::CreateMode::Persistent));
+        ops.emplace_back(zkutil::makeCreateRequest(table_path / "columns",
+            metadata_snapshot->getColumns().toString(true), zkutil::CreateMode::Persistent));
+        ops.emplace_back(zkutil::makeCreateRequest(table_path / "path_on_disk", path_on_disk, zkutil::CreateMode::Persistent));
+        for (const auto * node : {"replicas", "block_numbers", "mutations", "lightweight_updates", "lightweight_updates/in_progress",
+                "parts", "virtual_parts", "deduplication_hashes", "memo_ids", "alter_partition_version", "outdated_parts",
+                "condemned_parts", "snapshot_parts", "parts_update_leaders", "merge_coordinator"})
+            ops.emplace_back(zkutil::makeCreateRequest(table_path / node, "", zkutil::CreateMode::Persistent));
+
+        Coordination::Responses responses;
+        auto code = zookeeper->tryMulti(ops, responses);
+        if (code == Coordination::Error::ZOK)
+        {
+            LOG_INFO(log, "Created table {} with data in {}", zookeeper_path, path_on_disk);
+            break;
+        }
+        if (code != Coordination::Error::ZNODEEXISTS)
+            zkutil::KeeperMultiException::check(code, ops, responses);
+        LOG_INFO(log, "Table {} was created by another server at the same moment, or its removal is not finished", zookeeper_path);
+        sleepForMilliseconds(100);
+    }
+
+    if (!zookeeper->exists(table_path / "replicas"))
+        throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS,
+            "Cannot create table {}: it is created or removed concurrently every time", zookeeper_path);
+
+    /// The path, the structure and the registration below belong to one instance of the table (the czxid of its root): a
+    /// table removed and created again meanwhile makes the registration fail.
+    String path_on_disk = readPathOnDisk(zookeeper);
+    setSharedPathOnDisk(path_on_disk);
+    Int32 metadata_version = checkTableStructure(zookeeper, metadata_snapshot, /*strict=*/ true);
+    setInMemoryMetadata(metadata_snapshot->withMetadataVersion(metadata_version));
+    auto new_metadata_snapshot = getInMemoryMetadataPtr(getContext(), true);
+    createReplica(zookeeper, new_metadata_snapshot);
+    has_metadata_in_zookeeper = true;
+    return path_on_disk;
+}
+
+String StorageSharedMergeTree::loadReplicaFromKeeper(const zkutil::ZooKeeperPtr & zookeeper)
+{
+    const fs::path table_path = zookeeper_path;
+
+    /// A replica that is not in Keeper stays readonly, it is not registered again (as ReplicatedMergeTreeAttachThread).
+    String creator_info;
+    Coordination::Stat replica_stat;
+    if (!zookeeper->exists(replica_path, &replica_stat) || !zookeeper->tryGet(fs::path(replica_path) / "creator_info", creator_info))
+    {
+        has_metadata_in_zookeeper = false;
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Replica {} is not in Keeper: the table stays readonly", replica_path);
+    }
+    /// The replica was created for this table (its UUID), not for another table at the same path.
+    if (!creator_info.starts_with(toString(getStorageID().uuid) + "|"))
+    {
+        has_metadata_in_zookeeper = false;
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Replica {} belongs to another table ({}): the table stays readonly",
+            replica_path, creator_info);
+    }
+    /// The instance of the replica this table works with; a new replica under the same name is another one.
+    if (replica_czxid && replica_czxid != replica_stat.czxid)
+    {
+        has_metadata_in_zookeeper = false;
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Replica {} was removed and created again: the table stays readonly", replica_path);
+    }
+
+    String path_on_disk = readPathOnDisk(zookeeper);
+    setSharedPathOnDisk(path_on_disk);
+    /// The local structure is the one of `replicas/<r>/metadata_version` (it is set after the structure is replaced locally).
+    /// If an ALTER happened meanwhile, the replica catches up through the versions as a running one does (design 5.7, as RMT
+    /// catches up through its log after a restart); otherwise the structure must be the one in Keeper.
+    auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), true);
+    Coordination::Stat keeper_metadata_stat;
+    zookeeper->get(fs::path(zookeeper_path) / "metadata", &keeper_metadata_stat);
+    String replica_version_str;
+    Int32 replica_version = -1;
+    if (zookeeper->tryGet(fs::path(replica_path) / "metadata_version", replica_version_str))
+        replica_version = parse<Int32>(replica_version_str);
+    if (replica_version >= 0 && replica_version < keeper_metadata_stat.version)
+    {
+        LOG_INFO(log, "The structure in Keeper is at version {}, this replica at {}: catching up", keeper_metadata_stat.version, replica_version);
+        /// Applied by the first rounds of the parts updater once the table is loaded (the database may still be loading here).
+        setInMemoryMetadata(metadata_snapshot->withMetadataVersion(replica_version));
+    }
+    else
+    {
+        Int32 metadata_version = checkTableStructure(zookeeper, metadata_snapshot, /*strict=*/ true);
+        setInMemoryMetadata(metadata_snapshot->withMetadataVersion(metadata_version));
+    }
+    replica_czxid = replica_stat.czxid;
+    has_metadata_in_zookeeper = true;
+    return path_on_disk;
+}
+
+String StorageSharedMergeTree::readPathOnDisk(const zkutil::ZooKeeperPtr & zookeeper)
+{
+    const fs::path table_path = zookeeper_path;
+    String path_on_disk;
+    Coordination::Stat table_stat;
+    /// Tables of the first version of this engine are not migrated (design 15.1, item 3).
+    if (!zookeeper->exists(zookeeper_path, &table_stat) || zookeeper->exists(table_path / "manifests")
+        || !zookeeper->tryGet(table_path / "path_on_disk", path_on_disk) || path_on_disk.empty())
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "The table at {} in Keeper is not a SharedMergeTree table of this version (no `path_on_disk`, or it has `manifests`)",
+            zookeeper_path);
+
+    /// The instance of the table this replica works with; a new instance under the same path is another table.
+    if (table_czxid && table_czxid != table_stat.czxid)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+            "Table {} in Keeper was removed and created again; attach the table again", zookeeper_path);
+    table_czxid = table_stat.czxid;
+    return path_on_disk;
+}
+
+Int32 StorageSharedMergeTree::checkTableStructure(
+    const zkutil::ZooKeeperPtr & zookeeper, const StorageMetadataPtr & metadata_snapshot, bool strict) const
+{
+    const fs::path table_path = zookeeper_path;
+    ReplicatedMergeTreeTableMetadata local_metadata(*this, metadata_snapshot);
+
+    Coordination::Stat metadata_stat;
+    String metadata_str = zookeeper->get(table_path / "metadata", &metadata_stat);
+    auto metadata_from_zk = ReplicatedMergeTreeTableMetadata::parseAndNormalize(
+        metadata_str, metadata_snapshot->getColumns(),
+        metadata_snapshot->add_minmax_index_for_numeric_columns,
+        metadata_snapshot->add_minmax_index_for_string_columns,
+        getContext());
+    /// The index granularity is not compared (design 5.1): SharedMergeTree may change it.
+    bool is_metadata_equal = local_metadata.checkEquals(
+        metadata_from_zk, metadata_snapshot->columns, metadata_snapshot->virtuals, getStorageID().getNameForLogs(), getContext(),
+        /*check_index_granularity=*/ false, strict, log.load());
+
+    auto columns_from_zk = ColumnsDescription::parse(zookeeper->get(table_path / "columns"));
+    if (columns_from_zk == metadata_snapshot->getColumns() && is_metadata_equal)
+        return metadata_stat.version;
+
+    if (!strict)
+    {
+        LOG_WARNING(log, "Table structure in Keeper is different from the local one (metadata version {})", metadata_stat.version);
+        return metadata_stat.version;
+    }
+
+    throw Exception(ErrorCodes::INCOMPATIBLE_COLUMNS,
+        "Table columns structure in ZooKeeper is different from local table structure. Local columns:\n"
+        "{}\nZookeeper columns:\n{}", metadata_snapshot->getColumns().toString(true), columns_from_zk.toString(true));
+}
+
+void StorageSharedMergeTree::createReplica(const zkutil::ZooKeeperPtr & zookeeper, const StorageMetadataPtr & metadata_snapshot)
+{
+    const String creator_info = toString(getStorageID().uuid) + "|" + toString(ServerUUID::get());
+
+    /// One multi: the nodes of the replica and `Set replicas` (as in the Keeper log of design 5.1, item 4), in the instance
+    /// of the table read before (its root czxid).
+    Coordination::Requests ops;
+    ops.emplace_back(makeCheckStatRequest(zookeeper_path, -1, table_czxid));
+    ops.emplace_back(zkutil::makeCreateRequest(replica_path, "", zkutil::CreateMode::Persistent));
+    ops.emplace_back(zkutil::makeCreateRequest(fs::path(replica_path) / "host", "", zkutil::CreateMode::Persistent));
+    ops.emplace_back(zkutil::makeCreateRequest(fs::path(replica_path) / "flags", "", zkutil::CreateMode::Persistent));
+    if ((*getSettings())[MergeTreeSetting::shared_merge_tree_create_per_replica_metadata_nodes])
+    {
+        ops.emplace_back(zkutil::makeCreateRequest(fs::path(replica_path) / "metadata",
+            ReplicatedMergeTreeTableMetadata(*this, metadata_snapshot).toString(), zkutil::CreateMode::Persistent));
+        ops.emplace_back(zkutil::makeCreateRequest(fs::path(replica_path) / "columns",
+            metadata_snapshot->getColumns().toString(true), zkutil::CreateMode::Persistent));
+    }
+    ops.emplace_back(zkutil::makeCreateRequest(fs::path(replica_path) / "metadata_version",
+        toString(metadata_snapshot->getMetadataVersion()), zkutil::CreateMode::Persistent));
+    ops.emplace_back(zkutil::makeCreateRequest(fs::path(replica_path) / "mutations_pointer", "", zkutil::CreateMode::Persistent));
+    ops.emplace_back(zkutil::makeCreateRequest(fs::path(replica_path) / "creator_info", creator_info, zkutil::CreateMode::Persistent));
+    ops.emplace_back(zkutil::makeSetRequest(fs::path(zookeeper_path) / "replicas", "", -1));
+
+    Coordination::Responses responses;
+    auto code = zookeeper->tryMulti(ops, responses);
+    auto record_replica_instance = [&]
+    {
+        Coordination::Stat replica_stat;
+        if (!zookeeper->exists(replica_path, &replica_stat))
+            throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Replica {} disappeared right after it was created", replica_path);
+        replica_czxid = replica_stat.czxid;
+    };
+    if (code == Coordination::Error::ZOK)
+        return record_replica_instance();
+
+    if (code == Coordination::Error::ZNODEEXISTS && !responses.empty() && zkutil::getFailedOpIndex(code, responses) == 1)
+    {
+        /// The replica is there. It is ours only if this server registered it for this table (an earlier CREATE whose
+        /// answer was lost or that failed later) and it was never activated (as StorageReplicatedMergeTree::createReplica).
+        String existing_creator_info;
+        String host;
+        if (zookeeper->tryGet(fs::path(replica_path) / "creator_info", existing_creator_info)
+            && existing_creator_info == creator_info
+            && zookeeper->tryGet(fs::path(replica_path) / "host", host) && host.empty()
+            && !zookeeper->exists(fs::path(replica_path) / "is_active"))
+        {
+            LOG_INFO(log, "Replica {} was registered by this server for this table before, using it", replica_path);
+            return record_replica_instance();
+        }
+        throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS, "Replica {} already exists", replica_path);
+    }
+
+    if (code == Coordination::Error::ZBADVERSION || code == Coordination::Error::ZNONODE)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Table {} was removed or created again during CREATE, retry", zookeeper_path);
+
+    zkutil::KeeperMultiException::check(code, ops, responses);
+}
+
+bool StorageSharedMergeTree::dropReplica(const zkutil::ZooKeeperPtr & zookeeper, const String & expected_path_on_disk)
+{
+    const fs::path table_path = zookeeper_path;
+
+    if (!zookeeper->exists(replica_path))
+    {
+        LOG_INFO(log, "Removing replica {} does not exist", replica_path);
+        return false;
+    }
+
+    /// The order of StorageReplicatedMergeTree::dropReplica (R:1588-1632): the nodes of the replica first (one multi here, it
+    /// has only leaves; the replica must not be active, design 7.1); while the replica node exists, no replica of the same
+    /// name can be registered, so a retry of this step only removes what is left of this replica.
+    Strings children = zookeeper->getChildren(replica_path);
+    Coordination::Requests replica_ops;
+    replica_ops.emplace_back(zkutil::makeCheckRequest(fs::path(replica_path) / "is_active", -1, /*not_exists=*/ true));
+    for (const auto & child : children)
+        if (child != "is_active")
+            replica_ops.emplace_back(zkutil::makeRemoveRequest(fs::path(replica_path) / child, -1));
+    zookeeper->multi(replica_ops);
+
+    /// As R:1627-1628: no retries after this point, they could remove the metadata of a new replica or table.
+    has_metadata_in_zookeeper = false;
+
+    /// As R:1630-1631; `Set replicas` tells the other replicas that the replica set changed (design 3.1).
+    if (zookeeper->tryRemove(replica_path) != Coordination::Error::ZOK)
+        LOG_ERROR(log, "Replica was not completely removed from ZooKeeper, {} still exists and may contain some garbage.", replica_path);
+    else
+        zookeeper->trySet(table_path / "replicas", "", -1);
+    LOG_INFO(log, "Removed replica {}", replica_path);
+
+    /// From here as StorageReplicatedMergeTree::dropReplica.
+    Strings replicas;
+    if (Coordination::Error::ZOK != zookeeper->tryGetChildren(table_path / "replicas", replicas) || !replicas.empty())
+        return false;
+
+    LOG_INFO(log, "{} is the last replica, will remove table", replica_path);
+
+    /// Removing `replicas` makes this server the only one that removes the table; `dropped` with its ephemeral `lock` protects
+    /// the removal against a concurrent creation of a new table at this path (see StorageReplicatedMergeTree::dropReplica).
+    Coordination::Requests ops;
+    Coordination::Responses responses;
+    String drop_lock_path = table_path / "dropped" / "lock";
+    ops.emplace_back(zkutil::makeRemoveRequest(table_path / "replicas", -1));
+    ops.emplace_back(zkutil::makeCreateRequest(table_path / "dropped", "", zkutil::CreateMode::Persistent));
+    ops.emplace_back(zkutil::makeCreateRequest(drop_lock_path, "", zkutil::CreateMode::Ephemeral));
+    Coordination::Error code = zookeeper->tryMulti(ops, responses);
+
+    if (code == Coordination::Error::ZNONODE || code == Coordination::Error::ZNODEEXISTS)
+    {
+        LOG_WARNING(log, "Table {} is already started to be removing by another replica right now", replica_path);
+        return false;
+    }
+    if (code == Coordination::Error::ZNOTEMPTY)
+    {
+        LOG_WARNING(log, "Another replica was suddenly created, will keep the table {}", replica_path);
+        return false;
+    }
+    if (code != Coordination::Error::ZOK)
+        zkutil::KeeperMultiException::check(code, ops, responses);
+
+    auto metadata_drop_lock = zkutil::EphemeralNodeHolder::existing(drop_lock_path, *zookeeper);
+    LOG_INFO(log, "Removing table {} (this might take several minutes)", zookeeper_path);
+    /// The directory this table worked with: removed only if `path_on_disk` still names it.
+    removeTableNodesFromZooKeeper(zookeeper, metadata_drop_lock, expected_path_on_disk);
+    return true;
+}
+
+bool StorageSharedMergeTree::removeTableNodesFromZooKeeper(
+    const zkutil::ZooKeeperPtr & zookeeper, const zkutil::EphemeralNodeHolderPtr & metadata_drop_lock, const String & expected_path_on_disk)
+{
+    const fs::path table_path = zookeeper_path;
+
+    /// The shared directory goes at the point where StorageReplicatedMergeTree removes the nodes of the table, and before
+    /// them, while `path_on_disk` still names it: if this stops, the next CREATE at this path finishes it.
+    String path_on_disk;
+    if (zookeeper->tryGet(table_path / "path_on_disk", path_on_disk) && !path_on_disk.empty())
+    {
+        if (!expected_path_on_disk.empty() && path_on_disk != expected_path_on_disk)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Table {} works in directory {}, but its directory in Keeper is {}",
+                zookeeper_path, expected_path_on_disk, path_on_disk);
+        auto disk = getSharedDisk();
+        disk->getMetadataStorage()->invalidateCache(path_on_disk);
+        if (disk->existsDirectory(path_on_disk))
+        {
+            LOG_INFO(log, "Removing directory {} of table {} from disk {}", path_on_disk, zookeeper_path, disk->getName());
+            disk->removeRecursiveWithLimit(path_on_disk);
+        }
+    }
+
+    /// From here as StorageReplicatedMergeTree::removeTableNodesFromZooKeeper.
+    Strings children;
+    Coordination::Error code = zookeeper->tryGetChildren(zookeeper_path, children);
+    if (code == Coordination::Error::ZNONODE)
+    {
+        LOG_WARNING(log, "Table {} was already removed from ZooKeeper, looks like a concurrent operation removed it", zookeeper_path);
+        return true;
+    }
+
+    for (const auto & child : children)
+        if (child != "dropped")
+            zookeeper->tryRemoveRecursive(table_path / child);
+
+    Coordination::Requests ops;
+    Coordination::Responses responses;
+    ops.emplace_back(zkutil::makeRemoveRequest(metadata_drop_lock->getPath(), -1));
+    ops.emplace_back(zkutil::makeRemoveRequest(table_path / "dropped", -1));
+    ops.emplace_back(zkutil::makeRemoveRequest(zookeeper_path, -1));
+    code = zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
+
+    if (code == Coordination::Error::ZNONODE)
+    {
+        LOG_WARNING(log, "Table {} was not completely removed from ZooKeeper, some nodes were already removed by a concurrent operation", zookeeper_path);
+        return false;
+    }
+    if (code == Coordination::Error::ZNOTEMPTY)
+    {
+        LOG_ERROR(log, "Table was not completely removed from ZooKeeper, {} still exists and may contain some garbage,"
+            "but someone is removing it right now.", zookeeper_path);
+        return false;
+    }
+    if (code != Coordination::Error::ZOK)
+        zkutil::KeeperMultiException::check(code, ops, responses);
+
+    metadata_drop_lock->setAlreadyRemoved();
+    LOG_INFO(log, "Table {} was successfully removed from ZooKeeper", zookeeper_path);
+    return true;
+}
+
+void StorageSharedMergeTree::releaseBlockNumberLock(const String & path, int64_t czxid, int64_t owner)
+{
+    if (path.empty())
+        return;
+    if (tryReleaseBlockNumberLock(path, czxid, owner))
+        return;
+    {
+        std::lock_guard lock(pending_lock_releases_mutex);
+        pending_lock_releases.push_back({path, czxid, owner});
+    }
+    parts_updater.trigger();
+}
+
+bool StorageSharedMergeTree::tryReleaseBlockNumberLock(const String & path, int64_t czxid, int64_t owner)
+{
+    /// Nothing identifies the instance: it is never removed by path alone (its session removes it).
+    if (czxid == -1 && owner == -1)
+        return true;
+    try
+    {
+        Coordination::Responses responses;
+        auto code = getZooKeeper()->tryMulti(
+            {makeCheckStatRequest(path, -1, czxid, owner), zkutil::makeRemoveRequest(path, -1)}, responses);
+        /// Removed now, or gone, or another instance: nothing of ours is left.
+        if (code == Coordination::Error::ZOK || code == Coordination::Error::ZNONODE || code == Coordination::Error::ZBADVERSION)
+            return true;
+        LOG_WARNING(log, "Cannot release block number lock {}: {}, will retry", path, code);
+    }
+    catch (...)
+    {
+        try
+        {
+            tryLogCurrentException(log, "Cannot release a block number lock, will retry");
+        }
+        catch (...) // NOLINT(bugprone-empty-catch)
+        {
+            /// The lock stays to be retried even if the diagnostics fail.
+        }
+    }
+    return false;
+}
+
+bool StorageSharedMergeTree::retryPendingLockReleases()
+{
+    std::lock_guard lock(pending_lock_releases_mutex);
+    for (auto it = pending_lock_releases.begin(); it != pending_lock_releases.end();)
+    {
+        if (tryReleaseBlockNumberLock(it->path, it->czxid, it->owner))
+            it = pending_lock_releases.erase(it);
+        else
+            ++it;
+    }
+    return pending_lock_releases.empty();
+}
+
+void StorageSharedMergeTree::startup()
+{
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::startup");
+
+
+    restarting_thread.start(true);
+    /// Wait for the first attempt to activate the replica (it may leave the table readonly).
+    while (!startup_event.tryWait(10 * 1000))
+        LOG_TRACE(log, "Waiting for SharedMergeTreeRestartingThread to start the table");
+
+    session_expired_callback_handler = EventNotifier::instance().subscribe(Coordination::Error::ZSESSIONEXPIRED, [this]()
+    {
+        restarting_thread.start(true);
+    });
+
+    /// The server-wide removal of parts (design 6.3, 6.4).
+    auto self = std::static_pointer_cast<StorageSharedMergeTree>(shared_from_this());
+    getContext()->getPartsKillerThread().registerTable(self);
+    getContext()->getSnapshotCleanerThread().registerTable(self);
+    registered_in_server_threads = true;
+}
+
+void StorageSharedMergeTree::flushAndPrepareForShutdown()
+{
+    std::lock_guard lock{flush_and_shutdown_mutex};
+    if (shutdown_prepared_called.exchange(true))
+        return;
+
+    /// No session event may start the restarting thread again once it is stopped.
+    session_expired_callback_handler.reset();
+    /// The restarting thread goes first: its shutdown() waits for an in-flight run(), so nothing below can be re-started or
+    /// registered late by a concurrent tryStartup() (which starts the coordinator and registers the endpoints).
+    restarting_thread.shutdown(/*part_of_full_shutdown=*/ true);
+    startup_event.set();
+    /// Waits for the removal jobs of this table that are running. Never throws: the server-wide threads may already be
+    /// stopped (a table shut down after them must still finish its own shutdown).
+    if (registered_in_server_threads.exchange(false))
+        getContext()->unregisterSharedMergeTreeTable(*this);
+    merger_mutator.merges_blocker.cancelForever();
+    merger_mutator.ttl_merges_blocker.cancelForever();
+    /// As StorageReplicatedMergeTree stops being the leader in flushAndPrepareForShutdown: no new coordinated merges are
+    /// assigned or prepared, and the interserver endpoints fail new questions (they are removed in shutdown()).
+    merge_coordinator.stop();
+    blockAllInterserverEndpoints();
+    parts_updater.notifyAppliedView();
+}
+
+void StorageSharedMergeTree::partialShutdown()
+{
+    /// Locks of failed inserts are released before the table stops: the server session that owns them lives on. What still
+    /// fails is logged; such a lock goes away with that session.
+    if (!retryPendingLockReleases())
+    {
+        std::lock_guard lock(pending_lock_releases_mutex);
+        for (const auto & lock_to_release : pending_lock_releases)
+            LOG_ERROR(log, "Block number lock {} was not released; it is removed with its session", lock_to_release.path);
+    }
+    partial_shutdown_event.set();
+    parts_updater.notifyAppliedView();
+    replica_is_active_node = nullptr;
+    parts_update_leader.stop();
+    replica_set.stop();
+    merge_selecting_task.stop();
+    merge_worker.stop();
+    merge_coordinator.stop();
+    reduce_blocking_parts_task.stop();
+    outdated_parts_quorum_thread.stop();
+    {
+        /// Running merges are cancelled; claimed ones release their intentions (as RMT stops its queue).
+        auto merge_lock = merger_mutator.merges_blocker.cancel();
+        background_operations_assignee.finish();
+    }
+    {
+        /// Released (Keeper requests) outside the lock, which system.replicas also takes.
+        std::deque<ClaimedIntentionPtr> to_release;
+        {
+            std::lock_guard lock(claimed_merges_mutex);
+            to_release.swap(claimed_merges);
+        }
+        to_release.clear();
+    }
+    parts_updater.stop();
+    deduplication_hashes_cache.stop();
+}
+
+void StorageSharedMergeTree::shutdown(bool)
+{
+    if (shutdown_called.exchange(true))
+        return;
+
+    flushAndPrepareForShutdown();
+    /// The interserver endpoints are removed and drained before the members they reference stop (as RMT removes its
+    /// DataPartsExchange endpoint before finishing): a request in flight must not touch a stopped coordinator / updater.
+    unregisterAllInterserverEndpoints();
+    partialShutdown();
+    /// After the background tasks are stopped: a merge or insert finishing in partialShutdown() still writes its part in the
+    /// format of the table.
+    unregisterBlobsListTable();
+    replica_set.unregisterMetrics();
+    updateKeeperMetric(CurrentMetrics::SharedMergeTreeOutdatedPartsInKeeper, reported_outdated_parts, 0);
+    updateKeeperMetric(CurrentMetrics::SharedMergeTreeCondemnedPartsInKeeper, reported_condemned_parts, 0);
+    updateKeeperMetric(CurrentMetrics::SharedMergeTreeBrokenCondemnedPartsInKeeper, reported_broken_condemned_parts, 0);
+}
+
+void StorageSharedMergeTree::registerInterserverEndpoint(const String & endpoint_id, InterserverIOEndpointPtr endpoint)
+{
+    std::lock_guard lock(interserver_endpoints_mutex);
+    if (interserver_endpoints.contains(endpoint_id))
+        return;
+    getContext()->getInterserverIOHandler().addEndpoint(endpoint_id, endpoint);
+    interserver_endpoints.emplace(endpoint_id, std::move(endpoint));
+}
+
+InterserverIOEndpointPtr StorageSharedMergeTree::removeInterserverEndpoint(const String & endpoint_id)
+{
+    InterserverIOEndpointPtr endpoint;
+    {
+        std::lock_guard lock(interserver_endpoints_mutex);
+        auto it = interserver_endpoints.find(endpoint_id);
+        if (it == interserver_endpoints.end())
+            return {};
+        endpoint = std::move(it->second);
+        interserver_endpoints.erase(it);
+    }
+    /// As StorageReplicatedMergeTree with its DataPartsExchange endpoint: remove it first (no new questions reach it), then
+    /// block the ones that already looked it up, and wait for the running ones to finish.
+    getContext()->getInterserverIOHandler().removeEndpointIfExists(endpoint_id);
+    endpoint->blocker.cancelForever();
+    {
+        std::unique_lock lock(endpoint->rwlock);
+    }
+    return endpoint;
+}
+
+void StorageSharedMergeTree::unregisterAllInterserverEndpoints()
+{
+    std::vector<String> ids;
+    {
+        std::lock_guard lock(interserver_endpoints_mutex);
+        for (const auto & [id, _] : interserver_endpoints)
+            ids.push_back(id);
+    }
+    for (const auto & id : ids)
+        removeInterserverEndpoint(id);
+}
+
+void StorageSharedMergeTree::blockAllInterserverEndpoints()
+{
+    std::vector<InterserverIOEndpointPtr> endpoints;
+    {
+        std::lock_guard lock(interserver_endpoints_mutex);
+        for (const auto & [_, endpoint] : interserver_endpoints)
+            endpoints.push_back(endpoint);
+    }
+    for (const auto & endpoint : endpoints)
+        endpoint->blocker.cancelForever();
+}
+
+void StorageSharedMergeTree::registerOutdatedPartsEndpoint()
+{
+    auto endpoint = std::make_shared<SharedMergeTreeOutdatedPartsEndpoint>(*this);
+    registerInterserverEndpoint(endpoint->getId(replica_path), endpoint);
+}
+
+void StorageSharedMergeTree::unregisterOutdatedPartsEndpoint()
+{
+    removeInterserverEndpoint(SharedMergeTreeOutdatedPartsEndpoint::getEndpointId(replica_path));
+}
+
+void StorageSharedMergeTree::registerMergeCoordinatorEndpoint()
+{
+    auto endpoint = std::make_shared<SharedMergeTreeMergeCoordinatorEndpoint>(*this);
+    registerInterserverEndpoint(endpoint->getId(replica_path), endpoint);
+}
+
+void StorageSharedMergeTree::unregisterMergeCoordinatorEndpoint()
+{
+    removeInterserverEndpoint(SharedMergeTreeMergeCoordinatorEndpoint::getEndpointId(replica_path));
+}
+
+void StorageSharedMergeTree::registerWaitForPartsEndpoint()
+{
+    auto endpoint = std::make_shared<SharedMergeTreeWaitForPartsEndpoint>(*this);
+    registerInterserverEndpoint(endpoint->getId(replica_path), endpoint);
+}
+
+void StorageSharedMergeTree::unregisterWaitForPartsEndpoint()
+{
+    removeInterserverEndpoint(SharedMergeTreeWaitForPartsEndpoint::getEndpointId(replica_path));
+}
+
+void StorageSharedMergeTree::registerPartsUpdateLeaderEndpoint()
+{
+    auto endpoint = std::make_shared<SharedMergeTreePartsUpdateLeaderEndpoint>(*this);
+    registerInterserverEndpoint(endpoint->getId(replica_path), endpoint);
+}
+
+void StorageSharedMergeTree::unregisterPartsUpdateLeaderEndpoint()
+{
+    removeInterserverEndpoint(SharedMergeTreePartsUpdateLeaderEndpoint::getEndpointId(replica_path));
+}
+
+void StorageSharedMergeTree::registerMetadataCacheHintEndpoint()
+{
+    auto endpoint = std::make_shared<SharedMergeTreeMetadataCacheHintEndpoint>(*this);
+    registerInterserverEndpoint(endpoint->getId(replica_path), endpoint);
+}
+
+void StorageSharedMergeTree::unregisterMetadataCacheHintEndpoint()
+{
+    removeInterserverEndpoint(SharedMergeTreeMetadataCacheHintEndpoint::getEndpointId(replica_path));
+}
+
+void StorageSharedMergeTree::registerDataPartsFetchEndpoint()
+{
+    auto endpoint = std::make_shared<SharedMergeTreeDataPartsFetchEndpoint>(*this);
+    registerInterserverEndpoint(endpoint->getId(replica_path), endpoint);
+}
+
+void StorageSharedMergeTree::unregisterDataPartsFetchEndpoint()
+{
+    removeInterserverEndpoint(SharedMergeTreeDataPartsFetchEndpoint::getEndpointId(replica_path));
+}
+
+String StorageSharedMergeTree::getSharedPathOnDisk() const
+{
+    std::lock_guard lock(shared_path_on_disk_mutex);
+    return shared_path_on_disk;
+}
+
+void StorageSharedMergeTree::setSharedPathOnDisk(const String & path_on_disk)
+{
+    String path = path_on_disk;
+    while (path.size() > 1 && path.back() == '/')
+        path.pop_back();
+    std::lock_guard lock(shared_path_on_disk_mutex);
+    shared_path_on_disk = std::move(path);
+}
+
+String StorageSharedMergeTree::getTableSharedID() const
+{
+    /// As StorageReplicatedMergeTree returns the shared UUID it keeps in Keeper: here the UUID that names the shared directory.
+    const String path = getSharedPathOnDisk();
+    if (path.empty())
+        return {};
+    return fs::path(path).filename().string();
+}
+
+void StorageSharedMergeTree::updateKeeperMetric(CurrentMetrics::Metric metric, std::atomic<Int64> & reported, Int64 value)
+{
+    CurrentMetrics::add(metric, value - reported.exchange(value));
+}
+
+SharedMergeTreeServerThread::PartJobs StorageSharedMergeTree::collectCondemnedParts()
+{
+    return SharedMergeTreePartsRemover(*this).collectCondemnedParts();
+}
+
+SharedMergeTreeServerThread::PartJobs StorageSharedMergeTree::collectSnapshotParts()
+{
+    return SharedMergeTreePartsRemover(*this).collectSnapshotParts();
+}
+
+OutdatedPartAnswer StorageSharedMergeTree::answerOutdatedPart(const OutdatedPartQuestion & question)
+{
+    auto info = MergeTreePartInfo::tryParsePartName(question.name, format_version);
+    if (!info)
+        return OutdatedPartAnswer::Unknown;
+
+    DataPartPtr to_forget;
+    {
+        auto parts_lock = lockParts();
+        auto it = data_parts_by_info.find(*info);
+        if (it != data_parts_by_info.end())
+        {
+            const auto & part = *it;
+            const auto state = part->getState();
+            if (state == DataPartState::Outdated)
+            {
+                /// As grabOldParts: nobody holds it (queries, backups, merges, fetches, parallel reads) and it is older than
+                /// `old_parts_lifetime` (02995). Then it leaves the memory now, under the lock: no new query gets it.
+                const time_t now = time(nullptr);
+                const time_t remove_time = part->remove_time.load(std::memory_order_relaxed);
+                if (!isSharedPtrUnique(part) || remove_time > now
+                    || now - remove_time < (*getSettings())[MergeTreeSetting::old_parts_lifetime].totalSeconds())
+                    return OutdatedPartAnswer::InUse;
+                modifyPartState(part, DataPartState::Deleting, parts_lock);
+                to_forget = part;
+            }
+            else if (state != DataPartState::Deleting)
+                return OutdatedPartAnswer::InUse;   /// Active, pre-active or temporary here.
+        }
+    }
+    if (to_forget)
+    {
+        /// Only the memory of this replica (see forgetOldOutdatedParts).
+        removePartsFinally({to_forget});
+        return OutdatedPartAnswer::NotUsed;
+    }
+
+    /// Not here: "not used" only if the view applied here is past the move (both reviews of the step 5 plan).
+    if (!parts_loaded_once)
+        return OutdatedPartAnswer::Unknown;
+    if (parts_updater.isFetching(question.name))
+        return OutdatedPartAnswer::InUse;
+    auto applied = parts_updater.getAppliedState(question.partition_id);
+    if (applied.incomplete)
+        return OutdatedPartAnswer::Unknown;
+    if (applied.records_in_view.contains(question.name))
+        return OutdatedPartAnswer::InUse;
+    if (applied.partition)
+    {
+        /// A newer instance of the partition than the one of the part, or this instance applied up to the move.
+        if (applied.partition->czxid > question.record_czxid || applied.partition->mzxid >= question.moved_zxid)
+            return OutdatedPartAnswer::NotUsed;
+        return OutdatedPartAnswer::Unknown;
+    }
+    /// The partition is not applied here (gone): only a complete view past the move proves it.
+    return applied.view_zxid >= question.moved_zxid ? OutdatedPartAnswer::NotUsed : OutdatedPartAnswer::Unknown;
+}
+
+StorageSnapshotPtr StorageSharedMergeTree::getStorageSnapshot(const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) const
+{
+    /// Before the snapshot of the parts is taken: a replica that has never loaded the parts has no view to read (an empty or
+    /// partial snapshot must not get into a query).
+    if (!parts_loaded_once)
+        throw Exception(ErrorCodes::NOT_INITIALIZED,
+            "Table {} has not loaded its parts from Keeper yet (replica {})", getStorageID().getNameForLogs(), replica_path);
+    return MergeTreeData::getStorageSnapshot(metadata_snapshot, query_context);
+}
+
+void StorageSharedMergeTree::read(
+    QueryPlan & query_plan,
+    const Names & column_names,
+    const StorageSnapshotPtr & storage_snapshot,
+    SelectQueryInfo & query_info,
+    ContextPtr local_context,
+    QueryProcessingStage::Enum processed_stage,
+    const size_t max_block_size,
+    const size_t num_streams)
+{
+    const auto & settings = local_context->getSettingsRef();
+
+    /// Reading does not depend on the session: a readonly replica reads its local parts (design 5.11, 15.2); a replica that
+    /// never loaded them is refused earlier (getStorageSnapshot).
+    StorageSnapshotPtr snapshot = storage_snapshot;
+    PartitionIdToMaxBlockPtr max_block_numbers = local_context->getPartitionIdToMaxBlock(getStorageID().uuid);
+    if (settings[Setting::select_sequential_consistency])
+    {
+        /// Design 5.13: bring the local view up to the shared water mark, then take the query snapshot after it (the Planner
+        /// already took one, so it is discarded and re-taken). The block-number boundary is read from Keeper as of the target
+        /// view (openai M1), so a part committed after it is not read even if it was loaded locally first. As R:6322-6330, the
+        /// context already may carry a boundary (an UPDATE in the same session): the two intersect by min.
+        syncForSequentialConsistency(local_context);
+        auto max_added_blocks = std::make_shared<PartitionIdToMaxBlock>(*readMaxBlockNumbersFromKeeper());
+        if (auto existing = local_context->getPartitionIdToMaxBlock(getStorageID().uuid))
+            for (const auto & [partition_id, max_block] : *existing)
+            {
+                auto it = max_added_blocks->find(partition_id);
+                if (it != max_added_blocks->end())
+                    it->second = std::min(it->second, max_block);
+                else
+                    (*max_added_blocks)[partition_id] = max_block;
+            }
+        max_block_numbers = max_added_blocks;
+        discardSharedStorageSnapshot(local_context);
+        /// Keep the structure the Planner already resolved: a structure ALTER applied in the middle of a read would make the
+        /// produced block columns/types disagree with the Planner's header (agy L1). The parts of the snapshot are re-taken, the
+        /// metadata stays the Planner's.
+        snapshot = getStorageSnapshot(storage_snapshot->metadata, local_context);
+    }
+
+    /// As StorageReplicatedMergeTree::read (design 5.15).
+    if (local_context->canUseParallelReplicasOnInitiator() && !settings[Setting::allow_experimental_analyzer])
+    {
+        ClusterProxy::executeQueryWithParallelReplicas(
+            query_plan, getStorageID(), processed_stage, query_info.query, local_context, query_info.storage_limits);
+        return;
+    }
+
+    if (local_context->canUseParallelReplicasCustomKey() && !settings[Setting::allow_experimental_analyzer]
+        && local_context->getClientInfo().distributed_depth == 0)
+    {
+        auto cluster = local_context->getClusterForParallelReplicas();
+        if (local_context->canUseParallelReplicasCustomKeyForCluster(*cluster))
+        {
+            auto modified_query_info = query_info;
+            modified_query_info.cluster = std::move(cluster);
+            auto metadata_snapshot = getInMemoryMetadataPtr(local_context, false);
+            ClusterProxy::executeQueryWithParallelReplicasCustomKey(
+                query_plan,
+                getStorageID(),
+                std::move(modified_query_info),
+                metadata_snapshot->getColumns(),
+                snapshot,
+                processed_stage,
+                query_info.query,
+                local_context);
+            return;
+        }
+    }
+
+    const bool enable_parallel_reading = local_context->canUseParallelReplicasOnFollower();
+    auto plan = MergeTreeDataSelectExecutor(*this).read(
+        column_names,
+        snapshot,
+        query_info,
+        local_context,
+        max_block_size,
+        num_streams,
+        max_block_numbers,
+        enable_parallel_reading);
+
+    if (plan)
+        query_plan = std::move(*plan);
+}
+
+SinkToStoragePtr StorageSharedMergeTree::write(const ASTPtr & /*query*/, const StorageMetadataPtr & metadata_snapshot, ContextPtr local_context, bool async_insert)
+{
+    if (local_context->getCurrentTransaction())
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "{} (table {}) does not support transactions", getName(), getStorageID().getNameForLogs());
+
+    /// A readonly replica refuses writes (design 5.11) before it uploads anything: without a session the parts could not be
+    /// committed, and the disk would wait for Keeper while writing the files.
+    if (is_readonly)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Table is in readonly mode: replica_path={}", replica_path);
+
+    return std::make_shared<SharedMergeTreeSink>(
+        async_insert, *this, metadata_snapshot, local_context->getSettingsRef()[Setting::max_partitions_per_insert_block], local_context);
+}
+
+void StorageSharedMergeTree::drop()
+{
+    /// Known to have nothing in Keeper (the replica is not there): nothing to remove. Unknown (Keeper was not reachable so
+    /// far) is not "nothing": the replica may be there.
+    if (has_metadata_in_zookeeper.has_value() && !*has_metadata_in_zookeeper)
+        return;
+
+    auto zookeeper = getZooKeeperIfTableShutDown();
+    if (!zookeeper || zookeeper->expired())
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Can't drop SharedMergeTree table without Keeper");
+
+    /// The directory this table works with. A table that never connected since ATTACH only checks that the replica is
+    /// this table's and reads `path_on_disk` (no directories are created, the structure is not compared: a readonly table
+    /// must be droppable).
+    String expected_path_on_disk;
+    {
+        std::lock_guard lock(shared_directory_mutex);
+        if (shared_directory_initialized)
+            expected_path_on_disk = relative_data_path;
+    }
+    if (expected_path_on_disk.empty())
+    {
+        String creator_info;
+        if (!zookeeper->tryGet(fs::path(replica_path) / "creator_info", creator_info)
+            || !creator_info.starts_with(toString(getStorageID().uuid) + "|"))
+        {
+            LOG_INFO(log, "No replica of this table at {}, nothing to remove in Keeper", replica_path);
+            return;
+        }
+        expected_path_on_disk = readPathOnDisk(zookeeper);
+    }
+
+    /// The parts belong to all replicas; only the last one removes them, under the removal lock (dropReplica). The local
+    /// objects of the parts do not touch the shared disk when they are destroyed.
+    dropReplica(zookeeper, expected_path_on_disk);
+}
+
+void StorageSharedMergeTree::rename(const String & /*new_path_to_table_data*/, const StorageID & new_table_id)
+{
+    /// The data stays in `path_on_disk`: it does not follow the local path of the table.
+    renameInMemory(new_table_id);
+}
+
+void StorageSharedMergeTree::getStatus(ReplicatedStatus & res, bool with_zk_fields)
+{
+    auto zookeeper = tryGetZooKeeper();
+
+    res.is_leader = false;
+    res.can_become_leader = false;
+    res.is_readonly = is_readonly;
+    res.is_session_expired = !zookeeper || zookeeper->expired();
+    res.zookeeper_info = zookeeper_info;
+    res.replica_path = replica_path;
+    auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), false);
+    res.columns_version = metadata_snapshot->getMetadataVersion();
+    res.total_replicas = 0;
+    res.active_replicas = 0;
+    res.readonly_start_time = readonly_start_time.load(std::memory_order_relaxed);
+    {
+        /// The merges of this replica: claimed and not started, and running (there is no replication queue).
+        std::lock_guard lock(claimed_merges_mutex);
+        res.queue.merges_in_queue = static_cast<UInt32>(claimed_merges.size() + running_merges);
+        res.queue.queue_size = res.queue.merges_in_queue;
+    }
+    /// The operations in progress in the virtual parts (design 7.2: `future_parts` = the intentions).
+    res.queue.future_parts = 0;
+    for (const auto & [_, partition] : parts_updater.getVirtualParts())
+        for (const auto & [name, _] : partition.records)
+            res.queue.future_parts += MergeMutateIntention::isIntention(name);
+
+    if (!with_zk_fields || res.is_session_expired)
+        return;
+
+    try
+    {
+        auto replicas = replica_set.get(zookeeper);
+        res.total_replicas = static_cast<UInt32>(replicas->replicas.size());
+        for (const auto & replica : replicas->replicas)
+        {
+            res.active_replicas += static_cast<UInt8>(replica.active);
+            res.replica_is_active.emplace(replica.name, replica.active);
+        }
+    }
+    catch (const Coordination::Exception &)
+    {
+        res.zookeeper_exception = getCurrentExceptionMessage(false);
+    }
+}
+
+EphemeralLockInZooKeeper StorageSharedMergeTree::allocateBlockNumber(
+    const String & partition_id,
+    const ZooKeeperWithFaultInjectionPtr & zookeeper,
+    const std::vector<String> & deduplication_paths,
+    const String & lock_data) const
+{
+    const fs::path table_path = zookeeper_path;
+    const String partition_path = table_path / "block_numbers" / partition_id;
+
+    if (!zookeeper->exists(partition_path))
+    {
+        /// As StorageReplicatedMergeTree::allocateBlockNumber (R:7697-7710): the version of `block_numbers` is the version of
+        /// the set of partitions. The partition of the shared set of parts is created with it (design 5.1, 5.2).
+        Coordination::Requests ops;
+        ops.push_back(zkutil::makeCheckRequest(fs::path(replica_path) / "host", -1));
+        ops.push_back(zkutil::makeCreateRequest(partition_path, "", zkutil::CreateMode::Persistent));
+        ops.push_back(zkutil::makeSetRequest(table_path / "block_numbers", "", -1));
+        ops.push_back(zkutil::makeCreateRequest(table_path / "parts" / partition_id, "", zkutil::CreateMode::Persistent));
+        ops.push_back(zkutil::makeSetRequest(table_path / "parts", "", -1));
+
+        Coordination::Responses responses;
+        Coordination::Error code = zookeeper->tryMulti(ops, responses);
+        if (code != Coordination::Error::ZOK && code != Coordination::Error::ZNODEEXISTS)
+            zkutil::KeeperMultiException::check(code, ops, responses);
+    }
+    else if (!zookeeper->exists(table_path / "parts" / partition_id))
+    {
+        /// The partition of the shared set was removed while its block numbers stayed: a new instance of it.
+        Coordination::Requests ops;
+        ops.push_back(zkutil::makeCreateRequest(table_path / "parts" / partition_id, "", zkutil::CreateMode::Persistent));
+        ops.push_back(zkutil::makeSetRequest(table_path / "parts", "", -1));
+        Coordination::Responses responses;
+        Coordination::Error code = zookeeper->tryMulti(ops, responses);
+        if (code != Coordination::Error::ZOK && code != Coordination::Error::ZNODEEXISTS)
+            zkutil::KeeperMultiException::check(code, ops, responses);
+    }
+
+    return createEphemeralLockInZooKeeper(fs::path(partition_path) / "block-", /*temp_path=*/ "", zookeeper, deduplication_paths, lock_data);
+}
+
+EphemeralLockInZooKeeper StorageSharedMergeTree::allocatePatchBlockNumber(
+    const String & patch_partition_id,
+    const ZooKeeperWithFaultInjectionPtr & zookeeper,
+    const std::vector<String> & deduplication_paths,
+    const String & lock_data) const
+{
+    const fs::path table_path = zookeeper_path;
+    const String partition_path = table_path / "block_numbers" / patch_partition_id;
+
+    if (!zookeeper->exists(partition_path))
+    {
+        /// Only the block numbers parent: the parts/patch-… directory is created by the publish multi (agy M3.3).
+        Coordination::Requests ops;
+        ops.push_back(zkutil::makeCheckRequest(fs::path(replica_path) / "host", -1));
+        ops.push_back(zkutil::makeCreateRequest(partition_path, "", zkutil::CreateMode::Persistent));
+        ops.push_back(zkutil::makeSetRequest(table_path / "block_numbers", "", -1));
+
+        Coordination::Responses responses;
+        Coordination::Error code = zookeeper->tryMulti(ops, responses);
+        if (code != Coordination::Error::ZOK && code != Coordination::Error::ZNODEEXISTS)
+            zkutil::KeeperMultiException::check(code, ops, responses);
+    }
+
+    return createEphemeralLockInZooKeeper(fs::path(partition_path) / "block-", /*temp_path=*/ "", zookeeper, deduplication_paths, lock_data);
+}
+
+String StorageSharedMergeTree::PartRecord::toString() const
+{
+    /// `metadata_version` is always written (design 5.7); the other attributes only when they are set.
+    WriteBufferFromOwnString out;
+    out << PART_RECORD_FORMAT << "metadata_version: " << metadata_version << "\n";
+    if (!locked_by.empty())
+        out << "locked_by: " << locked_by << "\n";
+    if (!merged_by.empty())
+        out << "merged_by: " << merged_by << "\n";
+    if (!attempt.empty())
+        out << "attempt: " << attempt << "\n";
+    return out.str();
+}
+
+StorageSharedMergeTree::PartRecord StorageSharedMergeTree::PartRecord::parse(const String & value)
+{
+    PartRecord record;
+    ReadBufferFromString in(value);
+    assertString(PART_RECORD_FORMAT, in);
+    assertString("metadata_version: ", in);
+    readIntText(record.metadata_version, in);
+    assertChar('\n', in);
+    while (!in.eof())
+    {
+        String key;
+        String field;
+        readStringUntilWhitespace(key, in);
+        assertChar(' ', in);
+        readString(field, in);
+        assertChar('\n', in);
+        if (key == "locked_by:")
+            record.locked_by = field;
+        else if (key == "merged_by:")
+            record.merged_by = field;
+        else if (key == "attempt:")
+            record.attempt = field;
+    }
+    return record;
+}
+
+namespace
+{
+MetadataStorageFromKeeper * getKeeperMetadataForHints(const StorageSharedMergeTree & storage)
+{
+    auto disk = storage.getSharedDisk();
+    if (!disk)
+        return nullptr;
+    return dynamic_cast<MetadataStorageFromKeeper *>(disk->getMetadataStorage().get());
+}
+
+bool localPartRecordMatches(
+    const StorageSharedMergeTree & storage, const String & partition_id, const String & part_name,
+    int64_t record_czxid, Int32 metadata_version)
+{
+    auto partition = storage.parts_updater.getVirtualPartition(partition_id);
+    if (!partition)
+        return false;
+    auto it = partition->records.find(part_name);
+    if (it == partition->records.end() || it->second.stat.czxid != record_czxid)
+        return false;
+    try
+    {
+        return StorageSharedMergeTree::PartRecord::parse(it->second.value).metadata_version == metadata_version;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+UInt64 rendezvousHash(const String & seed, const String & replica)
+{
+    UInt64 hash = 1469598103934665603ULL;
+    for (char c : seed + "/" + replica)
+        hash = (hash ^ static_cast<unsigned char>(c)) * 1099511628211ULL;
+    return hash;
+}
+
+std::vector<const SharedMergeTreeReplicaSet::Replica *> orderPeerCandidates(
+    const StorageSharedMergeTree & storage,
+    const SharedMergeTreeReplicaSet::Snapshot & snapshot,
+    const String & seed,
+    bool all,
+    size_t limit)
+{
+    std::vector<std::pair<UInt64, const SharedMergeTreeReplicaSet::Replica *>> ranked;
+    for (const auto & replica : snapshot.replicas)
+    {
+        if (!replica.active || !replica.has_host || replica.name == storage.getReplicaName())
+            continue;
+        ranked.emplace_back(all ? UInt64{0} : rendezvousHash(seed, replica.name), &replica);
+    }
+    std::sort(ranked.begin(), ranked.end(), [](const auto & lhs, const auto & rhs)
+    {
+        if (lhs.first != rhs.first)
+            return lhs.first > rhs.first;
+        return lhs.second->name < rhs.second->name;
+    });
+    std::vector<const SharedMergeTreeReplicaSet::Replica *> result;
+    for (const auto & [_, replica] : ranked)
+    {
+        if (limit && result.size() >= limit)
+            break;
+        result.push_back(replica);
+    }
+    return result;
+}
+}
+
+bool StorageSharedMergeTree::tryLoadMetadataCacheHint(
+    const String & partition_id, const String & part_name, const String & record_value, int64_t record_czxid)
+{
+    const auto settings = getSettings();
+    if (!(*settings)[MergeTreeSetting::shared_merge_tree_use_metadata_hints_cache])
+        return false;
+    auto * metadata_storage = getKeeperMetadataForHints(*this);
+    if (!metadata_storage)
+        return false;
+    Int32 metadata_version = 0;
+    try
+    {
+        metadata_version = PartRecord::parse(record_value).metadata_version;
+    }
+    catch (...)
+    {
+        return false;
+    }
+    auto zookeeper = getZooKeeper();
+    auto snapshot = replica_set.get(zookeeper);
+    auto candidates = orderPeerCandidates(*this, *snapshot, part_name, /*all=*/ false, /*limit=*/ 0);
+    if (candidates.empty())
+    {
+        snapshot = replica_set.get(zookeeper, /*fresh=*/ true);
+        candidates = orderPeerCandidates(*this, *snapshot, part_name, /*all=*/ false, /*limit=*/ 0);
+    }
+    const String part_path = fs::path(relative_data_path) / part_name;
+    for (const auto * replica : candidates)
+    {
+        MetadataCacheHintRequest request{
+            .requester_replica = replica_name,
+            .partition_id = partition_id,
+            .part_name = part_name,
+            .record_czxid = record_czxid,
+            .metadata_version = metadata_version,
+            .expected_generation = replica->active_czxid,
+        };
+        try
+        {
+            auto serialized = SharedMergeTreeMetadataCacheHintEndpoint::ask(
+                *this, fs::path(zookeeper_path) / "replicas" / replica->name, ReplicatedMergeTreeAddress(replica->host), request);
+            if (!serialized)
+                continue;
+            /// The local record must still be the same instance before and after the hint.
+            if (!localPartRecordMatches(*this, partition_id, part_name, record_czxid, metadata_version))
+                return false;
+            if (metadata_storage->applyCacheHintAndCheck(*serialized, part_path))
+            {
+                ProfileEvents::increment(ProfileEvents::SharedMergeTreeMetadataCacheHintLoadedFromCache);
+                return true;
+            }
+        }
+        catch (...)
+        {
+            /// A failed hint falls back to Keeper.
+        }
+    }
+    return false;
+}
+
+bool StorageSharedMergeTree::tryFetchPartMetadataFromPeers(
+    const String & partition_id, const String & part_name, const String & record_value, int64_t record_czxid, bool startup,
+    std::map<String, String> & file_content_overrides)
+{
+    file_content_overrides.clear();
+    const auto settings = getSettings();
+    const bool on_startup = (*settings)[MergeTreeSetting::shared_merge_tree_try_fetch_part_in_memory_data_from_replicas_on_startup];
+    const bool enabled = (*settings)[MergeTreeSetting::shared_merge_tree_try_fetch_part_in_memory_data_from_replicas];
+    if (startup ? !on_startup : !enabled)
+        return false;
+    if (!getKeeperMetadataForHints(*this))
+        return false;
+    PartRecord parsed_record;
+    try
+    {
+        parsed_record = PartRecord::parse(record_value);
+    }
+    catch (...)
+    {
+        return false;
+    }
+    ProfileEvents::increment(ProfileEvents::SharedMergeTreeDataPartsFetchAttempt);
+
+    auto zookeeper = getZooKeeper();
+    auto snapshot = replica_set.get(zookeeper);
+
+    /// The three modes differ only in the order of the candidates (design 5.4, [推断]): Full on startup (all active peers),
+    /// Coordinated for the results of way B (a rendezvous seeded with the merge intention), Rendezvous otherwise.
+    bool full = startup;
+    bool coordinated = !full && isCoordinatedMergesTasksActivated() && !parsed_record.merged_by.empty();
+    String seed = coordinated ? part_name + "/" + parsed_record.merged_by : part_name;
+    auto candidates = orderPeerCandidates(*this, *snapshot, seed, full, 0);
+    if (candidates.empty())
+    {
+        snapshot = replica_set.get(zookeeper, /*fresh=*/ true);
+        candidates = orderPeerCandidates(*this, *snapshot, seed, full, 0);
+    }
+
+    for (const auto * replica : candidates)
+    {
+        PartFetchRequest request{
+            .requester_replica = replica_name,
+            .partition_id = partition_id,
+            .part_name = part_name,
+            .record_czxid = record_czxid,
+            .metadata_version = parsed_record.metadata_version,
+            .expected_generation = replica->active_czxid,
+        };
+        Stopwatch watch;
+        try
+        {
+            auto response = SharedMergeTreeDataPartsFetchEndpoint::ask(
+                *this, fs::path(zookeeper_path) / "replicas" / replica->name, ReplicatedMergeTreeAddress(replica->host), request);
+            if (!response.found || response.source_generation != replica->active_czxid || response.files.empty())
+                continue;
+            /// The target record must still be the same (part_name, record_czxid, metadata_version): an old fetch must not
+            /// supply the in-memory metadata of a part instance that changed meanwhile.
+            if (!localPartRecordMatches(*this, partition_id, part_name, record_czxid, parsed_record.metadata_version))
+                return false;
+            std::map<String, String> overrides;
+            for (const auto & file : response.files)
+            {
+                if (file.relative_path.empty() || file.relative_path.contains(".."))
+                    continue;
+                const String disk_path = (fs::path(relative_data_path) / part_name / file.relative_path).string();
+                overrides.emplace(disk_path, file.content);
+            }
+            if (overrides.empty())
+                continue;
+            file_content_overrides = std::move(overrides);
+            ProfileEvents::increment(ProfileEvents::SharedMergeTreeDataPartsFetchFromPeer);
+            ProfileEvents::increment(ProfileEvents::SharedMergeTreeDataPartsFetchFromPeerMicroseconds,
+                static_cast<Int64>(watch.elapsedMicroseconds()));
+            return true;
+        }
+        catch (...)
+        {
+            /// Any peer failure falls back to S3 / the next peer.
+        }
+    }
+    return false;
+}
+
+MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::loadSharedPartObject(const String & part_name, const String & record, bool metadata_cache_updated,
+    const std::map<String, String> * file_content_overrides)
+{
+    auto part_info = MergeTreePartInfo::fromPartName(part_name, format_version);
+    auto disk = getSharedDisk();
+    const String part_path = fs::path(relative_data_path) / part_name;
+
+    /// Another server wrote the part: what this server's disk cache knows about its files may be stale (design 5.4).
+    if (!metadata_cache_updated)
+    {
+        ProfileEventTimeIncrement<Microseconds> cache_elapsed(ProfileEvents::SharedMergeTreeTryUpdateDiskMetadataCacheForPartMicroseconds);
+        disk->getMetadataStorage()->updateCache({part_path}, /*recursive=*/ true, /*enforce_fresh=*/ false, nullptr);
+    }
+
+    /// Peer-fetched small metadata/index file contents are served from a transient per-thread override while this part is
+    /// loaded; the disk metadata cache keeps only the real Keeper records (step 11 review M1).
+    std::optional<MetadataStorageFromKeeper::ScopedFileContentOverrides> overrides_guard;
+    if (file_content_overrides && !file_content_overrides->empty())
+    {
+        if (auto * metadata_storage = dynamic_cast<MetadataStorageFromKeeper *>(disk->getMetadataStorage().get()))
+            overrides_guard.emplace(*metadata_storage, *file_content_overrides);
+    }
+
+    auto volume = std::make_shared<SingleDiskVolume>("volume_" + part_name, disk, 0);
+    auto part = getDataPartBuilder(part_name, volume, part_name, getReadSettings(), PartDirIntent::OpenExisting)
+        .withPartInfo(part_info)
+        .withPartFormatFromDisk()
+        .build();
+    {
+        ProfileEventTimeIncrement<Microseconds> load_elapsed(ProfileEvents::SharedMergeTreeLoadChecksumAndIndexesMicroseconds);
+        part->loadColumnsChecksumsIndexes(require_part_metadata, /*check_consistency=*/ true);
+    }
+    /// The metadata version of the part is an attribute in Keeper, not a file (storesMetadataVersionInPartAttributes).
+    part->setColumns(part->getColumns(), part->getSerializationInfos(), PartRecord::parse(record).metadata_version);
+    part->modification_time = disk->getLastModified(part_path).epochTime();
+    part->version->loadAndUpdateMetadata();
+    return part;
+}
+
+void StorageSharedMergeTree::switchSharedParts(MutableDataPartsVector & to_add, const DataPartsVector & to_remove)
+{
+    /// All at once: a reader sees the partition either before or after the switch.
+    MergeTreeData::Transaction transaction(*this, NO_TRANSACTION_RAW);
+    auto parts_lock = lockParts();
+    /// The candidates are the objects of `to_add` themselves: on a failure, any of them that is PreActive (also one that
+    /// addTempPart() put into the working set before it failed) leaves it again, without allocations and without the
+    /// ordinary rollback of the transaction (these parts are published; the next round adds them).
+    DataPartsVector single(1);
+    try
+    {
+        for (auto & part : to_add)
+        {
+            if (getPartIfExistsUnlocked(part->info, {DataPartState::PreActive, DataPartState::Active, DataPartState::Outdated}, parts_lock))
+                continue;
+            addTempPart(part, transaction, parts_lock, nullptr);
+        }
+        transaction.commit(parts_lock);
+    }
+    catch (...)
+    {
+        /// First the transaction gives up its ordinary rollback; then each candidate that is PreActive leaves the working
+        /// set: through the index if the index has this very object, otherwise (its state changed before it was indexed)
+        /// only its state goes back.
+        transaction.clear();
+        for (const auto & part : to_add)
+        {
+            if (part->getState() != DataPartState::PreActive)
+                continue;
+            auto it = data_parts_by_info.find(part->info);
+            if (it != data_parts_by_info.end() && it->get() == part.get())
+            {
+                single[0] = part;
+                removePartsFromWorkingSetImmediatelyAndSetTemporaryState(single, parts_lock);
+            }
+            else
+                part->setState(DataPartState::Temporary);
+        }
+        throw;
+    }
+
+    DataPartsVector still_active;
+    for (const auto & part : to_remove)
+        if (part->getState() == DataPartState::Active)
+            still_active.push_back(part);
+    if (!still_active.empty())
+    {
+        /// Outdated in memory, with the usual `old_parts_lifetime`; the shared files are not touched (design 5.4, 6).
+        removePartsFromWorkingSet(nullptr, still_active, /*clear_without_timeout=*/ false, parts_lock);
+        LOG_DEBUG(log, "{} parts are not in the shared set of parts any more: {}", still_active.size(), fmt::join(getPartsNames(still_active), ", "));
+        /// A part that left the active set must not be revived from the metadata cache by a stale hint (step 11).
+        for (const auto & part : still_active)
+            invalidateMetadataCache(fs::path(relative_data_path) / part->name, /*recursive=*/ true);
+    }
+}
+
+void StorageSharedMergeTree::forgetOldOutdatedParts()
+{
+    /// Only the memory of this replica: a part in Deleting state is not removed from the disk when its object is destroyed.
+    auto parts = grabOldParts();
+    removePartsFinally(parts);
+}
+
+void StorageSharedMergeTree::loadSharedPart(const String & part_name, const String & record)
+{
+    if (getActiveContainingPart(MergeTreePartInfo::fromPartName(part_name, format_version)))
+        return;
+    MutableDataPartsVector parts{loadSharedPartObject(part_name, record)};
+    switchSharedParts(parts, {});
+}
+
+bool StorageSharedMergeTree::addPartUnderFinalName(MutableDataPartPtr & part, Transaction & transaction)
+{
+    auto parts_lock = lockParts();
+    return addTempPart(part, transaction, parts_lock, nullptr);
+}
+
+bool StorageSharedMergeTree::loadSharedPartFromKeeper(const String & part_name)
+{
+    auto part_info = MergeTreePartInfo::fromPartName(part_name, format_version);
+    String record;
+    if (!getZooKeeper()->tryGet(fs::path(zookeeper_path) / "parts" / part_info.getPartitionId() / part_name, record))
+    {
+        LOG_INFO(log, "Part {} is not active in Keeper any more", part_name);
+        return false;
+    }
+    loadSharedPart(part_name, record);
+    /// The record is there: the part (or a part that covers it) must be active here now, or the caller must not report success.
+    if (!getActiveContainingPart(part_info))
+        throw Exception(ErrorCodes::NO_SUCH_DATA_PART, "Part {} is in Keeper, but it is not active on this replica after loading", part_name);
+    return true;
+}
+
+MergeTreeData::MutationsSnapshotPtr StorageSharedMergeTree::getMutationsSnapshot(const IMutationsSnapshot::Params & params) const
+{
+    /// Patch parts come with design step 9.
+    return mutations.getSnapshot(params);
+}
+
+CursorPromotersMap StorageSharedMergeTree::buildPromoters()
+{
+    const auto data_parts = getDataPartsVectorForInternalUsage();
+    std::map<String, PartBlockNumberRanges> partition_ranges;
+    for (const auto & part : data_parts)
+        partition_ranges[part->info.getPartitionId()].addPart(part->info.min_block, part->info.max_block);
+    return constructPromoters(/*committing_block_numbers=*/{}, std::move(partition_ranges));
+}
+
+ActionLock StorageSharedMergeTree::getActionLock(StorageActionBlockType action_type)
+{
+    if (action_type == ActionLocks::VirtualPartsUpdate)
+        return parts_updater.getBlocker().cancel();
+    /// SYSTEM STOP MERGES stops the merges of this replica only (02440).
+    if (action_type == ActionLocks::PartsMerge)
+        return merger_mutator.merges_blocker.cancel();
+    if (action_type == ActionLocks::PartsTTLMerge)
+        return merger_mutator.ttl_merges_blocker.cancel();
+    if (action_type == ActionLocks::ReduceBlockingParts)
+        return reduce_blocking_parts_blocker.cancel();
+    if (action_type == ActionLocks::Cleanup)
+        return outdated_parts_quorum_thread.getBlocker().cancel();
+    return {};
+}
+
+void StorageSharedMergeTree::onActionLockRemove(StorageActionBlockType action_type)
+{
+    if (action_type == ActionLocks::VirtualPartsUpdate)
+        parts_updater.trigger();
+    if (action_type == ActionLocks::PartsMerge || action_type == ActionLocks::PartsTTLMerge)
+    {
+        merge_selecting_task.trigger();
+        merge_worker.triggerFast();
+    }
+    if (action_type == ActionLocks::ReduceBlockingParts)
+        reduce_blocking_parts_task.trigger();
+    if (action_type == ActionLocks::Cleanup)
+        outdated_parts_quorum_thread.trigger();
+}
+
+size_t StorageSharedMergeTree::getMaxMergeTasks() const
+{
+    return std::min<size_t>(getContext()->getMergeMutateExecutor()->getMaxTasksCount(),
+        (*getSettings())[MergeTreeSetting::max_replicated_merges_in_queue]);
+}
+
+size_t StorageSharedMergeTree::getClaimedAndRunningMerges() const
+{
+    std::lock_guard lock(claimed_merges_mutex);
+    return claimed_merges.size() + running_merges;
+}
+
+bool StorageSharedMergeTree::canClaimMoreMerges() const
+{
+    return getClaimedAndRunningMerges() < getMaxMergeTasks();
+}
+
+bool StorageSharedMergeTree::isCoordinatedMergesTasksActivated() const
+{
+    const auto settings = getSettings();
+    return (*settings)[MergeTreeSetting::shared_merge_tree_enable_coordinated_merges]
+        || (*settings)[MergeTreeSetting::shared_merge_tree_activate_coordinated_merges_tasks];
+}
+
+void StorageSharedMergeTree::enqueueClaimedMerge(ClaimedIntentionPtr claimed, bool front)
+{
+    std::lock_guard lock(claimed_merges_mutex);
+    if (front)
+        claimed_merges.push_front(std::move(claimed));
+    else
+        claimed_merges.push_back(std::move(claimed));
+}
+
+bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & assignee)
+{
+    /// The events of the whole call, for the loads and the merges (ProfileEvents.cpp: "How many times scheduleDataProcessingJob
+    /// called", "... but nothing to do", "scheduleDataProcessingJob execute time").
+    ProfileEvents::increment(ProfileEvents::SharedMergeTreeScheduleDataProcessingJob);
+    ProfileEventTimeIncrement<Microseconds> elapsed(ProfileEvents::SharedMergeTreeScheduleDataProcessingJobMicroseconds);
+
+    /// Official name only; its meaning here is [推断]: a pause, and nothing is scheduled in this round (the claimed merges
+    /// stay queued, still held by this replica).
+    fiu_do_on(FailPoints::smt_sleep_in_schedule_data_processing_job, { sleepForMilliseconds(500); return false; });
+
+    /// The second stage of the update of the parts: loads of new parts to the fetches executor, switches of partitions,
+    /// outdated parts (ProfileEvents.cpp: these events are "in scheduleDataProcessingJob").
+    SharedMergeTreePartsUpdater::CatchUpResult catch_up;
+    try
+    {
+        catch_up = parts_updater.scheduleCatchUp(assignee);
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, "Failed to catch up with the parts in Keeper");
+    }
+
+    /// As BackgroundJobsAssignee::threadFunc expects: true only if a task went to an executor (which triggered the assignee);
+    /// otherwise false, and the assignee comes back after its backoff (a load that ends triggers it at once).
+    bool scheduled = catch_up.scheduled_loads > 0;
+    ClaimedIntentionPtr claimed;
+    {
+        std::lock_guard lock(claimed_merges_mutex);
+        if (!claimed_merges.empty() && !merger_mutator.merges_blocker.isCancelled())
+        {
+            claimed = std::move(claimed_merges.front());
+            claimed_merges.pop_front();
+        }
+    }
+    if (claimed)
+    {
+        /// The task counts itself in `running_merges` while it exists: also when it fails or is cancelled (the executor then
+        /// calls neither onCompleted nor anything else).
+        auto task = std::make_shared<SharedMergeTreeMergeMutateTask>(*this, std::move(claimed), [this](bool)
+        {
+            merge_selecting_task.trigger();
+            merge_worker.triggerFast();
+            background_operations_assignee.trigger();
+        });
+        if (assignee.scheduleMergeMutateTask(task))
+            scheduled = true;
+        else
+            enqueueClaimedMerge(task->takeClaimed(), /*front=*/ true);   /// The pool of the server is full: a later round.
+    }
+
+    if (!scheduled && !catch_up.switched)
+        ProfileEvents::increment(ProfileEvents::SharedMergeTreeScheduleDataProcessingJobNothingToScheduled);
+    return scheduled;
+}
+
+std::set<String> StorageSharedMergeTree::patchesReferencedByActiveMerges() const
+{
+    std::set<String> referenced;
+    for (const auto & [_, partition] : parts_updater.getVirtualParts())
+        for (const auto & [name, record] : partition.records)
+            if (MergeMutateIntention::isIntention(name))
+            {
+                auto intention = MergeMutateIntention::parse(record.value);
+                referenced.insert(intention.patch_parts.begin(), intention.patch_parts.end());
+            }
+    return referenced;
+}
+
+Strings StorageSharedMergeTree::getActiveReplicas(const zkutil::ZooKeeperPtr & zookeeper) const
+{
+    return const_cast<SharedMergeTreeReplicaSet &>(replica_set).getActive(zookeeper);
+}
+
+std::optional<IntentionState> StorageSharedMergeTree::readIntentionState(
+    const zkutil::ZooKeeperPtr & zookeeper, const String & partition_id, const String & result_name) const
+{
+    const fs::path partition_path = fs::path(zookeeper_path) / "parts" / partition_id;
+    IntentionState state;
+    state.partition_id = partition_id;
+    Coordination::Stat partition_stat;
+    if (!zookeeper->exists(partition_path, &partition_stat))
+        return {};
+    state.partition_czxid = partition_stat.czxid;
+
+    String value;
+    Coordination::Stat stat;
+    if (!zookeeper->tryGet(partition_path / MergeMutateIntention::nodeName(result_name), value, &stat))
+        return {};
+    state.intention = MergeMutateIntention::parse(value);
+    state.intention_czxid = stat.czxid;
+    state.intention_version = stat.version;
+
+    Strings paths;
+    for (const auto & source : state.intention.sources)
+        paths.push_back(partition_path / source.name);
+    auto responses = zookeeper->tryGet(paths);
+    for (size_t i = 0; i < paths.size(); ++i)
+    {
+        /// A source that is gone or not locked by this intention (any more) is not released by it.
+        if (responses[i].error != Coordination::Error::ZOK || responses[i].stat.czxid != state.intention.sources[i].czxid
+            || PartRecord::parse(responses[i].data).locked_by != state.intention.id)
+        {
+            state.source_versions.push_back(-1);
+            state.source_records.emplace_back();
+            continue;
+        }
+        state.source_versions.push_back(responses[i].stat.version);
+        state.source_records.push_back(responses[i].data);
+    }
+    return state;
+}
+
+void StorageSharedMergeTree::releaseIntention(const IntentionState & state_to_release) noexcept
+{
+    IntentionState state = state_to_release;
+    auto keep_for_retry = [&]
+    {
+        LOG_INFO(log, "Intention {} is not released yet, will retry", state.intention.result_name);
+        try
+        {
+            std::lock_guard lock(pending_intention_releases_mutex);
+            pending_intention_releases.push_back(std::move(state));
+        }
+        catch (...)
+        {
+            /// Out of memory: the merge selecting task finds it as left by this replica.
+            tryLogCurrentException(log, "Cannot keep the intention to release");
+        }
+    };
+
+    /// The release is left to the background retry, as when Keeper is unreachable (design 5.5; the meaning of "freeze" is [推断]).
+    fiu_do_on(FailPoints::smt_merge_mutate_intention_freeze_in_destructor, { keep_for_retry(); return; });
+
+    try
+    {
+        const fs::path partition_path = fs::path(zookeeper_path) / "parts" / state.partition_id;
+        const String intention_path = partition_path / MergeMutateIntention::nodeName(state.intention.result_name);
+
+        for (size_t attempt = 0; attempt < 5; ++attempt)
+        {
+            auto zookeeper = getZooKeeper();
+            Coordination::Requests ops;
+            ops.emplace_back(makeCheckStatRequest(intention_path, state.intention_version, state.intention_czxid));
+            ops.emplace_back(zkutil::makeRemoveRequest(intention_path, state.intention_version));
+            for (size_t i = 0; i < state.intention.sources.size(); ++i)
+            {
+                if (state.source_versions[i] < 0)
+                    continue;
+                auto record = PartRecord::parse(state.source_records[i]);
+                record.locked_by.clear();
+                const String source_path = partition_path / state.intention.sources[i].name;
+                ops.emplace_back(makeCheckStatRequest(source_path, state.source_versions[i], state.intention.sources[i].czxid));
+                ops.emplace_back(zkutil::makeSetRequest(source_path, record.toString(), state.source_versions[i]));
+            }
+            ops.emplace_back(zkutil::makeSetRequest(partition_path, "", -1));
+            ops.emplace_back(zkutil::makeSetRequest(fs::path(zookeeper_path) / "virtual_parts", "", -1));
+
+            Coordination::Responses responses;
+            const auto code = zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
+            if (code == Coordination::Error::ZOK)
+            {
+                LOG_DEBUG(log, "Released intention {}", state.intention.result_name);
+                merge_selecting_task.trigger();
+                return;
+            }
+            if (Coordination::isHardwareError(code))
+                break;
+
+            /// Changed meanwhile. Released again only if it is the same instance and version with the same executor (only
+            /// its sources changed); a new version may be a takeover, even one back to this replica (design 5.5).
+            auto read = readIntentionState(zookeeper, state.partition_id, state.intention.result_name);
+            if (!read || read->intention_czxid != state.intention_czxid || read->intention_version != state.intention_version
+                || read->intention.id != state.intention.id || read->intention.replica != state.intention.replica
+                || read->intention.replica_generation != state.intention.replica_generation)
+                return;
+            state = std::move(*read);
+        }
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, "Cannot release intention " + state.intention.result_name);
+    }
+    keep_for_retry();
+}
+
+void StorageSharedMergeTree::retryPendingIntentionReleases()
+{
+    std::vector<IntentionState> states;
+    {
+        std::lock_guard lock(pending_intention_releases_mutex);
+        states.swap(pending_intention_releases);
+    }
+    for (const auto & state : states)
+        releaseIntention(state);
+}
+
+void StorageSharedMergeTree::registerLiveIntention(const String & id)
+{
+    std::lock_guard lock(live_intentions_mutex);
+    ++live_intentions[id];
+}
+
+void StorageSharedMergeTree::unregisterLiveIntention(const String & id)
+{
+    std::lock_guard lock(live_intentions_mutex);
+    auto it = live_intentions.find(id);
+    if (it != live_intentions.end() && --it->second == 0)
+        live_intentions.erase(it);
+}
+
+bool StorageSharedMergeTree::isLiveIntention(const String & id) const
+{
+    std::lock_guard lock(live_intentions_mutex);
+    return live_intentions.contains(id);
+}
+
+bool StorageSharedMergeTree::optimize(
+    const ASTPtr &,
+    const StorageMetadataPtr &,
+    const ASTPtr & partition,
+    bool final,
+    bool deduplicate,
+    const Names & deduplicate_by_columns,
+    bool cleanup,
+    ContextPtr query_context)
+{
+    if (is_readonly)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Table is in readonly mode: replica_path={}", replica_path);
+
+    /// OPTIMIZE without PARTITION and FINAL selects one merge; with them, every given partition is merged as a whole.
+    const auto & settings = query_context->getSettingsRef();
+    Strings partition_ids;
+    if (partition)
+        partition_ids.push_back(getPartitionIDFromQuery(partition, query_context));
+    else if (final)
+    {
+        /// A synchronous OPTIMIZE FINAL first refreshes the local view, so a partition written by another replica (and not yet
+        /// seen here) is not missed (agy M6).
+        if (settings[Setting::alter_sync] != 0)
+            parts_updater.updateFromKeeper(/*force=*/ true);
+        std::set<String> ids;
+        for (const auto & part : getDataPartsVectorForInternalUsage({DataPartState::Active}))
+            ids.insert(part->info.getPartitionId());
+        partition_ids.assign(ids.begin(), ids.end());
+    }
+
+    if (cleanup && merging_params.mode != MergingParams::Mode::Replacing)
+        throw Exception(ErrorCodes::CANNOT_ASSIGN_OPTIMIZE, "Cannot OPTIMIZE with CLEANUP table: only ReplacingMergeTree can be CLEANUP");
+    const bool skip_merged = settings[Setting::optimize_skip_merged_partitions];
+    const bool sync = settings[Setting::alter_sync] != 0;
+    ProfileEvents::increment(sync ? ProfileEvents::SharedMergeTreeOptimizeSync : ProfileEvents::SharedMergeTreeOptimizeAsync);
+
+    auto run_merge = [&](ClaimedIntentionPtr claimed)
+    {
+        if (!sync)
+        {
+            enqueueClaimedMerge(std::move(claimed));
+            background_operations_assignee.trigger();
+            return;
+        }
+        SharedMergeTreeMergeMutateTask task(*this, std::move(claimed), [](bool) {});
+        while (task.executeStep())
+        {
+        }
+    };
+
+    auto handle_failure = [&](const SelectMergeFailure & failure)
+    {
+        /// Nothing to merge counts as done (as StorageMergeTree::merge): e.g. a merged partition with optimize_skip_merged_partitions.
+        if (failure.reason == SelectMergeFailure::Reason::NOTHING_TO_MERGE)
+            return true;
+        if (settings[Setting::optimize_throw_if_noop])
+            throw Exception(failure.explanation, ErrorCodes::CANNOT_ASSIGN_OPTIMIZE);
+        LOG_INFO(log, "Cannot OPTIMIZE table: {}", failure.explanation.text);
+        return false;
+    };
+
+    if (partition_ids.empty() && !final)
+    {
+        auto claimed = merge_selecting_task.selectAndClaimForOptimize(
+            std::nullopt, /*final=*/ false, skip_merged, deduplicate, deduplicate_by_columns, cleanup);
+        if (!claimed)
+            return handle_failure(claimed.error());
+        partition_ids.push_back((*claimed)->state.partition_id);
+        run_merge(std::move(*claimed));
+        /// Fall through to the remote wait below (agy M6): an OPTIMIZE without PARTITION/FINAL also honours alter_sync 2/3.
+    }
+    else
+    {
+        for (const auto & partition_id : partition_ids)
+        {
+            /// Wait (up to `lock_acquire_timeout`) for merges in progress in the partition, as OPTIMIZE FINAL of MergeTree does.
+            Stopwatch watch;
+            while (true)
+            {
+                auto claimed = merge_selecting_task.selectAndClaimForOptimize(
+                    partition_id, final, skip_merged, deduplicate, deduplicate_by_columns, cleanup);
+                if (claimed)
+                {
+                    run_merge(std::move(*claimed));
+                    break;
+                }
+                if (!final || claimed.error().reason == SelectMergeFailure::Reason::NOTHING_TO_MERGE || watch.elapsedMilliseconds() > static_cast<UInt64>(settings[Setting::lock_acquire_timeout].totalMilliseconds()))
+                {
+                    if (!handle_failure(claimed.error()))
+                        return false;
+                    break;
+                }
+                sleepForMilliseconds(200);
+            }
+        }
+    }
+    /// alter_sync 2/3: the results are committed locally (the sync execution above), and the shared state is proven; now read
+    /// the targets and wait for the target replicas (design 5.7, openai M4). NOTHING_TO_MERGE also waits for the current water
+    /// mark: the other replicas must see that there is nothing more to merge.
+    if (sync && settings[Setting::alter_sync] >= 2)
+    {
+        auto zookeeper = getZooKeeper();
+        Coordination::Stat virtual_parts_stat;
+        zookeeper->get(fs::path(zookeeper_path) / "virtual_parts", &virtual_parts_stat);
+        std::map<String, int64_t> targets;
+        for (const auto & partition_id : partition_ids)
+        {
+            Coordination::Stat stat;
+            if (zookeeper->exists(fs::path(zookeeper_path) / "parts" / partition_id, &stat))
+                targets[partition_id] = stat.mzxid;
+        }
+        waitForReplicasToSeeParts(targets, virtual_parts_stat.mzxid, settings[Setting::alter_sync], query_context);
+    }
+    return true;
+}
+
+void StorageSharedMergeTree::syncReplica(SyncReplicaMode mode, const std::unordered_set<String> & source_replicas)
+{
+    /// Design 5.13: LIGHTWEIGHT (the SharedMergeTree default, 02438) refreshes the parts and waits until this replica has
+    /// applied them; STRICT also waits for the intentions known to this replica (none before design step 4), so it is the
+    /// same now; PULL only refreshes the virtual parts.
+    if (!source_replicas.empty())
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "SYSTEM SYNC REPLICA ... FROM is not implemented for SharedMergeTree yet");
+    if (is_readonly)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Table is in readonly mode: replica_path={}", replica_path);
+    if (mode == SyncReplicaMode::PULL)
+        parts_updater.pullVirtualParts();
+    else
+        parts_updater.updateFromKeeper(/*force=*/ true);
+}
+
+std::unique_ptr<MergeTreeSettings> StorageSharedMergeTree::getDefaultSettings() const
+{
+    /// The defaults include the shared disk, as the constructor sets it: MergeTreeData::changeSettings (ALTER MODIFY SETTING)
+    /// starts from these defaults, and the table must stay on its shared disk.
+    return withSharedMergeTreeDisk(std::make_unique<MergeTreeSettings>(getContext()->getReplicatedMergeTreeSettings()), getContext());
+}
+
+std::pair<size_t, size_t> StorageSharedMergeTree::getMaxPartsCountAndSizeForPartition() const
+{
+    auto local = MergeTreeData::getMaxPartsCountAndSizeForPartition();
+    if (!(*getSettings())[MergeTreeSetting::shared_merge_tree_use_too_many_parts_count_from_virtual_parts])
+        return local;
+    /// As the base class: the count and the size of one partition, the one with the most parts. The count is the records of
+    /// active parts of the partition; its size is that of the local active parts of the same partition (a record has no size)
+    /// [推断]; a partition with no local parts has size 0, so the average part size never lifts the limit.
+    size_t max_count = 0;
+    String max_partition;
+    for (const auto & [partition_id, partition] : parts_updater.getVirtualParts())
+    {
+        /// Records covered by a drop range that is not reduced yet are not parts any more.
+        std::vector<MergeTreePartInfo> ranges;
+        for (const auto & [name, _] : partition.records)
+            if (auto info = MergeTreePartInfo::tryParsePartName(name, format_version); info && info->isFakeDropRangePart())
+                ranges.push_back(*info);
+        size_t count = 0;
+        for (const auto & [name, _] : partition.records)
+        {
+            if (MergeMutateIntention::isIntention(name))
+                continue;
+            auto info = MergeTreePartInfo::tryParsePartName(name, format_version);
+            if (info && !info->isFakeDropRangePart() && std::ranges::none_of(ranges, [&](const auto & range) { return range.contains(*info); }))
+                ++count;
+        }
+        if (count > max_count)
+        {
+            max_count = count;
+            max_partition = partition_id;
+        }
+    }
+    size_t size = 0;
+    for (const auto & part : getDataPartsVectorForInternalUsage({DataPartState::Active}))
+        if (part->info.getPartitionId() == max_partition)
+            size += part->getBytesOnDisk();
+    return {max_count, size};
+}
+
+bool StorageSharedMergeTree::partCoveredByDropRange(const MergeTreePartInfo & part_info) const
+{
+    /// A drop range (blocking part) of the partition, if the virtual parts know one yet, covers every part in its block range.
+    /// A patch part has no drop range of its own: its boundary is the drop range of its original partition, and it is covered
+    /// when its data version is at or below the range's max block (design 5.9, agy L2).
+    const String & partition_id = part_info.isPatch() ? part_info.getOriginalPartitionId() : part_info.getPartitionId();
+    auto partition = parts_updater.getVirtualPartition(partition_id);
+    if (!partition)
+        return false;
+    for (const auto & [name, _] : partition->records)
+    {
+        auto info = MergeTreePartInfo::tryParsePartName(name, format_version);
+        if (info && info->isFakeDropRangePart()
+            && (part_info.isPatch() ? part_info.getDataVersion() <= info->max_block : info->contains(part_info)))
+            return true;
+    }
+    return false;
+}
+
+bool StorageSharedMergeTree::partIsAssignedToBackgroundOperation(const DataPartPtr & part) const
+{
+    /// As StorageReplicatedMergeTree (queue.isVirtualPart): the part is covered by an operation in progress in the virtual
+    /// parts, that is, an intention (of any replica) covers it (design 5.5), or a drop range not reduced yet covers it
+    /// (design 5.6).
+    if (partCoveredByDropRange(part->info))
+        return true;
+    auto partition = parts_updater.getVirtualPartition(part->info.getPartitionId());
+    if (!partition)
+        return false;
+    for (const auto & [name, _] : partition->records)
+    {
+        if (!MergeMutateIntention::isIntention(name))
+            continue;
+        auto result = MergeTreePartInfo::tryParsePartName(name.substr(strlen(MergeMutateIntention::PREFIX)), format_version);
+        if (result && result->contains(part->info))
+            return true;
+    }
+    return false;
+}
+
+void StorageSharedMergeTree::dropPartNoWaitNoThrow(const String & part_name)
+{
+    /// As StorageReplicatedMergeTree::dropPartNoWaitNoThrow: the same command, errors are logged.
+    try
+    {
+        dropPart(part_name, /*detach=*/ false, getContext());
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, fmt::format("Cannot drop part {}", part_name));
+    }
+}
+
+void StorageSharedMergeTree::attachRestoredParts(MutableDataPartsVector &&, const std::optional<ZooKeeperRetriesInfo> &)
+{
+    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "RESTORE is not implemented for SharedMergeTree yet");
+}
+
+}

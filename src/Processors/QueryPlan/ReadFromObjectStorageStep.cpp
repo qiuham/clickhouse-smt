@@ -307,4 +307,42 @@ InputOrderInfoPtr ReadFromObjectStorageStep::getDataOrder() const
     return convertSortingKeyToInputOrder(storage_snapshot->metadata->getSortingKey());
 }
 
+
+#if CLICKHOUSE_CLOUD
+/// The members that ReadFromObjectStorageStep.h declares under CLICKHOUSE_CLOUD: the distributed read of object storage by
+/// stateless workers (makeDistributed.cpp). Not supported in this build: the step is read as one shard, as without CLOUD.
+namespace ErrorCodes
+{
+    extern const int NOT_IMPLEMENTED;
+}
+
+UInt64 ReadFromObjectStorageStep::totalRows() const
+{
+    /// makeDistributed.cpp reads the table at one place when the table has at most
+    /// `distributed_plan_max_rows_to_broadcast` rows; 0 makes it always do so.
+    return 0;
+}
+
+void ReadFromObjectStorageStep::setDistributedRead(size_t)
+{
+    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Distributed reading of object storage is not supported in this build");
+}
+
+Strings ReadFromObjectStorageStep::getShardsForDistributedRead() const
+{
+    /// One shard: the read is never distributed (the same default as in makeListOfShardsForReadStep).
+    return {"0"};
+}
+
+void ReadFromObjectStorageStep::serialize(Serialization &) const
+{
+    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Serialization of ReadFromObjectStorageStep is not supported in this build");
+}
+
+std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deserialization &)
+{
+    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Serialization of ReadFromObjectStorageStep is not supported in this build");
+}
+#endif
+
 }

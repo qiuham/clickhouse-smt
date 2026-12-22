@@ -1476,3 +1476,37 @@ void compactIcebergTable(
 }
 
 #endif
+
+#if USE_AVRO && CLICKHOUSE_CLOUD
+/// The compaction of Iceberg tables in ClickHouse Cloud (CompactionCloud.h, included by IcebergMetadata.h): not supported in this
+/// build, OPTIMIZE of an Iceberg table fails.
+#include <Storages/ObjectStorage/DataLakes/Iceberg/CompactionCloud.h>
+
+namespace DB
+{
+
+namespace ErrorCodes
+{
+    extern const int NOT_IMPLEMENTED;
+}
+
+namespace Iceberg
+{
+
+void compactIcebergManifests(
+    const PersistentTableComponents &,
+    DB::ObjectStoragePtr,
+    const DataLakeStorageSettings &,
+    DB::SharedHeader,
+    DB::ContextPtr,
+    const String &,
+    std::shared_ptr<DataLake::ICatalog>,
+    const StorageID &)
+{
+    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Compaction of Iceberg manifests is not supported in this build");
+}
+
+}
+
+}
+#endif

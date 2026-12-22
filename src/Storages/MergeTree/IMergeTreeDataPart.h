@@ -352,6 +352,11 @@ public:
     /// Frozen by ALTER TABLE ... FREEZE ... It is used for information purposes in system.parts table.
     mutable std::atomic<bool> is_frozen {false};
 
+#if CLICKHOUSE_CLOUD
+    /// The caches of the part were filled when it was produced.
+    bool is_prewarmed = false;
+#endif
+
     /// If it is a projection part, it can be broken sometimes.
     mutable std::atomic<bool> is_broken {false};
     mutable std::string exception;

@@ -132,6 +132,14 @@ if (ENABLE_CLICKHOUSE_SELF_EXTRACTING AND NOT ENABLE_DUMMY_LAUNCHERS)
     add_subdirectory (self-extracting)
 endif ()
 
+if (CLICKHOUSE_CLOUD)
+    # The programs that programs/main.cpp dispatches under CLICKHOUSE_CLOUD.
+    add_subdirectory (shared-catalog-util)
+    add_subdirectory (shared-merge-tree-garbage-cleaner)
+    add_subdirectory (clear-zookeeper-locks)
+    add_subdirectory (mangler)
+endif ()
+
 clickhouse_add_executable (clickhouse main.cpp)
 
 # A library that prevent usage of several functions from libc.
@@ -152,6 +160,12 @@ if (ENABLE_CLICKHOUSE_KEEPER_CLIENT)
     clickhouse_target_link_split_lib(clickhouse keeper-client)
 endif()
 clickhouse_target_link_split_lib(clickhouse install)
+if (CLICKHOUSE_CLOUD)
+    clickhouse_target_link_split_lib(clickhouse shared-catalog-util)
+    clickhouse_target_link_split_lib(clickhouse shared-merge-tree-garbage-cleaner)
+    clickhouse_target_link_split_lib(clickhouse clear-zookeeper-locks)
+    clickhouse_target_link_split_lib(clickhouse mangler)
+endif()
 
 macro(clickhouse_program_alias alias)
     message(STATUS "Adding alias ${alias}")

@@ -2,6 +2,10 @@
 
 #include <Backups/BackupMetadataFinder.h>
 #include <Backups/RestoreSettings.h>
+#include "config.h"
+#if CLICKHOUSE_CLOUD
+#include <Backups/BackupInfo.h>
+#endif
 #include <Interpreters/Context_fwd.h>
 #include <Parsers/ASTBackupQuery.h>
 #include <Storages/IStorage_fwd.h>
@@ -71,6 +75,9 @@ public:
 
 private:
     const ASTBackupQuery::Elements restore_query_elements;
+#if CLICKHOUSE_CLOUD
+    BackupInfo backup_info_for_restore;
+#endif
     std::shared_ptr<IRestoreCoordination> restore_coordination;
     std::function<void()> after_task_callback;
     std::chrono::milliseconds create_table_timeout;

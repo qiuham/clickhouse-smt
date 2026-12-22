@@ -1,0 +1,525 @@
+#pragma once
+
+#include <Common/ActionBlocker.h>
+#include <Storages/MergeTree/AsyncBlockIDsCache.h>
+#include <Storages/MergeTree/EphemeralLockInZooKeeper.h>
+#include <Storages/MergeTree/MergeTreeData.h>
+#include <Storages/MergeTree/MergeTreeDataWriter.h>
+#include <Storages/MergeTree/ReplicatedTableStatus.h>
+#include <Storages/MergeTree/MergeTreeDataMergerMutator.h>
+#include <Storages/SharedMergeTree/MergeCoordinator.h>
+#include <Storages/SharedMergeTree/MergeMutateIntention.h>
+#include <Storages/SharedMergeTree/ReduceBlockingPartsTask.h>
+#include <Storages/SharedMergeTree/MergeWorker.h>
+#include <Storages/SharedMergeTree/OutdatedPartsQuorumThread.h>
+#include <Storages/SharedMergeTree/PartsKillerThread.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeInterserverEndpoints.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeMergeSelectingTask.h>
+#include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
+#include <Storages/SharedMergeTree/SharedMergeTreePartsUpdateLeader.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeReplicaSet.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeMutations.h>
+#include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeRestartingThread.h>
+#include <Storages/TableZnodeInfo.h>
+#include <Parsers/SyncReplicaMode.h>
+#include <Common/CurrentMetrics.h>
+#include <Common/EventNotifier.h>
+#include <Common/ZooKeeper/ZooKeeper.h>
+#include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
+
+#include <deque>
+#include <list>
+
+
+namespace DB
+{
+
+/** SharedMergeTree: all replicas share one copy of the data on a disk of type `s3_with_keeper` (the files of the parts are
+  * Keeper nodes of the disk, see MetadataStorageFromKeeper) and one set of parts in Keeper. It is ReplicatedMergeTree without
+  * the replication log: a part is published by one Keeper multi that contains both the file nodes of the part (the disk
+  * transaction) and the records of the table (the `additional_requests` of MetaInKeeperCommitOptions).
+  *
+  * Keeper layout of the table ({table} = zookeeper_path, by default /clickhouse/tables/{uuid}/{shard}):
+  *   metadata, columns                 the structure of the table; the version of `metadata` is the metadata version
+  *   path_on_disk                      the directory of the table on the shared disk
+  *   replicas                          its version is increased every time a replica is activated
+  *   replicas/<r>/{host, flags, metadata_version, mutations_pointer, creator_info}, replicas/<r>/is_active (ephemeral)
+  *   block_numbers/<partition>/block-NNNNNNNNNN   block number locks (ephemeral, data: CommittingBlock)
+  *   parts                             the partitions; parts/<partition>/<part name> is an active part with its attributes
+  *   virtual_parts                     every multi that changes a part record sets it, to notify the other replicas
+  *   deduplication_hashes              unified deduplication hashes of inserts (sync and async), value: the part name
+  *   memo_ids/<bucket>/<memo id>       one per published insert multi, value: the part name; it decides an unknown outcome
+  *   mutations, lightweight_updates, alter_partition_version, outdated_parts, condemned_parts, snapshot_parts,
+  *   parts_update_leaders, merge_coordinator    used by merges, mutations, partition commands and part removal
+  */
+class StorageSharedMergeTree final : public MergeTreeData
+{
+public:
+    using ReplicatedStatus = ReplicatedTableStatus;
+
+    StorageSharedMergeTree(
+        const TableZnodeInfo & zookeeper_info_,
+        LoadingStrictnessLevel mode,
+        const StorageID & table_id_,
+        const String & relative_data_path_,
+        const StorageInMemoryMetadata & metadata_,
+        ContextMutablePtr context_,
+        const String & date_column_name,
+        const MergingParams & merging_params_,
+        std::unique_ptr<MergeTreeSettings> settings_);
+
+    ~StorageSharedMergeTree() override;
+
+    std::string getName() const override { return "Shared" + merging_params.getModeName() + "MergeTree"; }
+
+    /// The shared identifier of the table across replicas (MergeTreeData.h, as StorageReplicatedMergeTree): the UUID that
+    /// names the shared directory (`path_on_disk` = `shared_merge_tree/<uuid>/`); empty until the shared directory is known.
+    String getTableSharedID() const override;
+
+    bool supportsParallelInsert() const override { return true; }
+    bool supportsReplication() const override { return true; }
+    bool supportsDeduplication() const override { return true; }
+    bool isSharedStorage() const override { return true; }
+    bool storesMetadataVersionInPartAttributes() const override { return true; }
+
+    void startup() override;
+    void flushAndPrepareForShutdown() override;
+    void shutdown(bool is_drop) override;
+
+    void read(
+        QueryPlan & query_plan,
+        const Names & column_names,
+        const StorageSnapshotPtr & storage_snapshot,
+        SelectQueryInfo & query_info,
+        ContextPtr context,
+        QueryProcessingStage::Enum processed_stage,
+        size_t max_block_size,
+        size_t num_streams) override;
+
+    SinkToStoragePtr write(const ASTPtr & query, const StorageMetadataPtr & metadata_snapshot, ContextPtr context, bool async_insert) override;
+
+    /// Whole-table column statistics consult the same active parts as totalRows, honoring `select_sequential_consistency`
+    /// (as StorageReplicatedMergeTree).
+    DataPartsVector getActivePartsForColumnDefaultnessStats(ContextPtr query_context) const override;
+
+    void drop() override;
+    void rename(const String & new_path_to_table_data, const StorageID & new_table_id) override;
+
+    void getStatus(ReplicatedStatus & res, bool with_zk_fields = true);
+
+    zkutil::ZooKeeperPtr getZooKeeper() const;
+    zkutil::ZooKeeperPtr getZooKeeperIfTableShutDown() const;
+    /// For the reads that decide an unknown outcome (after the session fence).
+    zkutil::ZooKeeperPtr getZooKeeperAfterFence() const;
+    String getZooKeeperPath() const { return zookeeper_path; }
+    String getReplicaName() const { return replica_name; }
+    bool isTableReadOnly() const { return is_readonly; }
+    bool arePartsLoadedOnce() const { return parts_loaded_once; }
+
+    /// Block number locks: `{table}/block_numbers/<partition_id>/block-`. Creates the partition (block_numbers/<p> and
+    /// parts/<p>) on first use, as StorageReplicatedMergeTree::allocateBlockNumber does. Returns a lock without a number (with the
+    /// conflict path) if one of `deduplication_paths` exists.
+    EphemeralLockInZooKeeper allocateBlockNumber(
+        const String & partition_id,
+        const ZooKeeperWithFaultInjectionPtr & zookeeper,
+        const std::vector<String> & deduplication_paths,
+        const String & lock_data) const;
+
+    /// The block number lock of a patch partition (design 5.9): creates only block_numbers/patch-…, never parts/patch-… — the
+    /// parts directory of a patch partition is created by the publish multi together with Set parts/<orig>, so that a reader
+    /// watching the original partition notices the new patch partition (agy M3.3).
+    EphemeralLockInZooKeeper allocatePatchBlockNumber(
+        const String & patch_partition_id,
+        const ZooKeeperWithFaultInjectionPtr & zookeeper,
+        const std::vector<String> & deduplication_paths,
+        const String & lock_data) const;
+
+    /// Loads the active part `part_name` from the shared tree and adds it to the working set, unless the part (or a part that
+    /// covers it) is there already. `record` is the value of parts/<partition>/<part name>.
+    void loadSharedPart(const String & part_name, const String & record);
+    /// Builds a part object of the shared tree and loads its metadata (not its data). `metadata_cache_updated`: a metadata
+    /// hint or a peer fetch already installed the disk metadata cache of this part (step 11).
+    MutableDataPartPtr loadSharedPartObject(const String & part_name, const String & record, bool metadata_cache_updated = false,
+        const std::map<String, String> * file_content_overrides = nullptr);
+    /// Adds `to_add` (loaded from the shared tree) and makes `to_remove` Outdated, under one lock.
+    void switchSharedParts(MutableDataPartsVector & to_add, const DataPartsVector & to_remove);
+    /// Forgets (in memory only) the Outdated parts older than `old_parts_lifetime`.
+    void forgetOldOutdatedParts();
+
+    ActionLock getActionLock(StorageActionBlockType action_type) override;
+    void onActionLockRemove(StorageActionBlockType action_type) override;
+
+    /// SYSTEM SYNC REPLICA (design 5.13).
+    void syncReplica(SyncReplicaMode mode, const std::unordered_set<String> & source_replicas);
+
+    /// `select_sequential_consistency = 1` (design 5.13): Keeper sync, read the shared water mark, then bring the local view up
+    /// to it (backoffs are the official settings). Throws UNFINISHED when the view cannot catch up; refuses on a readonly replica.
+    void syncForSequentialConsistency(ContextPtr query_context) const;
+    /// Step 11 metadata hint (design 5.4): asks an active peer of this table for the serialized disk metadata cache of the
+    /// part (no Keeper read on the peer), validates the part record instance and source generation, and installs it with the
+    /// monotonic cache rules. Returns whether the hint was loaded (the caller then skips updateCache from Keeper).
+    bool tryLoadMetadataCacheHint(
+        const String & partition_id, const String & part_name, const String & record_value, int64_t record_czxid);
+    /// Step 11 peer fetch (design 5.4): fetches the in-memory metadata and index files of a part from an active replica.
+    /// Full on startup (`..._on_startup`), Coordinated for way B results, Rendezvous otherwise; only the candidate order
+    /// differs, the safety checks are the same (active source with the matching generation, the same local record instance,
+    /// the disk transaction is not involved). Returns whether the part metadata is in the local disk cache now.
+    bool tryFetchPartMetadataFromPeers(
+        const String & partition_id, const String & part_name, const String & record_value, int64_t record_czxid, bool startup,
+        std::map<String, String> & file_content_overrides);
+    /// Reads the max block number of every original partition from Keeper: the query boundary (openai M1).
+    PartitionIdToMaxBlockPtr readMaxBlockNumbersFromKeeper() const;
+    /// The remote wait of design 5.7 (a data change, OPTIMIZE or a partition command with `= 2/3`): first the caller proves the
+    /// shared state is done, then waits until the target replicas applied the given publish points (the zxids of `parts/<p>`
+    /// and the `virtual_parts` mzxid read from Keeper).
+    void waitForReplicasToSeeParts(
+        const std::map<String, int64_t> & partition_targets, int64_t target_view_zxid, UInt64 sync_level, ContextPtr query_context) const;
+    /// SYSTEM RESTART REPLICA (design 5.11.8): partialShutdown + re-activate + a complete update, not detach+attach.
+    void restartReplica(ContextPtr query_context);
+    /// SYSTEM WAIT LOADING PARTS (design 7.1): the base async loader is not the SMT loader; wait for the startup loading of the
+    /// parts updater to finish once, on top of the base wait. Cancellable via `query_context`.
+    void waitLoadingParts(ContextPtr query_context);
+
+    /// Releases a block number lock as the instance (czxid, owner session); if Keeper cannot be asked now, keeps it and
+    /// retries (a live session would keep the lock forever, and partition commands wait for it).
+    void releaseBlockNumberLock(const String & path, int64_t czxid, int64_t owner);
+    /// Returns whether no lock is left to release.
+    bool retryPendingLockReleases();
+    StorageSnapshotPtr getStorageSnapshot(const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) const override;
+    /// Adds a part of an insert that is already in its final directory (in the disk transaction) to the working set.
+    bool addPartUnderFinalName(MutableDataPartPtr & part, Transaction & transaction);
+    /// Loads the part as loadSharedPart() does, reading its record from Keeper; nothing if the part is not active in Keeper.
+    bool loadSharedPartFromKeeper(const String & part_name);
+
+    /// The only disk of the table: its files are Keeper nodes in the same Keeper as the table.
+    DiskPtr getSharedDisk() const;
+    /// Recursively invalidates the disk metadata cache under `path` (a deleted / replaced part, a new structure, a lost
+    /// session; step 11 metadata hints).
+    void invalidateMetadataCache(const String & path, bool recursive) const;
+    /// A CheckStat request that compares only the given fields (-1: not compared).
+    static Coordination::RequestPtr makeCheckStatRequest(const String & path, int32_t version, int64_t czxid, int64_t ephemeral_owner = -1);
+
+    /// The value of parts/<partition>/<part name>: the attributes of the part (design 3.4; the text format is [推断]).
+    struct PartRecord
+    {
+        Int32 metadata_version = 0;
+        /// The intention that locks the part as a source (design 5.5), or empty.
+        String locked_by;
+        /// For the result of a merge: the intention and the commit attempt that published it.
+        String merged_by;
+        String attempt;
+
+        String toString() const;
+        static PartRecord parse(const String & value);
+    };
+
+    /// The local active parts, as StorageMergeTree (server asynchronous metrics call these for every MergeTreeData); the counts
+    /// honor `select_sequential_consistency` as StorageReplicatedMergeTree does (design 5.13, R:6410-6440).
+    std::optional<UInt64> totalRows(ContextPtr query_context) const override;
+    std::optional<UInt64> totalBytes(ContextPtr query_context) const override;
+    std::optional<UInt64> totalBytesUncompressed(const Settings & settings) const override;
+    std::optional<UInt64> totalRowsByPartitionPredicate(const ActionsDAG & filter, ContextPtr query_context) const override;
+
+    /// The "too many parts" counter of inserts: with `shared_merge_tree_use_too_many_parts_count_from_virtual_parts` the count
+    /// comes from the shared set of parts (the virtual parts), not from the local parts (setting text).
+    std::pair<size_t, size_t> getMaxPartsCountAndSizeForPartition() const override;
+
+    /// Merges (design 5.5, way A).
+    bool optimize(
+        const ASTPtr & query,
+        const StorageMetadataPtr & metadata_snapshot,
+        const ASTPtr & partition,
+        bool final,
+        bool deduplicate,
+        const Names & deduplicate_by_columns,
+        bool cleanup,
+        ContextPtr context) override;
+    bool scheduleDataProcessingJob(BackgroundJobsAssignee & assignee) override;
+    /// Whether another merge may be claimed: fewer than getMaxMergeTasks() claimed or executing.
+    bool canClaimMoreMerges() const;
+    /// The merges this replica may hold at once, the same bound for way A and for way B (what a worker reports, and the base of
+    /// `merges_prepare_count = auto`): the merge pool of the server and `max_replicated_merges_in_queue` [推断].
+    size_t getMaxMergeTasks() const;
+    size_t getClaimedAndRunningMerges() const;
+    /// Way B (design 5.5): the election, the coordinator and the worker run if `shared_merge_tree_enable_coordinated_merges`
+    /// or `shared_merge_tree_activate_coordinated_merges_tasks` (the name is official, casa_del_dolor/dolor.py).
+    bool isCoordinatedMergesTasksActivated() const;
+    void enqueueClaimedMerge(ClaimedIntentionPtr claimed, bool front = false);
+    /// Reads an intention of `{table}/parts/<partition>` and its sources (their versions where they are locked by it).
+    std::optional<IntentionState> readIntentionState(const zkutil::ZooKeeperPtr & zookeeper, const String & partition_id, const String & result_name) const;
+    /// Gives an intention up as the instance in `state` (design 5.5, the destructor of MergeMutateIntention): one multi that
+    /// removes it and unlocks its sources; on a conflict it is read again and released only if it is still the same instance
+    /// and version (only the sources changed); on an unknown outcome or a Keeper error it is kept to be released by the merge
+    /// selecting task. Never throws.
+    void releaseIntention(const IntentionState & state) noexcept;
+    void retryPendingIntentionReleases();
+    void registerLiveIntention(const String & id);
+    void unregisterLiveIntention(const String & id);
+    bool isLiveIntention(const String & id) const;
+    Strings getActiveReplicas(const zkutil::ZooKeeperPtr & zookeeper) const;
+
+    /// Removal of parts (design 6). The answer of this replica about a part of `outdated_parts` (design 6.2 item 3): in use
+    /// (local active, pre-active, or outdated and still held or younger than `old_parts_lifetime`; being loaded), not used (the
+    /// view applied here is past the move, and a local outdated object is forgotten now, before the answer), or unknown.
+    OutdatedPartAnswer answerOutdatedPart(const OutdatedPartQuestion & question);
+    /// The main thread of PartsKillerThread and SnapshotCleanerThread (server-wide) calls these for the table: a job per part.
+    SharedMergeTreeServerThread::PartJobs collectCondemnedParts();
+    SharedMergeTreeServerThread::PartJobs collectSnapshotParts();
+    /// The `*InKeeper` metrics are shared by all tables: each table adds the difference to what it reported before.
+    static void updateKeeperMetric(CurrentMetrics::Metric metric, std::atomic<Int64> & reported, Int64 value);
+    std::atomic<Int64> reported_outdated_parts {0};
+    std::atomic<Int64> reported_condemned_parts {0};
+    std::atomic<Int64> reported_broken_condemned_parts {0};
+
+    const String zookeeper_path;
+    const String replica_name;
+    const String replica_path;
+    /// `path_on_disk` of the table (design 5.1): the directory of the shared tree (without the trailing slash), the same for
+    /// all replicas; empty until read. Written by the activation, read by queries: under its mutex.
+    String getSharedPathOnDisk() const;
+
+    MergeTreeDataWriter writer;
+    /// The replicas of the table (design 5.11): every reader of `{table}/replicas` goes through it.
+    mutable SharedMergeTreeReplicaSet replica_set;
+    /// The mutations and the structure versions (design 5.7).
+    mutable SharedMergeTreeMutations mutations;
+    mutable SharedMergeTreePartsUpdater parts_updater;
+    mutable SharedMergeTreePartsUpdateLeader parts_update_leader;
+    AsyncBlockIDsCache<StorageSharedMergeTree> deduplication_hashes_cache;
+    MergeTreeDataMergerMutator merger_mutator;
+    SharedMergeTreeMergeSelectingTask merge_selecting_task;
+    MergeCoordinator merge_coordinator;
+    MergeWorker merge_worker;
+    ReduceBlockingPartsTask reduce_blocking_parts_task;
+    OutdatedPartsQuorumThread outdated_parts_quorum_thread;
+    /// The czxid of `is_active` of this replica: its generation, written into the intentions it claims (design 5.5).
+    std::atomic<int64_t> replica_generation {0};
+
+    /// Not readonly only while the replica is active (`is_active` of our session exists) and has loaded the parts once.
+    std::atomic_bool is_readonly {true};
+    std::atomic_uint32_t readonly_start_time {0};
+    std::atomic<bool> shutdown_prepared_called {false};
+    std::atomic<bool> shutdown_called {false};
+    mutable Poco::Event partial_shutdown_event {false}; /// Poco::Event::EVENT_MANUALRESET
+
+    /// Lightweight update (design 5.9): writes patch parts instead of a heavy mutation. The entry points (UPDATE, ALTER
+    /// UPDATE with alter_update_mode = lightweight) are dispatched by the interpreter (InterpreterAlterQuery.cpp:342-389
+    /// tryRewriteToLightweightUpdate), not by alter().
+    QueryPipeline updateLightweight(const MutationCommands & commands, ContextPtr context) override;
+
+    /// ALTER and mutations (design 5.7).
+    void alter(const AlterCommands & commands, ContextPtr query_context, AlterLockHolder & table_lock_holder) override;
+    void checkAlterIsPossible(const AlterCommands & commands, ContextPtr context) const override;
+    void mutate(const MutationCommands & commands, ContextPtr context) override;
+    CancellationCode killMutation(const String & mutation_id) override;
+    MutationCounters getMutationCounters() const override { return mutations.getCounters(); }
+    std::map<std::string, MutationCommands> getUnfinishedMutationCommands() const override { return mutations.getUnfinishedCommands(); }
+    std::vector<MergeTreeMutationStatus> getMutationsStatus() const override { return mutations.getStatus(); }
+    MutationsSnapshotPtr getMutationsSnapshot(const IMutationsSnapshot::Params & params) const override;
+    /// Whether the part is covered by a drop range (blocking part) of its partition in the current virtual parts (design 5.6):
+    /// a part under a drop range that is not reduced yet must not be merged, claimed or counted as an active part.
+    bool partCoveredByDropRange(const MergeTreePartInfo & part_info) const;
+    CursorPromotersMap buildPromoters() override;
+
+private:
+    friend class SharedMergeTreeRestartingThread;
+    friend class SharedMergeTreePartsUpdater;
+    friend class SharedMergeTreeMergeSelectingTask;
+    friend class SharedMergeTreeMergeMutateTask;
+    friend class MergeCoordinator;
+    friend class MergeWorker;
+    friend class ReduceBlockingPartsTask;
+    friend class OutdatedPartsQuorumThread;
+    friend class SharedMergeTreePartsRemover;
+    friend class SharedMergeTreeMutations;
+    friend class SharedMergeTreeSinkPatch;
+
+    void assertWritableForAlter() const;
+    /// As StorageReplicatedMergeTree::setTableStructure.
+    void setTableStructure(const StorageID & table_id, const ContextPtr & local_context, ColumnsDescription new_columns,
+        const ReplicatedMergeTreeTableMetadata::Diff & metadata_diff, int32_t new_metadata_version);
+    /// The version of `{table}/mutations` and the largest and smallest sequence numbers of its entries (-1: none).
+    int32_t readMutationsVersion(const zkutil::ZooKeeperPtr & zookeeper, Int64 & max_sequence, Int64 & min_sequence) const;
+    struct MutationBlockNumbers
+    {
+        std::map<String, Int64> block_numbers;
+        std::map<String, int64_t> instances;
+        std::optional<EphemeralLockInZooKeeper> single;
+        std::optional<EphemeralLocksInAllPartitions> all;
+        void release();
+    };
+    MutationBlockNumbers allocateMutationBlockNumbers(const MutationCommands & commands, ContextPtr query_context, const zkutil::ZooKeeperPtr & zookeeper) const;
+    /// The block numbers of a lightweight update (Op::Update) in every affected partition, plus the instances (design 5.9).
+    MutationBlockNumbers allocateUpdateBlockNumbers(const MutationCommands & commands, ContextPtr query_context, const zkutil::ZooKeeperPtr & zookeeper) const;
+
+public:
+    /// The in-flight state of one lightweight update (design 5.9): the PatchPartsLock, the Op::Update block numbers of the
+    /// affected partitions, and their instances. Held from the lock to the publish.
+    struct LightweightUpdateHolder
+    {
+        zkutil::ZooKeeperPtr zookeeper;
+        zkutil::EphemeralNodeHolderPtr lock;   /// PatchPartsLock (sync/auto), or null (async).
+        std::map<String, Int64> block_numbers; /// Original partition id -> the Op::Update data version.
+        std::map<String, int64_t> instances;   /// Original partition id -> the czxid of block_numbers/<p>.
+        std::map<String, int64_t> orig_parts_czxids; /// Original partition id -> the czxid of parts/<p>.
+        std::optional<EphemeralLockInZooKeeper> single;
+        std::optional<EphemeralLocksInAllPartitions> all;
+        /// The versions the calculation was made against (design 5.9): the publish multi checks them, so a concurrent
+        /// partition command or ALTER makes the publish fail.
+        int32_t alter_partition_version = 0;
+        int32_t metadata_version = 0;
+        /// Bounded re-computes after a version conflict at the publish (design 5.9).
+        size_t version_retries = 0;
+        void reset();
+    };
+    /// The block numbers taken by this update are moved into the publish multi; mark them released so the destructor does not
+    /// delete them again.
+    void markUpdateBlockNumbersUnlocked(LightweightUpdateHolder & holder) const;
+    /// Re-runs one lightweight update after a version conflict at the publish (design 5.9): syncs the affected partitions,
+    /// re-checks the sources, re-allocates the block numbers and re-computes + publishes. Returns false if a source is gone.
+    bool retryLightweightUpdateOnce(
+        const MutationCommands & commands, const ContextPtr & context, LightweightUpdateHolder & holder);
+    /// The patch parts referenced by an active merge intention (design 5.9, as ReplicatedMergeTreeQueue::isDropOfPatchPartBlocked):
+    /// a merge that applies them may still read them, so the patch-patch merge, the unused-patch cleanup and the drop-range
+    /// reduction must not remove them.
+    std::set<String> patchesReferencedByActiveMerges() const;
+    /// The highest alter_partition_version this replica's local parts view is known to have applied (design 5.9): a lightweight
+    /// update only takes its snapshot once its view contains this version; reset by the restarting thread on a new session.
+    mutable std::atomic<Int32> applied_alter_partition_version {0};
+
+private:
+    struct EntryCreateOutcome
+    {
+        bool created = false;
+        String znode_name;
+    };
+    /// After an unknown outcome of the multi that creates a mutation entry; throws UNKNOWN_STATUS_OF_TRANSACTION if it
+    /// cannot be decided.
+    EntryCreateOutcome decideEntryCreated(const String & operation_id, int32_t mutations_version_before, Int64 max_sequence_before) const;
+    void waitForReplicasMetadataVersion(Int32 version, bool only_active, ContextPtr query_context);
+
+    /// All interserver endpoints of the table in one container (agy D1, step 11): register before the replica is activated,
+    /// remove and drain on shutdown. The endpoints and their formats are [推断].
+    void registerOutdatedPartsEndpoint();
+    void unregisterOutdatedPartsEndpoint();
+    void registerMergeCoordinatorEndpoint();
+    void unregisterMergeCoordinatorEndpoint();
+    void registerWaitForPartsEndpoint();
+    void unregisterWaitForPartsEndpoint();
+    void registerPartsUpdateLeaderEndpoint();
+    void unregisterPartsUpdateLeaderEndpoint();
+    void registerMetadataCacheHintEndpoint();
+    void unregisterMetadataCacheHintEndpoint();
+    void registerDataPartsFetchEndpoint();
+    void unregisterDataPartsFetchEndpoint();
+    void registerInterserverEndpoint(const String & endpoint_id, InterserverIOEndpointPtr endpoint);
+    InterserverIOEndpointPtr removeInterserverEndpoint(const String & endpoint_id);
+    void unregisterAllInterserverEndpoints();
+    void blockAllInterserverEndpoints();
+    std::mutex interserver_endpoints_mutex;
+    std::map<String, InterserverIOEndpointPtr> interserver_endpoints;
+    std::atomic<bool> registered_in_server_threads {false};
+    /// The table directory registered on the Keeper disk for the format of new parts (blobs.list, design 4.7).
+    String blobs_list_registered_path;
+    void registerBlobsListTable();
+    void unregisterBlobsListTable();
+
+    mutable std::mutex claimed_merges_mutex;
+    std::deque<ClaimedIntentionPtr> claimed_merges;
+    std::atomic<size_t> running_merges {0};
+    std::mutex pending_intention_releases_mutex;
+    std::vector<IntentionState> pending_intention_releases;
+    /// The intentions that an object of this process holds (claimed, taken over, queued or executing).
+    mutable std::mutex live_intentions_mutex;
+    std::unordered_map<String, size_t> live_intentions;   /// Id -> number of holders.
+
+    void setZooKeeper();
+    zkutil::ZooKeeperPtr tryGetZooKeeper() const;
+
+    /// CREATE: creates the table nodes (if they are not there) and this replica. Returns the directory of the table.
+    String createTableAndReplicaIfNotExist(const StorageMetadataPtr & metadata_snapshot);
+    /// ATTACH and every activation: reads this replica and the table from Keeper and checks that the replica was created for
+    /// this table, the table is the same instance, and the structure is the one in Keeper. Returns `path_on_disk`.
+    String loadReplicaFromKeeper(const zkutil::ZooKeeperPtr & zookeeper);
+    /// The shared directory of the table, once `path_on_disk` is known: the table touches no other directory of the disk.
+    void initializeSharedDirectory(const String & path_on_disk, bool table_is_visible);
+    /// Reads `path_on_disk` (and the instance of the table) and refuses a layout that is not ours (the v1 layout has `manifests` or no `path_on_disk`).
+    String readPathOnDisk(const zkutil::ZooKeeperPtr & zookeeper);
+    /// Compares the local structure with `{table}/metadata` and `{table}/columns`; returns the version of `metadata`.
+    Int32 checkTableStructure(const zkutil::ZooKeeperPtr & zookeeper, const StorageMetadataPtr & metadata_snapshot, bool strict) const;
+    void createReplica(const zkutil::ZooKeeperPtr & zookeeper, const StorageMetadataPtr & metadata_snapshot);
+    bool tryReleaseBlockNumberLock(const String & path, int64_t czxid, int64_t owner);
+    /// As StorageReplicatedMergeTree::dropReplica: removes this replica; if it was the last one, takes `dropped/lock` and
+    /// removes the table. Returns whether the table was removed.
+    bool dropReplica(const zkutil::ZooKeeperPtr & zookeeper, const String & expected_path_on_disk);
+    /// As StorageReplicatedMergeTree::removeTableNodesFromZooKeeper, plus the shared directory named by `path_on_disk` (checked
+    /// against `expected_path_on_disk` if it is given). Returns whether the table was removed completely.
+    bool removeTableNodesFromZooKeeper(
+        const zkutil::ZooKeeperPtr & zookeeper, const zkutil::EphemeralNodeHolderPtr & metadata_drop_lock, const String & expected_path_on_disk);
+
+    void partialShutdown();
+
+    /// SYSTEM STOP/START REDUCE BLOCKING PARTS (ActionLocks::ReduceBlockingParts).
+    ActionBlocker reduce_blocking_parts_blocker;
+
+    void truncate(const ASTPtr & query, const StorageMetadataPtr & metadata_snapshot, ContextPtr context, TableExclusiveLockHolder & table_holder) override;
+    void dropPartNoWaitNoThrow(const String & part_name) override;
+    void dropPart(const String & part_name, bool detach, ContextPtr context) override;
+    void dropPartition(const ASTPtr & partition, bool detach, ContextPtr context) override;
+    PartitionCommandsResultInfo attachPartition(const PartitionCommand & command, const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) override;
+    void replacePartitionFrom(const StoragePtr & source_table, const ASTPtr & partition, bool replace, ContextPtr context) override;
+    void movePartitionToTable(const StoragePtr & dest_table, const ASTPtr & partition, ContextPtr context) override;
+    void forgetPartition(const ASTPtr & partition, ContextPtr context) override;
+    void dropPartitionById(const String & partition_id, bool detach);
+    void replacePartitionFromById(
+        StorageSharedMergeTree & source, const String & partition_id, bool replace, const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context);
+    void syncPartsAfterPartitionCommand(bool cross_table_command, const String & partition_id);
+    bool partIsAssignedToBackgroundOperation(const DataPartPtr & part) const override;
+    void attachRestoredParts(MutableDataPartsVector && parts, const std::optional<ZooKeeperRetriesInfo> & zookeeper_retries_info) override;
+    void startBackgroundMovesIfNeeded() override {}
+    std::unique_ptr<MergeTreeSettings> getDefaultSettings() const override;
+
+    const TableZnodeInfo zookeeper_info;
+
+    mutable std::mutex current_zookeeper_mutex;
+    mutable zkutil::ZooKeeperPtr current_zookeeper TSA_GUARDED_BY(current_zookeeper_mutex);
+    /// The generation of the pooled session this table is bound to (0 when the pool is not used).
+    mutable std::mutex pooled_session_mutex;
+    mutable UInt64 pooled_zookeeper_generation TSA_GUARDED_BY(pooled_session_mutex) = 0;
+
+    /// `is_active` of this replica, owned by the session in `current_zookeeper`.
+    zkutil::EphemeralNodeHolderPtr replica_is_active_node;
+    bool is_readonly_metric_set = false;
+
+    /// Whether this replica is in Keeper: unknown until Keeper answered (as StorageReplicatedMergeTree).
+    std::optional<bool> has_metadata_in_zookeeper;
+    /// The czxids of the root of the table and of this replica in Keeper: the instances this replica works with.
+    int64_t table_czxid = 0;
+    int64_t replica_czxid = 0;
+    /// The first full load of the parts finished: reads are allowed from then on.
+    std::atomic<bool> parts_loaded_once {false};
+
+    struct LockToRelease
+    {
+        String path;
+        int64_t czxid;
+        int64_t owner;
+    };
+    std::mutex pending_lock_releases_mutex;
+    std::list<LockToRelease> pending_lock_releases;
+
+    String date_column_name_for_initialization;
+    std::mutex shared_directory_mutex;
+    bool shared_directory_initialized = false;
+    mutable std::mutex shared_path_on_disk_mutex;
+    String shared_path_on_disk;
+    void setSharedPathOnDisk(const String & path_on_disk);
+
+    SharedMergeTreeRestartingThread restarting_thread;
+    Poco::Event startup_event;
+    std::mutex flush_and_shutdown_mutex;
+    EventNotifier::HandlerPtr session_expired_callback_handler;
+};
+
+}

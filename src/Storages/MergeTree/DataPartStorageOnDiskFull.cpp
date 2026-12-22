@@ -258,4 +258,36 @@ void DataPartStorageOnDiskFull::commitTransaction()
     transaction.reset();
 }
 
+
+#if CLICKHOUSE_CLOUD
+/// As commitTransaction() of this class and the same members of DataPartStorageOnDiskPacked.
+TransactionCommitOutcomeVariant DataPartStorageOnDiskFull::tryCommitTransaction(const TransactionCommitOptionsVariant & options)
+{
+    if (!transaction)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "There is no uncommitted transaction");
+
+    if (has_shared_transaction)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot commit shared transaction");
+
+    auto result = transaction->tryCommit(options);
+
+    if (!mayRetryCommit(options, result))
+        transaction.reset();
+
+    return result;
+}
+
+void DataPartStorageOnDiskFull::undoTransaction()
+{
+    if (!transaction)
+        return;
+
+    if (has_shared_transaction)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot undo shared transaction");
+
+    transaction->undo();
+    transaction.reset();
+}
+#endif
+
 }

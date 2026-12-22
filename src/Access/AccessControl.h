@@ -8,6 +8,7 @@
 #include <Common/SettingsChanges.h>
 #include <base/scope_guard.h>
 #include <boost/container/flat_set.hpp>
+#include "config.h"
 
 
 namespace Poco
@@ -41,6 +42,9 @@ struct EnabledRolesInfo;
 class RoleCache;
 class EnabledRowPolicies;
 class RowPolicyCache;
+#if CLICKHOUSE_CLOUD
+class EnabledMaskingPolicies;
+#endif
 class EnabledQuota;
 class QuotaCache;
 struct QuotaUsage;
@@ -236,6 +240,12 @@ public:
         const boost::container::flat_set<UUID> & enabled_roles) const;
 
     std::shared_ptr<const EnabledRowPolicies> tryGetDefaultRowPolicies(const UUID & user_id) const;
+
+#if CLICKHOUSE_CLOUD
+    std::shared_ptr<const EnabledMaskingPolicies> getEnabledMaskingPolicies(
+        const UUID & user_id,
+        const boost::container::flat_set<UUID> & enabled_roles) const;
+#endif
 
     std::shared_ptr<const EnabledQuota> getEnabledQuota(
         const UUID & user_id,

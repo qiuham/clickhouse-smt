@@ -23,6 +23,9 @@ using UserPtr = std::shared_ptr<const User>;
 struct EnabledRolesInfo;
 class EnabledRoles;
 class EnabledRowPolicies;
+#if CLICKHOUSE_CLOUD
+class EnabledMaskingPolicies;
+#endif
 class EnabledQuota;
 class EnabledSettings;
 struct QuotaUsage;

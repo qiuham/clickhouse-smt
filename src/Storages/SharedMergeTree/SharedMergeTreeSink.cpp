@@ -1,0 +1,1072 @@
+#include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
+
+#include <Storages/StorageSharedMergeTree.h>
+#include <Storages/MergeTree/MergeTreeCommittingBlock.h>
+#include <Storages/MutationCommands.h>
+#include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Interpreters/Context.h>
+#include <Interpreters/PartLog.h>
+#include <Interpreters/ProcessList.h>
+#include <Interpreters/ExpressionActions.h>
+#include <Interpreters/addMissingDefaults.h>
+#include <Interpreters/castColumn.h>
+#include <Core/Settings.h>
+#include <Disks/DiskCommitTransactionOptions.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
+#include <Common/ElapsedTimeProfileEventIncrement.h>
+#include <Common/FailPoint.h>
+#include <Common/ProfileEventsScope.h>
+#include <Common/ZooKeeper/KeeperException.h>
+#include <Common/ZooKeeper/ZooKeeperRetries.h>
+#include <Common/logger_useful.h>
+#include <base/sleep.h>
+
+#include <fmt/ranges.h>
+
+
+namespace ProfileEvents
+{
+    extern const Event DuplicatedInsertedBlocks;
+    extern const Event SelfDuplicatedAsyncInserts;
+    extern const Event DuplicatedAsyncInserts;
+    extern const Event DuplicationElapsedMicroseconds;
+}
+
+namespace DB
+{
+
+namespace Setting
+{
+    extern const SettingsBool async_insert_use_deduplication_cache;
+    extern const SettingsFloat insert_keeper_fault_injection_probability;
+    extern const SettingsUInt64 insert_keeper_fault_injection_seed;
+    extern const SettingsUInt64 insert_keeper_max_retries;
+    extern const SettingsUInt64 insert_keeper_retry_initial_backoff_ms;
+    extern const SettingsUInt64 insert_keeper_retry_max_backoff_ms;
+}
+
+namespace MergeTreeSetting
+{
+    extern const MergeTreeSettingsUInt64 replicated_deduplication_window;
+}
+
+namespace FailPoints
+{
+    extern const char smt_commit_exception_before_op[];
+    extern const char smt_commit_write_zk_fail_before_op[];
+    extern const char smt_commit_write_zk_fail_after_op[];
+    extern const char smt_throw_keeper_exception_after_successful_insert[];
+    extern const char smt_insert_retry_timeout[];
+    extern const char smt_sleep_after_hardware_in_insert[];
+    extern const char smt_add_part_sleep_after_add_before_commit[];
+    extern const char smt_dedup_conflict_part_name_missing[];
+}
+
+namespace ErrorCodes
+{
+    extern const int DIRECTORY_ALREADY_EXISTS;
+    extern const int FAULT_INJECTED;
+    extern const int TIMEOUT_EXCEEDED;
+    extern const int INCOMPATIBLE_COLUMNS;
+    extern const int INSERT_WAS_DEDUPLICATED;
+    extern const int LOGICAL_ERROR;
+    extern const int QUERY_WAS_CANCELLED;
+    extern const int TABLE_IS_READ_ONLY;
+    extern const int UNEXPECTED_ZOOKEEPER_ERROR;
+    extern const int UNKNOWN_STATUS_OF_INSERT;
+}
+
+namespace
+{
+
+constexpr auto MEMO_BUCKET_OPEN = "open";
+constexpr time_t MEMO_BUCKET_SECONDS = 60;
+
+/// Where the publish of one part is. The states only move forward within one attempt; `Committed` is final: after it the
+/// part is never sent again and its objects are never removed.
+enum class PublishState : uint8_t
+{
+    /// Nothing was sent, or what was sent surely failed.
+    NotSent,
+    /// A commit multi may have been sent and its outcome is not known: decided by the memo id.
+    MaybeSent,
+    /// The memo id (or the success of the multi) proves the part is in the shared set of parts.
+    Committed,
+};
+
+/// One part through all its attempts.
+struct CommitState
+{
+    /// The memo id M of this publish and its bucket B (design 5.3): M is chosen once, B before the first send.
+    String memo_id;
+    String bucket_path;
+    Coordination::Stat bucket_stat;
+
+    /// The block number lock of the current attempt: its path, the czxid of its node and the session that owns it. It is
+    /// released only as this instance (design 5.3, "块号锁怎么收尾").
+    std::optional<EphemeralLockInZooKeeper> lock;
+    String lock_path;
+    int64_t lock_czxid = -1;
+    int64_t lock_owner = -1;
+    /// The part is under its final name in the disk transaction and PreActive in the working set: the attempt can be sent
+    /// again as it is (for example, with another memo bucket).
+    bool prepared = false;
+    /// The part needs another block number, but its disk transaction already moved it to the old name: it is written
+    /// again (the old objects are removed, they were proved not committed), so that no rename is ever replayed over a
+    /// name that may exist by now.
+    bool need_rewrite = false;
+    /// The multi failed on the structure version: the part is written again with the current structure (design 5.7).
+    bool structure_changed = false;
+
+    PublishState publish = PublishState::NotSent;
+    /// The czxid of `{table}/parts/<partition>` when the part was prepared.
+    int64_t partition_czxid = 0;
+
+    std::vector<DeduplicationHash> conflicts;
+};
+
+}
+
+SharedMergeTreeSink::SharedMergeTreeSink(
+    bool async_insert_,
+    StorageSharedMergeTree & storage_,
+    const StorageMetadataPtr & metadata_snapshot_,
+    size_t max_parts_per_block_,
+    ContextPtr context_)
+    : SinkToStorage(std::make_shared<const Block>(metadata_snapshot_->getSampleBlock()))
+    , storage(storage_)
+    , metadata_snapshot(metadata_snapshot_)
+    , max_parts_per_block(max_parts_per_block_)
+    , context(context_)
+    , is_async_insert(async_insert_)
+    , deduplicate((*storage.getSettings())[MergeTreeSetting::replicated_deduplication_window] != 0)
+    , log(getLogger(storage.getLogName() + " (Shared OutputStream)"))
+{
+    /// As in ReplicatedMergeTreeSink: "too many parts" is evaluated on the query thread before any sink of the insert runs,
+    /// and thrown from onStart().
+    try
+    {
+        storage.delayInsertOrThrowIfNeeded(nullptr, context, /*allow_throw=*/ true, /*allow_delay=*/ false);
+    }
+    catch (...)
+    {
+        too_many_parts_exception = std::current_exception();
+    }
+}
+
+SharedMergeTreeSink::~SharedMergeTreeSink()
+{
+    for (auto & part : parts_to_commit)
+    {
+        try
+        {
+            /// cancel() drops the part from the temporary part; keep it to remove the objects of a part that was never sent.
+            /// A part that went to commitPart() was handled there (removed, kept as unknown, or committed).
+            auto data_part = part.temp_part->part;
+            part.temp_part->cancel();
+            if (data_part && !part.sent)
+                data_part->getDataPartStorage().undoTransaction();
+        }
+        catch (...)
+        {
+            tryLogCurrentException(log);
+        }
+    }
+}
+
+MergeTreeTemporaryPartPtr SharedMergeTreeSink::writePart(const BlockWithPartition & part_input, const StorageMetadataPtr & part_metadata) const
+{
+    BlockWithPartition block_to_write = part_input;
+    block_to_write.block = std::make_shared<Block>(*part_input.block);
+    return storage.writer.writeTempPart(block_to_write, part_metadata, context);
+}
+
+void SharedMergeTreeSink::convertToCurrentStructure(PartToCommit & partition, const ZooKeeperWithFaultInjectionPtr & zookeeper)
+{
+    const Int32 old_version = partition.metadata->getMetadataVersion();
+    /// One round of the updater applies the new structure here (as far as ReplicatedMergeTreeAltersSequence allows); while
+    /// it cannot (the data part of an older ALTER is not done everywhere yet) the insert waits a little, bounded by the
+    /// retries of the caller.
+    StorageMetadataPtr current;
+    for (size_t attempt = 0;; ++attempt)
+    {
+        storage.mutations.update(zookeeper->getKeeper(), {});
+        storage.mutations.applyStructure(zookeeper->getKeeper());
+        auto current_handle = storage.getInMemoryMetadataPtr(context, false);
+        current = current_handle;
+        if (current->getMetadataVersion() != old_version)
+            break;
+        /// Bounded by the timeout of the query (and by the table shutdown): ALTERs are rare.
+        if (auto process_list_element = context->getProcessListElement())
+            process_list_element->checkTimeLimit();
+        if (storage.shutdown_called || attempt >= 6000)
+            throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "The structure of table {} changed during the insert and was not applied here in time",
+                storage.getStorageID().getNameForLogs());
+        sleepForMilliseconds(100);
+    }
+
+    /// The ALTERs between the two versions, in the order of their versions (design 5.7 item 6): DROP and RENAME first, so a
+    /// dropped column is not kept and a rename does not collide with a dropped column of the same name; then the retained
+    /// columns are cast to the current types; then the new columns are added from their defaults (a default may reference a
+    /// column whose type was just changed).
+    Block block = *partition.block_with_partition.block;
+    const auto commands = storage.mutations.getAlterCommands(old_version, current->getMetadataVersion());
+    for (const auto & command : commands)
+    {
+        if (command.type == MutationCommand::DROP_COLUMN && !command.clear && block.has(command.column_name))
+            block.erase(command.column_name);
+        else if (command.type == MutationCommand::RENAME_COLUMN && block.has(command.column_name) && !block.has(command.rename_to))
+        {
+            auto column = block.getByName(command.column_name);
+            block.erase(command.column_name);
+            column.name = command.rename_to;
+            block.insert(std::move(column));
+        }
+    }
+
+    const auto required = current->getColumns().getAllPhysical();
+    /// Every column of the old structure is either kept (in `required`) or was dropped or renamed above; one that is none of
+    /// them means an ALTER entry of the interval is gone already (truncated) and the conversion cannot be done here.
+    for (const auto & column : block)
+        if (!required.contains(column.name))
+            throw Exception(ErrorCodes::INCOMPATIBLE_COLUMNS,
+                "Cannot convert a part of table {} written with structure version {} to version {}: column {} was changed by an ALTER that is not available any more; retry the insert",
+                storage.getStorageID().getNameForLogs(), old_version, current->getMetadataVersion(), column.name);
+
+    Block retained;
+    for (const auto & column : block)
+        retained.insert(column);
+    /// The retained columns, cast to the current types.
+    Block casted;
+    for (const auto & [name, type] : required)
+    {
+        if (!retained.has(name))
+            continue;
+        auto column = retained.getByName(name);
+        if (!column.type->equals(*type))
+        {
+            column.column = castColumn(column, type);
+            column.type = type;
+        }
+        casted.insert(std::move(column));
+    }
+    /// The new columns from their defaults (as an INSERT without them).
+    auto missing_dag = addMissingDefaults(casted.cloneEmpty(), required, current->getColumns(), context);
+    ExpressionActions(std::move(missing_dag)).execute(casted);
+    LOG_INFO(log, "The structure of the table changed ({} -> {}): the part of partition {} is written again",
+        old_version, current->getMetadataVersion(), partition.block_with_partition.partition_id);
+    partition.block_with_partition.block = std::make_shared<Block>(std::move(casted));
+    partition.metadata = current;
+}
+
+ZooKeeperWithFaultInjectionPtr SharedMergeTreeSink::createKeeper(const String & name) const
+{
+    const auto & settings = context->getSettingsRef();
+    return ZooKeeperWithFaultInjection::createInstance(
+        static_cast<double>(settings[Setting::insert_keeper_fault_injection_probability]),
+        settings[Setting::insert_keeper_fault_injection_seed],
+        storage.getZooKeeper(),
+        name,
+        log);
+}
+
+void SharedMergeTreeSink::onStart()
+{
+    if (too_many_parts_exception)
+        std::rethrow_exception(too_many_parts_exception);
+
+    storage.delayInsertOrThrowIfNeeded(&storage.partial_shutdown_event, context, /*allow_throw=*/ false);
+}
+
+void SharedMergeTreeSink::onFinish()
+{
+    if (isCancelled() || parts_to_commit.empty())
+        return;
+
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSink::onFinish");
+    commitParts(createKeeper("SharedMergeTreeSink::onFinish"));
+}
+
+void SharedMergeTreeSink::consume(Chunk & chunk)
+{
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSink::consume");
+    if (num_blocks_processed > 0)
+        storage.delayInsertOrThrowIfNeeded(&storage.partial_shutdown_event, context, false);
+
+    auto block = getHeader().cloneWithColumns(chunk.getColumns());
+    auto deduplication_info = chunk.getChunkInfos().getSafe<DeduplicationInfo>();
+
+    IColumn::Selector partition_selector;
+    BlocksWithPartition part_blocks = MergeTreeDataWriter::splitBlockIntoParts(
+        std::move(block), max_parts_per_block, metadata_snapshot, context, &partition_selector);
+
+    if (deduplication_info && deduplicate && !deduplication_info->isDisabled())
+    {
+        if (auto process_list_element = context->getProcessListElement())
+            process_list_element->checkTimeLimit();
+
+        ProfileEventTimeIncrement<Microseconds> duplication_elapsed(ProfileEvents::DuplicationElapsedMicroseconds);
+        deduplication_info->prewarmDataHashes();
+    }
+
+    for (size_t part_index = 0; part_index < part_blocks.size(); ++part_index)
+    {
+        auto & current_block = part_blocks[part_index];
+
+        Stopwatch watch;
+        ProfileEvents::Counters part_counters;
+        auto profile_events_scope = std::make_unique<ProfileEventsScope>(&part_counters);
+
+        auto current_deduplication_info = deduplication_info->filterToPartition(partition_selector, part_index, deduplicate);
+        {
+            ProfileEventTimeIncrement<Microseconds> duplication_elapsed(ProfileEvents::DuplicationElapsedMicroseconds);
+            auto result = current_deduplication_info->deduplicateSelf(deduplicate, current_block.partition_id, context);
+            if (result.removed_rows > 0)
+            {
+                ProfileEvents::increment(ProfileEvents::SelfDuplicatedAsyncInserts, result.removed_tokens);
+                current_block.block = result.filtered_block;
+                current_deduplication_info = result.deduplication_info;
+            }
+        }
+
+        /// `current_block` stays the input of the part: the writer consumes what it is given (it moves the partition value
+        /// and may merge the block in place), and a part may have to be written again (design 5.3, another block number).
+        auto temp_part = writePart(current_block, metadata_snapshot);
+        if (!temp_part->part)
+            continue;
+
+        profile_events_scope.reset();
+        parts_to_commit.push_back(
+        {
+            .block_with_partition = std::move(current_block),
+            .metadata = metadata_snapshot,
+            .deduplication_info = std::move(current_deduplication_info),
+            .temp_part = std::move(temp_part),
+            .elapsed_ns = watch.elapsed(),
+            .part_counters = std::move(part_counters),
+        });
+    }
+
+    if (!parts_to_commit.empty())
+        commitParts(createKeeper("SharedMergeTreeSink::consume"));
+    ++num_blocks_processed;
+}
+
+void SharedMergeTreeSink::commitParts(const ZooKeeperWithFaultInjectionPtr & zookeeper)
+{
+    const size_t max_rewrites = context->getSettingsRef()[Setting::insert_keeper_max_retries];
+
+    for (auto & partition : parts_to_commit)
+    {
+        ExecutionStatus status;
+        std::vector<String> block_ids_for_log;
+        {
+            Stopwatch watch;
+            SCOPE_EXIT({ partition.elapsed_ns += watch.elapsed(); });
+            auto profile_events_scope = std::make_unique<ProfileEventsScope>(&partition.part_counters);
+
+            size_t rewrites = 0;
+            while (true)
+            {
+                partition.temp_part->finalize();
+                const auto & partition_id = partition.block_with_partition.partition_id;
+                auto deduplication_hashes = partition.deduplication_info->getDeduplicationHashes(partition_id, deduplicate);
+
+                /// From here commitPart() decides about the objects of the part (removes, keeps or publishes them).
+                partition.sent = true;
+                auto result = commitPart(zookeeper, partition.temp_part->part, deduplication_hashes);
+
+                if (result.outcome == CommitOutcome::Committed)
+                {
+                    block_ids_for_log = getDeduplicationBlockIds(deduplication_hashes);
+                    /// Only the object that is in the working set (it was renamed and committed here) has caches to warm.
+                    if (result.local_part_committed)
+                        partition.temp_part->prewarmCaches();
+                    break;
+                }
+
+                if (result.outcome == CommitOutcome::Rewrite || result.outcome == CommitOutcome::StructureChanged)
+                {
+                    if (++rewrites > max_rewrites)
+                        throw Exception(ErrorCodes::UNEXPECTED_ZOOKEEPER_ERROR,
+                            "Cannot commit a part of partition {} after {} attempts (new block numbers or structure changes)",
+                            partition_id, rewrites - 1);
+                    if (result.outcome == CommitOutcome::StructureChanged)
+                        convertToCurrentStructure(partition, zookeeper);
+                    partition.temp_part = writePart(partition.block_with_partition, partition.metadata);
+                    partition.sent = false;
+                    if (!partition.temp_part->part)
+                        break;
+                    continue;
+                }
+
+                /// Duplicates: the part was not published and its objects are removed.
+                storage.deduplication_hashes_cache.triggerCacheUpdate();
+                auto conflicts = std::move(result.conflicts);
+                {
+                    ProfileEventTimeIncrement<Microseconds> duplication_elapsed(ProfileEvents::DuplicationElapsedMicroseconds);
+                    LOG_DEBUG(log, "Found duplicate block IDs: {}", fmt::join(getDeduplicationBlockIds(conflicts), ", "));
+
+                    /// Only the conflicting tokens go: a batch of async inserts [seen A, new B] keeps B (ReplicatedMergeTreeSink.cpp).
+                    auto filtered = partition.deduplication_info->deduplicateBlock(getDeduplicationBlockIds(conflicts), partition_id, context);
+                    if (is_async_insert)
+                        ProfileEvents::increment(ProfileEvents::DuplicatedAsyncInserts, filtered.removed_tokens);
+                    else
+                        ProfileEvents::increment(ProfileEvents::DuplicatedInsertedBlocks, filtered.removed_tokens);
+
+                    partition.block_with_partition.block = filtered.filtered_block;
+                    partition.deduplication_info = std::move(filtered.deduplication_info);
+                }
+
+                if (partition.block_with_partition.block->rows() == 0)
+                {
+                    for (const auto & hash : conflicts)
+                        LOG_INFO(log, "Block with ID {} already exists as part {}; ignoring it.",
+                            hash.getBlockId(), hash.hasConflictPartName() ? hash.getConflictPartName() : "(unknown)");
+                    block_ids_for_log = getDeduplicationBlockIds(conflicts);
+                    status = ExecutionStatus(ErrorCodes::INSERT_WAS_DEDUPLICATED, "The part was deduplicated");
+                    break;
+                }
+
+                partition.temp_part = writePart(partition.block_with_partition, partition.metadata);
+                partition.sent = false;
+                if (!partition.temp_part->part)
+                    break;
+            }
+        }
+
+        if (!partition.temp_part->part)
+            continue;
+
+        auto counters_snapshot = std::make_shared<ProfileEvents::Counters::Snapshot>(partition.part_counters.getPartiallyAtomicSnapshot());
+        PartLog::addNewPart(
+            storage.getContext(),
+            PartLog::PartLogEntry(partition.temp_part->part, partition.elapsed_ns, counters_snapshot),
+            block_ids_for_log,
+            status);
+    }
+
+    parts_to_commit.clear();
+}
+
+std::vector<DeduplicationHash> SharedMergeTreeSink::resolveConflicts(
+    const ZooKeeperWithFaultInjectionPtr & zookeeper,
+    const String & partition_id,
+    std::vector<DeduplicationHash> conflicts,
+    bool from_cache) const
+{
+    auto paths = getDeduplicationPaths(storage.zookeeper_path, conflicts);
+    auto responses = zookeeper->tryGet(paths);
+
+    Coordination::Stat partition_stat;
+    bool partition_exists = zookeeper->exists(fs::path(storage.zookeeper_path) / "block_numbers" / partition_id, &partition_stat);
+
+    std::vector<DeduplicationHash> result;
+    for (size_t i = 0; i < conflicts.size(); ++i)
+    {
+        auto & hash = conflicts[i];
+        Coordination::Error error = responses[i].error;
+        String part_name = responses[i].data;
+        Coordination::Stat stat = responses[i].stat;
+
+        if (error != Coordination::Error::ZOK && error != Coordination::Error::ZNONODE)
+            throw zkutil::KeeperException::fromPath(error, paths[i]);
+
+        if (from_cache)
+        {
+            /// The cache is a snapshot, not a proof: only a hash that is in Keeper now is a duplicate, and only in an existing
+            /// partition (without it, the hash is of an older instance: the real allocation decides).
+            if (error == Coordination::Error::ZNONODE || !partition_exists)
+                continue;
+        }
+        else
+        {
+            bool simulate_missing_node = false;
+            fiu_do_on(FailPoints::smt_dedup_conflict_part_name_missing, { simulate_missing_node = true; });
+
+            /// Keeper reported this hash: it stays a duplicate even if it went away since; its part is unknown then
+            /// (design 5.3, as ReplicatedMergeTreeSink and 04327_replicated_dedup_conflict_part_name_missing).
+            if (simulate_missing_node)
+            {
+                result.push_back(hash);
+                continue;
+            }
+            if (error == Coordination::Error::ZNONODE && !zookeeper->tryGet(paths[i], part_name, &stat))
+            {
+                result.push_back(hash);
+                continue;
+            }
+        }
+
+        if (partition_exists && stat.czxid < partition_stat.czxid)
+        {
+            /// Left by an older instance of the partition (design 5.3, 5.12): remove exactly this instance of the node.
+            LOG_INFO(log, "Removing deduplication hash {} of an older instance of partition {}", hash.getBlockId(), partition_id);
+            Coordination::Responses remove_responses;
+            zookeeper->tryMulti(
+                {StorageSharedMergeTree::makeCheckStatRequest(paths[i], stat.version, stat.czxid),
+                 zkutil::makeRemoveRequest(paths[i], stat.version)},
+                remove_responses);
+            continue;
+        }
+
+        /// The part of the hash is covered by a drop range that is not reduced yet (design 5.6 item 4, step 4 S3): it is
+        /// dropped, the same data may be inserted again; exactly this instance of the hash is removed.
+        if (auto info = MergeTreePartInfo::tryParsePartName(part_name, storage.format_version); info && storage.partCoveredByDropRange(*info))
+        {
+            LOG_INFO(log, "Removing deduplication hash {} of part {} under a drop range", hash.getBlockId(), part_name);
+            Coordination::Responses remove_responses;
+            zookeeper->tryMulti(
+                {StorageSharedMergeTree::makeCheckStatRequest(paths[i], stat.version, stat.czxid),
+                 zkutil::makeRemoveRequest(paths[i], stat.version)},
+                remove_responses);
+            continue;
+        }
+
+        hash.setConflictPartName(part_name);
+        result.push_back(hash);
+    }
+    return result;
+}
+
+SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
+    const ZooKeeperWithFaultInjectionPtr & zookeeper,
+    MergeTreeData::MutableDataPartPtr & part,
+    const std::vector<DeduplicationHash> & deduplication_hashes)
+{
+    CommitState state;
+    MergeTreeData::Transaction transaction(storage, NO_TRANSACTION_RAW);
+    const String partition_id_of_part = part->info.getPartitionId();
+
+    /// Releases the lock of the current attempt as its instance. If Keeper cannot be asked now, the storage keeps trying
+    /// (a lock of a live session would make partition commands wait for it).
+    auto release_lock = [&]
+    {
+        if (!state.lock)
+            return;
+        state.lock->assumeUnlocked();
+        state.lock.reset();
+        storage.releaseBlockNumberLock(state.lock_path, state.lock_czxid, state.lock_owner);
+    };
+
+    /// The part leaves the working set without a rolled back version (it is never committed locally from here).
+    auto unregister_part = [&]
+    {
+        if (transaction.isEmpty())
+            return;
+        try
+        {
+            transaction.rollbackPartsToTemporaryState();
+        }
+        catch (...)
+        {
+            /// Never the ordinary rollback of the transaction (it would mark a published part as rolled back).
+            transaction.clear();
+            throw;
+        }
+    };
+
+    /// The part is published. Its local object is not used any more unless the local commit succeeded: its disk transaction
+    /// keeps the objects and is never undone; the part is loaded from the shared tree (read your writes, design 5.3).
+    auto finish_committed_without_local_part = [&]() -> CommitResult
+    {
+        unregister_part();
+        part->is_temp = false;
+        state.publish = PublishState::Committed;
+        storage.parts_updater.noteLocalCommit(part->name, partition_id_of_part, state.partition_czxid);
+        try
+        {
+            /// The part may also be merged or removed meanwhile: a round of the updater shows the current view.
+            if (!storage.loadSharedPartFromKeeper(part->name))
+                storage.parts_updater.trigger();
+        }
+        catch (Exception & e)
+        {
+            storage.parts_updater.trigger();
+            e.addMessage("The insert of part {} is committed, but the part was not loaded on this replica", part->name);
+            throw;
+        }
+        return {CommitOutcome::Committed, {}, false};
+    };
+
+    /// The outcome of a send is unknown: decide it by the memo id (design 5.3, "结果未知时").
+    /// Returns true if it was committed; false if it surely was not; throws if it cannot be decided.
+    auto resolve_unknown_outcome = [&]() -> bool
+    {
+        fiu_do_on(FailPoints::smt_sleep_after_hardware_in_insert, { sleepForSeconds(5); });
+        fiu_do_on(FailPoints::smt_insert_retry_timeout,
+        {
+            throw zkutil::KeeperException::fromMessage(Coordination::Error::ZOPERATIONTIMEOUT, "Fault injected (smt_insert_retry_timeout)");
+        });
+
+        /// The main session: after a real timeout or a lost connection it is a new session, whose initSession() made the
+        /// old request fail for good; after an injected error it is the same session, which handles requests in order.
+        auto main_zookeeper = storage.getZooKeeperAfterFence();
+        const String memo_path = fs::path(state.bucket_path) / state.memo_id;
+        /// M first, then B: if B is still the same open instance after M was not found, no child of B was removed meanwhile.
+        auto responses = main_zookeeper->tryGet(Strings{memo_path, state.bucket_path});
+
+        for (size_t i = 0; i < responses.size(); ++i)
+            if (Coordination::isHardwareError(responses[i].error))
+                throw zkutil::KeeperException(responses[i].error);
+
+        if (responses[0].error == Coordination::Error::ZOK)
+            return true;
+
+        const auto & bucket = responses[1];
+        if (responses[0].error == Coordination::Error::ZNONODE && bucket.error == Coordination::Error::ZOK
+            && bucket.data == MEMO_BUCKET_OPEN && bucket.stat.czxid == state.bucket_stat.czxid
+            && bucket.stat.version == state.bucket_stat.version)
+            return false;
+
+        throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_INSERT,
+            "Unknown status of part {}: memo id {} is not in bucket {}, and the bucket is not the instance seen before the commit",
+            part->name, state.memo_id, state.bucket_path);
+    };
+
+    try
+    {
+        part->is_prewarmed = true;
+
+        const auto & settings = context->getSettingsRef();
+        ZooKeeperRetriesControl retries_ctl(
+            "commitPart",
+            log,
+            ZooKeeperRetriesInfo{
+                settings[Setting::insert_keeper_max_retries],
+                settings[Setting::insert_keeper_retry_initial_backoff_ms],
+                settings[Setting::insert_keeper_retry_max_backoff_ms],
+                context->getProcessListElement()});
+
+        const fs::path table_path = storage.zookeeper_path;
+        const String partition_id = part->info.getPartitionId();
+        const auto deduplication_paths = getDeduplicationPaths(storage.zookeeper_path, deduplication_hashes);
+        const String temporary_part_dir = part->getDataPartStorage().getPartDirectory();
+        const String temporary_part_name = part->name;
+        const auto disk = storage.getSharedDisk();
+        state.memo_id = toString(UUIDHelpers::generateV4());
+        bool use_deduplication_cache = is_async_insert && settings[Setting::async_insert_use_deduplication_cache];
+
+        auto choose_memo_bucket = [&]
+        {
+            const time_t bucket_start = time(nullptr) / MEMO_BUCKET_SECONDS * MEMO_BUCKET_SECONDS;
+            const String bucket_path = table_path / "memo_ids" / toString(bucket_start);
+            zookeeper->createIfNotExists(bucket_path, MEMO_BUCKET_OPEN);
+            Coordination::Stat stat;
+            String data = zookeeper->get(bucket_path, &stat);
+            if (data != MEMO_BUCKET_OPEN)
+            {
+                retries_ctl.setUserError(Exception(ErrorCodes::UNEXPECTED_ZOOKEEPER_ERROR,
+                    "Memo bucket {} of the current time is closed already (clock skew?)", bucket_path));
+                return false;
+            }
+            state.bucket_path = bucket_path;
+            state.bucket_stat = stat;
+            return true;
+        };
+
+        /// Takes a block number and puts the part under its final name: renamed in the disk transaction (once, never over an
+        /// existing directory) and PreActive in the working set. Returns false if the caller has to return (conflicts found).
+        auto prepare = [&]() -> bool
+        {
+            while (true)
+            {
+                if (use_deduplication_cache)
+                {
+                    /// The cache only spares a block number: its hits are checked in Keeper, then it is not used again.
+                    use_deduplication_cache = false;
+                    auto cached = storage.deduplication_hashes_cache.detectConflicts(deduplication_hashes, deduplication_cache_version);
+                    if (!cached.empty())
+                    {
+                        deduplication_cache_version = 0;
+                        state.conflicts = resolveConflicts(zookeeper, partition_id, std::move(cached), /*from_cache=*/ true);
+                        if (!state.conflicts.empty())
+                            return false;
+                    }
+                }
+
+                auto lock = storage.allocateBlockNumber(
+                    partition_id, zookeeper, deduplication_paths, serializeCommittingBlockOpToString(CommittingBlock::Op::NewPart));
+
+                if (!lock.getConflictPath().empty())
+                {
+                    const String conflict_id = fs::path(lock.getConflictPath()).filename();
+                    std::vector<DeduplicationHash> conflicts;
+                    for (const auto & hash : deduplication_hashes)
+                        if (hash.getBlockId() == conflict_id)
+                            conflicts.push_back(hash);
+                    state.conflicts = resolveConflicts(zookeeper, partition_id, std::move(conflicts), /*from_cache=*/ false);
+                    if (!state.conflicts.empty())
+                        return false;
+                    continue;
+                }
+
+                /// The instance of the lock and its owner. The lock is never removed by path alone.
+                /// The path is copied while the lock is still local: if the copy fails, the local lock removes itself by path,
+                /// which is safe only now (this session has just created it). Then the state takes the whole lock over.
+                String lock_path = lock.getPath();
+                state.lock_czxid = -1;
+                state.lock_owner = zookeeper->getKeeper() ? zookeeper->getKeeper()->getClientID() : -1;
+                state.lock_path = std::move(lock_path);
+                /// From here the lock is released only by release_lock() (never by its destructor).
+                state.lock.emplace(std::move(lock));
+                {
+                    Coordination::Stat lock_stat;
+                    if (!zookeeper->exists(state.lock_path, &lock_stat) || lock_stat.ephemeralOwner != state.lock_owner)
+                        throw zkutil::KeeperException::fromPath(Coordination::Error::ZSESSIONEXPIRED, state.lock_path);
+                    state.lock_czxid = lock_stat.czxid;
+                }
+
+                /// The instance of the partition the part goes into (the commit checks it; local commit protection uses it).
+                /// If the partition was removed after the lock was taken, a new block number recreates it.
+                Coordination::Stat partition_stat;
+                if (!zookeeper->exists(table_path / "parts" / partition_id, &partition_stat))
+                {
+                    LOG_INFO(log, "Partition {} was removed after its block number was taken, taking a new one", partition_id);
+                    release_lock();
+                    continue;
+                }
+                state.partition_czxid = partition_stat.czxid;
+
+                part->info.min_block = state.lock->getNumber();
+                part->info.max_block = state.lock->getNumber();
+                part->setName(part->getNewName(part->info));
+
+                /// Never over an existing directory: a directory of an older part with this name can still be in the shared
+                /// tree (the block numbers of the partition started from 0 again, design 5.12). Then take a new number.
+                disk->getMetadataStorage()->invalidateCache(fs::path(storage.getRelativeDataPath()) / part->name);
+                try
+                {
+                    part->renameTo(part->name, /*remove_new_dir_if_exists=*/ false);
+                }
+                catch (const Exception & e)
+                {
+                    if (part->getDataPartStorage().getPartDirectory() != temporary_part_dir)
+                        throw;
+                    part->setName(temporary_part_name);
+                    release_lock();
+                    if (e.code() != ErrorCodes::DIRECTORY_ALREADY_EXISTS)
+                        throw;
+                    LOG_INFO(log, "Directory of part with block {} exists in the shared tree, taking a new block number", state.lock_path);
+                    continue;
+                }
+
+                if (!storage.addPartUnderFinalName(part, transaction))
+                    throw Exception(ErrorCodes::LOGICAL_ERROR, "New part {} is covered by an existing part", part->name);
+                state.prepared = true;
+                fiu_do_on(FailPoints::smt_add_part_sleep_after_add_before_commit, { sleepForSeconds(5); });
+                return true;
+            }
+        };
+
+        /// One attempt to publish. Returns when the part is committed, conflicts are found, a rewrite is needed, or the
+        /// retry controller got an error.
+        auto attempt = [&]
+        {
+            while (true)
+            {
+                if (storage.is_readonly)
+                {
+                    if (storage.shutdown_prepared_called)
+                        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+                            "Table is in readonly mode due to shutdown: replica_path={}", storage.replica_path);
+                    retries_ctl.setUserError(Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+                        "Table is in readonly mode: replica_path={}", storage.replica_path));
+                    return;
+                }
+
+                /// The bucket is chosen after the objects are uploaded and before the first send; kept by all attempts until
+                /// it is proved closed.
+                if (state.bucket_path.empty() && !choose_memo_bucket())
+                    return;
+
+                if (!state.prepared)
+                {
+                    /// An earlier attempt stopped between taking the lock and finishing the preparation.
+                    if (part->getDataPartStorage().getPartDirectory() != temporary_part_dir)
+                    {
+                        state.need_rewrite = true;
+                        return;
+                    }
+                    release_lock();
+                    if (!prepare())
+                        return;
+                }
+
+                const fs::path partition_path = table_path / "parts" / partition_id;
+                Coordination::Requests ops;
+                /// The partition is still the instance the part was prepared for; checked first, so that a removed partition
+                /// fails here (and not at the creation of the record below).
+                const size_t partition_check_idx = ops.size();
+                ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(partition_path, -1, state.partition_czxid));
+                ops.emplace_back(zkutil::makeCreateRequest(
+                    partition_path / part->name, StorageSharedMergeTree::PartRecord{.metadata_version = part->getMetadataVersion(), .locked_by = {}, .merged_by = {}, .attempt = {}}.toString(), zkutil::CreateMode::Persistent));
+                /// Notifications only, without versions (design 3.4).
+                ops.emplace_back(zkutil::makeSetRequest(partition_path, "", -1));
+                ops.emplace_back(zkutil::makeSetRequest(table_path / "virtual_parts", "", -1));
+                /// The part was made with this structure (design 5.7).
+                const size_t metadata_check_idx = ops.size();
+                ops.emplace_back(zkutil::makeCheckRequest(table_path / "metadata", part->getMetadataVersion()));
+                const size_t deduplication_begin_idx = ops.size();
+                for (const auto & path : deduplication_paths)
+                    ops.emplace_back(zkutil::makeCreateRequest(path, part->name, zkutil::CreateMode::Persistent));
+                /// The lock is removed as the instance this attempt took (design 5.3).
+                const size_t lock_check_idx = ops.size();
+                ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(state.lock_path, -1, state.lock_czxid, state.lock_owner));
+                ops.emplace_back(zkutil::makeRemoveRequest(state.lock_path, -1));
+                const size_t bucket_check_idx = ops.size();
+                ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(state.bucket_path, state.bucket_stat.version, state.bucket_stat.czxid));
+                ops.emplace_back(zkutil::makeCreateRequest(
+                    fs::path(state.bucket_path) / state.memo_id, part->name, zkutil::CreateMode::Persistent));
+
+                fiu_do_on(FailPoints::smt_commit_exception_before_op,
+                {
+                    throw Exception(ErrorCodes::FAULT_INJECTED, "Fault injected (smt_commit_exception_before_op)");
+                });
+                fiu_do_on(FailPoints::smt_commit_write_zk_fail_before_op, { zookeeper->forceFailureBeforeOperation(); });
+                fiu_do_on(FailPoints::smt_commit_write_zk_fail_after_op, { zookeeper->forceFailureAfterOperation(); });
+
+                /// The objects stay until this part is proved not committed (may_retry keeps the disk transaction for the
+                /// next attempt; need_rollback_blobs = false makes the disk keep the objects on any failure), design 4.2.
+                TransactionCommitOptionsVariant options = MetaInKeeperCommitOptions<ZooKeeperWithFaultInjection>{
+                    .need_rollback_blobs = false,
+                    .may_retry = true,
+                    .zookeeper = zookeeper.get(),
+                    .additional_requests = ops,
+                };
+                /// From here an exception does not prove that nothing was sent.
+                state.publish = PublishState::MaybeSent;
+                auto outcome = getKeeperOutcome(part->getDataPartStorage().tryCommitTransaction(options));
+
+                if (outcome.code == Coordination::Error::ZOK)
+                {
+                    fiu_do_on(FailPoints::smt_throw_keeper_exception_after_successful_insert,
+                    {
+                        throw zkutil::KeeperException::fromMessage(Coordination::Error::ZOPERATIONTIMEOUT,
+                            "Fault injected (smt_throw_keeper_exception_after_successful_insert)");
+                    });
+                    state.publish = PublishState::Committed;
+                    state.lock->assumeUnlocked();
+                    state.lock.reset();
+                    return;
+                }
+
+                if (Coordination::isHardwareError(outcome.code))
+                {
+                    LOG_INFO(log, "Outcome of the commit of part {} is unknown ({}), will check memo id {}", part->name, outcome.code, state.memo_id);
+                    throw zkutil::KeeperException::fromMessage(outcome.code, fmt::format("Commit of part {} has unknown outcome", part->name));
+                }
+
+                if (outcome.code == Coordination::Error::ZBADARGUMENTS)
+                {
+                    /// The request was refused before it was sent (bigger than `max_request_size`, design 15.2, or another failure
+                    /// of the disk before sending, logged by the disk): nothing was sent.
+                    state.publish = PublishState::NotSent;
+                    throw zkutil::KeeperException::fromMessage(outcome.code, fmt::format(
+                        "The commit request of part {} was refused before sending (too big? raise `max_request_size` of Keeper, or enable "
+                        "`shared_merge_tree_use_blobs_list_for_parts` to store a part in one node; other reasons are in the server log)",
+                        part->name));
+                }
+
+                if (!Coordination::isUserError(outcome.code) || outcome.responses.empty())
+                {
+                    /// Neither a known failure of a request nor a lost answer: decided by the memo id in the next step.
+                    retries_ctl.setUserError(Exception(ErrorCodes::UNEXPECTED_ZOOKEEPER_ERROR,
+                        "Commit of part {} failed with {}", part->name, outcome.code));
+                    return;
+                }
+
+                /// A user error: the multi was not applied.
+                state.publish = PublishState::NotSent;
+                const size_t failed_idx = zkutil::getFailedOpIndex(outcome.code, outcome.responses);
+                if (failed_idx < outcome.first_additional_request_idx)
+                {
+                    /// A request of the disk failed; the disk does not say which (design 4.2). The directory of the part may
+                    /// have appeared: another block number, with the part written again.
+                    LOG_INFO(log, "A request of the disk transaction of part {} failed ({}), writing it again with another block number",
+                        part->name, outcome.code);
+                    state.need_rewrite = true;
+                    return;
+                }
+
+                const size_t failed_additional_idx = failed_idx - outcome.first_additional_request_idx;
+                const String failed_path = ops.at(failed_additional_idx)->getPath();
+
+                if (failed_additional_idx == bucket_check_idx)
+                {
+                    /// The bucket was closed: surely not committed (design 5.3). Keep the lock, the number and the objects;
+                    /// send again with the open bucket.
+                    LOG_INFO(log, "Memo bucket {} was closed, choosing a new one", state.bucket_path);
+                    state.bucket_path.clear();
+                    continue;
+                }
+
+                if (failed_additional_idx == lock_check_idx)
+                {
+                    state.lock->assumeUnlocked();
+                    state.lock.reset();
+                    if (outcome.code == Coordination::Error::ZNONODE)
+                        /// Only a legacy insert lock is removed by a partition command (R:9033-9103); as RMT does.
+                        throw Exception(ErrorCodes::QUERY_WAS_CANCELLED,
+                            "Insert query (for block {}) was canceled by concurrent ALTER PARTITION or TRUNCATE", failed_path);
+                    /// Another instance under this path: not ours any more.
+                    state.need_rewrite = true;
+                    return;
+                }
+
+                if (outcome.code == Coordination::Error::ZNODEEXISTS
+                    && failed_additional_idx >= deduplication_begin_idx && failed_additional_idx < lock_check_idx)
+                {
+                    std::vector<DeduplicationHash> conflicts;
+                    for (const auto & hash : deduplication_hashes)
+                        if (hash.getBlockId() == fs::path(failed_path).filename().string())
+                            conflicts.push_back(hash);
+                    state.conflicts = resolveConflicts(zookeeper, partition_id, std::move(conflicts), /*from_cache=*/ false);
+                    if (!state.conflicts.empty())
+                        return;
+                    /// A hash of an older instance of the partition was removed: the same prepared part can be sent again.
+                    continue;
+                }
+
+                if (failed_additional_idx == partition_check_idx)
+                {
+                    /// The partition was removed and created again: another block number in the new instance.
+                    state.need_rewrite = true;
+                    return;
+                }
+
+                if (failed_additional_idx == metadata_check_idx)
+                {
+                    /// An ALTER after the part was made: it is written again with the current structure (design 5.7).
+                    state.structure_changed = true;
+                    return;
+                }
+
+                retries_ctl.setUserError(Exception(ErrorCodes::UNEXPECTED_ZOOKEEPER_ERROR,
+                    "Unexpected Keeper error while adding part {}: {}, path {}", part->name, outcome.code, failed_path));
+                return;
+            }
+        };
+
+        retries_ctl.retryLoop([&]
+        {
+            if (state.publish == PublishState::Committed || state.need_rewrite || state.structure_changed)
+                return;
+
+            zookeeper->setKeeper(storage.getZooKeeper());
+
+            if (state.publish == PublishState::MaybeSent)
+            {
+                if (resolve_unknown_outcome())
+                {
+                    LOG_INFO(log, "Part {} was committed (memo id {} found)", part->name, state.memo_id);
+                    /// The commit multi removed the lock.
+                    if (state.lock)
+                        state.lock->assumeUnlocked();
+                    state.lock.reset();
+                    state.publish = PublishState::Committed;
+                    state.prepared = false;
+                    return;
+                }
+                LOG_INFO(log, "Part {} was not committed (memo id {} not found), retrying", part->name, state.memo_id);
+                state.publish = PublishState::NotSent;
+                /// Its lock may be gone with the old session: another block number, so the part is written again.
+                state.need_rewrite = true;
+                return;
+            }
+
+            attempt();
+        });
+    }
+    catch (...)
+    {
+        auto error = std::current_exception();
+
+        if (state.publish == PublishState::Committed)
+        {
+            /// Only reached from the local loading of a published part: never undone.
+            std::rethrow_exception(error);
+        }
+
+        if (state.publish == PublishState::MaybeSent)
+        {
+            /// The last word on a send that may have happened.
+            bool committed = false;
+            try
+            {
+                committed = resolve_unknown_outcome();
+            }
+            catch (...)
+            {
+                /// Keep the objects (they may be referenced by the published part). The part may become visible later.
+                if (state.lock)
+                    state.lock->assumeUnlocked();
+                state.lock.reset();
+                storage.releaseBlockNumberLock(state.lock_path, state.lock_czxid, state.lock_owner);
+                unregister_part();
+                part->is_temp = false;
+                storage.parts_updater.trigger();
+                throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_INSERT,
+                    "Unknown status of part {} (memo id {}): {}. The data may be in the table",
+                    part->name, state.memo_id, getExceptionMessage(error, false));
+            }
+            if (committed)
+            {
+                LOG_INFO(log, "Part {} was committed (memo id {} found after the error)", part->name, state.memo_id);
+                if (state.lock)
+                    state.lock->assumeUnlocked();
+                state.lock.reset();
+                return finish_committed_without_local_part();
+            }
+            state.publish = PublishState::NotSent;
+        }
+
+        /// Surely not committed: nothing refers to the objects.
+        release_lock();
+        unregister_part();
+        part->getDataPartStorage().undoTransaction();
+        std::rethrow_exception(error);
+    }
+
+    if (state.publish == PublishState::Committed)
+    {
+        release_lock();
+        if (!state.prepared || transaction.isEmpty())
+            return finish_committed_without_local_part();
+
+        /// The local commit of a published part. If it fails, the part is still published: it is loaded from the shared tree
+        /// instead, and never rolled back as a local part.
+        try
+        {
+            /// Before the part becomes active: an update that read an older state must not remove it.
+            storage.parts_updater.noteLocalCommit(part->name, partition_id_of_part, state.partition_czxid);
+            transaction.commit();
+            /// A new part may make a merge (as RMT schedules merge selection after an insert).
+            storage.merge_selecting_task.trigger();
+            return {CommitOutcome::Committed, {}, true};
+        }
+        catch (...)
+        {
+            auto local_error = std::current_exception();
+            auto result = finish_committed_without_local_part();
+            tryLogException(local_error, log, "Local commit of a published part failed, it was loaded from the shared tree");
+            return result;
+        }
+    }
+
+    /// Not published: duplicates, or another block number is needed. The objects are proved not committed.
+    release_lock();
+    unregister_part();
+    part->getDataPartStorage().undoTransaction();
+
+    if (state.structure_changed)
+        return {CommitOutcome::StructureChanged, {}, false};
+    if (state.need_rewrite)
+        return {CommitOutcome::Rewrite, {}, false};
+    if (state.conflicts.empty())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Part {} is neither committed nor deduplicated", part->name);
+    return {CommitOutcome::Duplicate, std::move(state.conflicts), false};
+}
+
+
+}

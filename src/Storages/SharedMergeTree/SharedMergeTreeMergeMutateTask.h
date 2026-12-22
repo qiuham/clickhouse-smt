@@ -1,0 +1,74 @@
+#pragma once
+
+#include <Storages/SharedMergeTree/MergeMutateIntention.h>
+#include <Storages/MergeTree/IExecutableTask.h>
+#include <Storages/MergeTree/MergeTask.h>
+#include <Storages/MergeTree/MutateTask.h>
+#include <Storages/MergeTree/MergeList.h>
+#include <Storages/TableLockHolder.h>
+
+
+namespace DB
+{
+
+class StorageSharedMergeTree;
+
+/** Executes a claimed merge and publishes its result (design 5.5): the merged part is written as a temporary part, renamed
+  * once to the result name (never over an existing directory), and published by one multi together with its file nodes:
+  * the removal of the intention and of the source records (as the instances and versions after the lock), the result record
+  * (with `merged_by = <intention id>` and `attempt = <id of this attempt>`), a batch of `outdated_parts` with the sources,
+  * the check of the metadata version the merge used, and the notifications. When the outcome is unknown, the result record
+  * with this attempt id decides; the intention still being the same instance means "not committed, send again".
+  */
+/// For a part mutation (intention type `mutate`) the same steps with MutateTask, and the commit also checks the versions of the
+/// mutation entries it applies (a KILL changes them) and the instance of the partition (design 5.7).
+class SharedMergeTreeMergeMutateTask : public IExecutableTask
+{
+public:
+    SharedMergeTreeMergeMutateTask(StorageSharedMergeTree & storage_, ClaimedIntentionPtr claimed_, IExecutableTask::TaskResultCallback task_result_callback_);
+    ~SharedMergeTreeMergeMutateTask() override;
+
+    /// Gives the claimed merge back (before the task is scheduled).
+    ClaimedIntentionPtr takeClaimed();
+
+    bool executeStep() override;
+    void onCompleted() override;
+    StorageID getStorageID() const override;
+    Priority getPriority() const override { return priority; }
+    String getQueryId() const override;
+    void cancel() noexcept override;
+
+private:
+    void prepare();
+    void commit();
+
+    enum class State : uint8_t
+    {
+        NEED_PREPARE,
+        NEED_EXECUTE,
+        NEED_COMMIT,
+        SUCCESS,
+    };
+
+    StorageSharedMergeTree & storage;
+    ClaimedIntentionPtr claimed;
+    IExecutableTask::TaskResultCallback task_result_callback;
+    State state = State::NEED_PREPARE;
+    Priority priority;
+    String query_id;
+
+    StorageMetadataPtr metadata_snapshot;
+    TableLockHolder table_lock_holder;
+    ContextMutablePtr task_context;
+    std::unique_ptr<MergeListEntry> merge_list_entry;
+    MergeTaskPtr merge_task;
+    /// A part mutation (design 5.7): the task, the entries the commit checks (path, version), and the instance of the
+    /// partition they apply to.
+    MutateTaskPtr mutate_task;
+    std::vector<std::pair<String, int32_t>> mutation_entries;
+    Strings mutation_ids;
+    int64_t mutation_partition_instance = 0;
+    std::unique_ptr<Stopwatch> stopwatch;
+};
+
+}

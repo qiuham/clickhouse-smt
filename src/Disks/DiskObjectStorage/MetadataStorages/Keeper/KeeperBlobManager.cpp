@@ -1,0 +1,473 @@
+#include <Disks/DiskObjectStorage/MetadataStorages/Keeper/KeeperBlobManager.h>
+
+#include <IO/ReadBufferFromString.h>
+#include <IO/ReadHelpers.h>
+#include <IO/WriteBufferFromString.h>
+#include <IO/WriteHelpers.h>
+#include <Common/ZooKeeper/KeeperException.h>
+#include <Core/ServerSettings.h>
+#include <Interpreters/Context.h>
+#include <Common/escapeForFileName.h>
+#include <Common/logger_useful.h>
+#include <Core/UUID.h>
+#include <IO/WriteHelpers.h>
+
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <unordered_set>
+
+namespace fs = std::filesystem;
+
+namespace DB
+{
+
+namespace ServerSetting
+{
+    extern const ServerSettingsUInt64 keeper_multiread_batch_size;
+}
+
+namespace ErrorCodes
+{
+    extern const int UNKNOWN_FORMAT;
+}
+
+namespace
+{
+constexpr UInt32 BATCH_FORMAT_VERSION = 1;
+}
+
+Coordination::RequestPtr KeeperBlobManager::makeCheckStat(const String & path, int32_t version, int64_t czxid, int64_t ephemeral_owner)
+{
+    Coordination::Stat stat{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    stat.version = version;
+    stat.czxid = czxid;
+    stat.ephemeralOwner = ephemeral_owner;
+    return zkutil::makeCheckRequest(path, -1, /*not_exists=*/ false, stat);
+}
+
+KeeperBlobManager::KeeperBlobManager(const String & disk_root_path)
+    : root(fs::path(disk_root_path) / "_blob_manager")
+    , links_path(fs::path(root) / "links")
+    , refcount_path(fs::path(root) / "refcount")
+    , dead_path(fs::path(root) / "dead")
+    , log(getLogger("KeeperBlobManager"))
+{
+}
+
+String KeeperBlobManager::linkPath(const String & link_id) const
+{
+    return fs::path(links_path) / link_id;
+}
+
+String KeeperBlobManager::refcountPath(const String & remote_path) const
+{
+    return fs::path(refcount_path) / escapeForFileName(remote_path);
+}
+
+void KeeperBlobManager::createNodes(zkutil::ZooKeeper & zookeeper) const
+{
+    zookeeper.createAncestors(root);
+    for (const auto & path : {root, links_path, refcount_path, dead_path})
+        zookeeper.createIfNotExists(path, "");
+}
+
+String KeeperBlobManager::serializeBatch(const StoredObjects & objects)
+{
+    WriteBufferFromOwnString out;
+    writeIntText(BATCH_FORMAT_VERSION, out);
+    writeChar('\n', out);
+    writeIntText(objects.size(), out);
+    writeChar('\n', out);
+    for (const auto & object : objects)
+    {
+        writeIntText(object.bytes_size, out);
+        writeChar('\t', out);
+        writeEscapedString(object.remote_path, out);
+        writeChar('\n', out);
+    }
+    return out.str();
+}
+
+StoredObjects KeeperBlobManager::deserializeBatch(const String & data)
+{
+    ReadBufferFromString in(data);
+    UInt32 version = 0;
+    readIntText(version, in);
+    assertChar('\n', in);
+    if (version != BATCH_FORMAT_VERSION)
+        throw Exception(ErrorCodes::UNKNOWN_FORMAT, "Unknown version {} of a dead objects batch", version);
+
+    size_t count = 0;
+    readIntText(count, in);
+    assertChar('\n', in);
+
+    StoredObjects objects;
+    for (size_t i = 0; i < count; ++i)
+    {
+        StoredObject object;
+        readIntText(object.bytes_size, in);
+        assertChar('\t', in);
+        readEscapedString(object.remote_path, in);
+        assertChar('\n', in);
+        objects.push_back(std::move(object));
+    }
+    return objects;
+}
+
+void KeeperBlobManager::addEnqueueRequests(const StoredObjects & objects, Coordination::Requests & requests) const
+{
+    for (size_t begin = 0; begin < objects.size(); begin += MAX_OBJECTS_IN_BATCH)
+    {
+        size_t end = std::min(objects.size(), begin + MAX_OBJECTS_IN_BATCH);
+        StoredObjects batch(objects.begin() + begin, objects.begin() + end);
+        requests.push_back(zkutil::makeCreateRequest(
+            fs::path(dead_path) / "batch-", serializeBatch(batch), zkutil::CreateMode::PersistentSequential));
+    }
+}
+
+Strings KeeperBlobManager::listBatches(zkutil::ZooKeeper & zookeeper) const
+{
+    Strings children = zookeeper.getChildren(dead_path);
+    std::sort(children.begin(), children.end());
+    return children;
+}
+
+size_t KeeperBlobManager::multiReadBatch(const zkutil::ZooKeeper & zookeeper, size_t total, size_t path_bytes)
+{
+    size_t batch = Context::getGlobalContextInstance()->getServerSettings()[ServerSetting::keeper_multiread_batch_size];
+    if (batch == 0)
+        batch = total;
+    if (UInt64 limit = zookeeper.getArgs().max_request_size)
+        batch = std::min<size_t>(batch, limit / 2 / std::max<size_t>(1, path_bytes + 32));
+    return std::max<size_t>(1, batch);
+}
+
+std::vector<KeeperBlobManager::Batch> KeeperBlobManager::readBatchPage(zkutil::ZooKeeper & zookeeper, const Strings & names, size_t begin, size_t page_size) const
+{
+    Strings paths;
+    for (size_t i = begin; i < std::min(names.size(), begin + page_size); ++i)
+        paths.push_back(fs::path(dead_path) / names[i]);
+
+    auto responses = zookeeper.tryGet(paths);
+    std::vector<Batch> page;
+    for (size_t i = 0; i < paths.size(); ++i)
+        if (responses[i].error == Coordination::Error::ZOK)
+            page.push_back({paths[i], std::move(responses[i].data), responses[i].stat});
+    return page;
+}
+
+IMetadataStorage::BlobsToRemove KeeperBlobManager::getBlobsToRemove(
+    zkutil::ZooKeeper & zookeeper, const LocationSet & locations, int64_t max_count, UInt64 delay_seconds)
+{
+    std::lock_guard lock(mutex);
+
+    /// Leases of a round that did not finish (an exception, an unknown outcome) must not stay while the session lives.
+    releaseLeases(zookeeper, {});
+
+    IMetadataStorage::BlobsToRemove result;
+    int64_t issued = 0;
+    const int64_t session_id = zookeeper.getClientID();
+    const Int64 delay_ms = static_cast<Int64>(delay_seconds) * 1000;
+    /// Keeper's time, taken once per round and only if there is an unlocked batch: the mtime of the queue node, set now.
+    std::optional<Int64> keeper_now_ms;
+    size_t mature_batches = 0;
+    size_t mature_objects = 0;
+
+    try
+    {
+        const Strings names = listBatches(zookeeper);
+        const size_t page = multiReadBatch(zookeeper, names.size(), dead_path.size() + 16);
+        for (size_t begin = 0; begin < names.size() && !(max_count > 0 && issued >= max_count); begin += page)
+        {
+            for (const auto & candidate : readBatchPage(zookeeper, names, begin, page))
+            {
+                if (max_count > 0 && issued >= max_count)
+                    break;
+                if (candidate.stat.numChildren > 0)
+                    continue;
+                if (!keeper_now_ms)
+                {
+                    Coordination::Stat now_stat;
+                    zookeeper.set(dead_path, "", -1, &now_stat);
+                    keeper_now_ms = now_stat.mtime;
+                }
+                /// Sequence numbers are not a promise about ctime: skip a young batch, do not stop at it.
+                if (candidate.stat.ctime + delay_ms > *keeper_now_ms)
+                    continue;
+
+                /// The lease is tracked before the lock exists: whatever happens below, the lock is found by its token and released.
+                auto & lease = leased[candidate.path];
+                lease.token = toString(UUIDHelpers::generateV4());
+                const String lock_path = fs::path(candidate.path) / "lock";
+
+                String lock_data;
+                Coordination::Stat lock_stat;
+                if (zookeeper.tryCreate(lock_path, lease.token, zkutil::CreateMode::Ephemeral) != Coordination::Error::ZOK
+                    || !zookeeper.tryGet(lock_path, lock_data, &lock_stat)
+                    || lock_data != lease.token || lock_stat.ephemeralOwner != session_id)
+                {
+                    if (releaseLock(zookeeper, candidate.path, lease))
+                        leased.erase(candidate.path);
+                    continue;
+                }
+                lease.lock_stat = lock_stat;
+
+                /// Read the batch again under our lock: another server may have rewritten it since the listing.
+                String data;
+                Coordination::Stat batch_stat;
+                std::optional<StoredObjects> objects;
+                if (zookeeper.tryGet(candidate.path, data, &batch_stat) && batch_stat.ctime + delay_ms <= lock_stat.ctime)
+                {
+                    try
+                    {
+                        objects = deserializeBatch(data);
+                    }
+                    catch (...)
+                    {
+                        tryLogCurrentException(log, "Cannot parse a dead objects batch, skipping it");
+                    }
+                }
+
+                if (!objects)
+                {
+                    if (releaseLock(zookeeper, candidate.path, lease))
+                        leased.erase(candidate.path);
+                    continue;
+                }
+
+                ++mature_batches;
+                mature_objects += objects->size();
+                lease.batch_stat = batch_stat;
+                lease.objects = std::move(*objects);
+                for (const auto & object : lease.objects)
+                {
+                    if (max_count > 0 && issued >= max_count)
+                        break;
+                    result[object] = locations;
+                    ++issued;
+                }
+            }
+        }
+
+        if (mature_batches)
+            objects_per_batch = static_cast<double>(mature_objects) / static_cast<double>(mature_batches);
+    }
+    catch (...)
+    {
+        releaseLeases(zookeeper, {});
+        throw;
+    }
+
+    return result;
+}
+
+int64_t KeeperBlobManager::recordAsRemoved(zkutil::ZooKeeper & zookeeper, const StoredObjects & blobs)
+{
+    std::lock_guard lock(mutex);
+    return releaseLeases(zookeeper, StoredObjectSet(blobs.begin(), blobs.end()));
+}
+
+bool KeeperBlobManager::releaseLock(zkutil::ZooKeeper & zookeeper, const String & batch_path, const LeasedBatch & lease) const
+{
+    const String lock_path = fs::path(batch_path) / "lock";
+    String data;
+    Coordination::Stat stat;
+    if (!zookeeper.tryGet(lock_path, data, &stat))
+        return true;
+    if (data != lease.token || stat.ephemeralOwner != zookeeper.getClientID())
+        return true;
+
+    Coordination::Requests requests{
+        makeCheckStat(lock_path, -1, stat.czxid, stat.ephemeralOwner),
+        zkutil::makeRemoveRequest(lock_path, -1)};
+    Coordination::Responses responses;
+    return zookeeper.tryMultiNoThrow(requests, responses) == Coordination::Error::ZOK;
+}
+
+int64_t KeeperBlobManager::releaseLeases(zkutil::ZooKeeper & zookeeper, const StoredObjectSet & removed)
+{
+    int64_t recorded = 0;
+    for (auto it = leased.begin(); it != leased.end();)
+    {
+        const auto & [path, lease] = *it;
+        bool finished = false;
+
+        try
+        {
+            if (lease.batch_stat.czxid == -1)
+            {
+                finished = releaseLock(zookeeper, path, lease);
+            }
+            else
+            {
+                StoredObjects remaining;
+                int64_t removed_here = 0;
+                for (const auto & object : lease.objects)
+                {
+                    if (removed.contains(object))
+                        ++removed_here;
+                    else
+                        remaining.push_back(object);
+                }
+
+                /// Rules for a parent with an ephemeral `lock` child: check the parent instance and our own lock instance in the same multi.
+                const String lock_path = fs::path(path) / "lock";
+                Coordination::Requests requests;
+                requests.push_back(makeCheckStat(path, lease.batch_stat.version, lease.batch_stat.czxid));
+                requests.push_back(makeCheckStat(lock_path, -1, lease.lock_stat.czxid, lease.lock_stat.ephemeralOwner));
+                if (remaining.empty())
+                {
+                    requests.push_back(zkutil::makeRemoveRequest(lock_path, -1));
+                    requests.push_back(zkutil::makeRemoveRequest(path, -1));
+                }
+                else
+                {
+                    if (removed_here)
+                        requests.push_back(zkutil::makeSetRequest(path, serializeBatch(remaining), -1));
+                    requests.push_back(zkutil::makeRemoveRequest(lock_path, -1));
+                }
+
+                Coordination::Responses responses;
+                auto code = zookeeper.tryMultiNoThrow(requests, responses);
+                if (code == Coordination::Error::ZOK)
+                {
+                    recorded += removed_here;
+                    finished = true;
+                }
+                else if (!Coordination::isHardwareError(code))
+                {
+                    /// The batch or our lock changed. Removing the same objects again later is harmless (removeObjectsIfExist).
+                    LOG_WARNING(log, "Dead objects batch {} changed under our lock ({}), releasing only the lock", path, code);
+                    finished = releaseLock(zookeeper, path, lease);
+                }
+            }
+        }
+        catch (...)
+        {
+            try
+            {
+                tryLogCurrentException(log, "Cannot finish a dead objects batch, will retry");
+            }
+            catch (...) // NOLINT(bugprone-empty-catch): the lease is kept and retried; nothing else to do
+            {
+            }
+        }
+
+        it = finished ? leased.erase(it) : std::next(it);
+    }
+    return recorded;
+}
+
+void KeeperBlobManager::rememberEnqueued(
+    const StoredObjects & objects, const Coordination::Responses & responses, size_t first_enqueue_response) noexcept
+{
+    std::lock_guard lock(remembered_mutex);
+    try
+    {
+        for (size_t i = 0; i < objects.size(); ++i)
+        {
+            const size_t response_index = first_enqueue_response + i / MAX_OBJECTS_IN_BATCH;
+            if (response_index >= responses.size())
+                break;
+            const auto * created = dynamic_cast<const Coordination::CreateResponse *>(responses[response_index].get());
+            if (!created || created->path_created.empty())
+                continue;
+
+            auto [it, inserted] = remembered_batches.insert_or_assign(objects[i].remote_path, created->path_created);
+            if (inserted)
+                remembered_order.push_back(it->first);
+        }
+        while (remembered_order.size() > MAX_REMEMBERED_OBJECTS)
+        {
+            remembered_batches.erase(remembered_order.front());
+            remembered_order.pop_front();
+        }
+    }
+    catch (...)
+    {
+        /// A failed allocation may have left the map and the order out of step, so the bound would no longer hold: start over.
+        /// Only waiting for these objects is lost; the commit is done and must not fail. clear() does not allocate.
+        remembered_batches.clear();
+        remembered_order.clear();
+    }
+}
+
+bool KeeperBlobManager::hasPendingRemovalBlobs(zkutil::ZooKeeper & zookeeper, const StoredObjects & blobs, UInt64 delay_seconds)
+{
+    /// Batch node -> our keys in it.
+    std::map<String, std::unordered_set<String>> batches;
+    {
+        std::lock_guard lock(remembered_mutex);
+        for (const auto & blob : blobs)
+            if (auto it = remembered_batches.find(blob.remote_path); it != remembered_batches.end())
+                batches[it->second].insert(blob.remote_path);
+    }
+
+    auto forget = [&](const std::unordered_set<String> & keys)
+    {
+        std::lock_guard lock(remembered_mutex);
+        for (const auto & key : keys)
+            remembered_batches.erase(key);   /// remembered_order keeps the key until it is trimmed; erasing a missing key is a no-op
+    };
+
+    const Int64 delay_ms = static_cast<Int64>(delay_seconds) * 1000;
+    std::optional<Int64> keeper_now_ms;
+    bool pending = false;
+
+    for (auto & [batch_path, keys] : batches)
+    {
+        String data;
+        Coordination::Stat stat;
+        if (!zookeeper.tryGet(batch_path, data, &stat))
+        {
+            forget(keys);
+            continue;
+        }
+
+        StoredObjects objects;
+        try
+        {
+            objects = deserializeBatch(data);
+        }
+        catch (...)
+        {
+            continue;
+        }
+
+        std::unordered_set<String> still_there;
+        for (const auto & object : objects)
+            if (keys.contains(object.remote_path))
+                still_there.insert(object.remote_path);
+        if (still_there.size() != keys.size())
+        {
+            std::unordered_set<String> removed;
+            for (const auto & key : keys)
+                if (!still_there.contains(key))
+                    removed.insert(key);
+            forget(removed);
+        }
+        if (still_there.empty())
+            continue;
+
+        if (!keeper_now_ms)
+        {
+            Coordination::Stat now_stat;
+            zookeeper.set(dead_path, "", -1, &now_stat);
+            keeper_now_ms = now_stat.mtime;
+        }
+        if (stat.ctime + delay_ms <= *keeper_now_ms)
+            pending = true;
+    }
+    return pending;
+}
+
+int64_t KeeperBlobManager::getDeadBlobsQueueEstimate(zkutil::ZooKeeper & zookeeper) const
+{
+    Coordination::Stat stat;
+    if (!zookeeper.exists(dead_path, &stat))
+        return 0;
+    return static_cast<int64_t>(static_cast<double>(stat.numChildren) * objects_per_batch.load());
+}
+
+}

@@ -1687,12 +1687,14 @@ void BackupImpl::finalizeWriting()
 void BackupImpl::setCompressedSize()
 {
     if (use_archive)
+    {
         compressed_size = writer ? writer->getFileSize(archive_params.archive_name) : reader->getFileSize(archive_params.archive_name);
 #if CLICKHOUSE_CLOUD && USE_SSL
         /// The encryption config file is written outside of the archive, so its size must be added
         /// to the size of the archive to get the physical footprint of the backup.
         compressed_size += encryption_sidecar->getFileSize();
 #endif
+    }
     else
         compressed_size = uncompressed_size;
 }

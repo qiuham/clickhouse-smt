@@ -1138,4 +1138,19 @@ Here is a list of functions supporting a `TimeSeries` table as an argument:
         .syntax = "ENGINE = TimeSeries()"});
 }
 
+
+#if CLICKHOUSE_CLOUD
+/// Declared in StorageTimeSeries.h under CLICKHOUSE_CLOUD (IStorage::getInnerStorageIDs).
+std::vector<StorageID> StorageTimeSeries::getInnerStorageIDs() const
+{
+    std::vector<StorageID> res;
+    for (const auto & target : targets)
+    {
+        if (target.is_inner_table)
+            res.push_back(target.table_id);
+    }
+    return res;
+}
+#endif
+
 }

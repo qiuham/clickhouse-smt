@@ -59,6 +59,12 @@
 #include <Storages/System/StorageSystemReplicas.h>
 #include <Storages/System/StorageSystemDatabaseReplicas.h>
 #include <Storages/System/StorageSystemReplicationQueue.h>
+#if CLICKHOUSE_CLOUD
+#include <Storages/System/StorageSystemVirtualParts.h>
+#include <Storages/System/StorageSystemSharedMergeTreeFetches.h>
+#include <Storages/System/StorageSystemSharedMergeTreeOutdatedParts.h>
+#include <Storages/System/StorageSystemSharedMergeTreeCondemnedParts.h>
+#endif
 #include <Storages/System/StorageSystemDistributionQueue.h>
 #include <Storages/System/StorageSystemServerSettings.h>
 #include <Storages/System/StorageSystemSettings.h>
@@ -274,6 +280,12 @@ void attachSystemTablesServer(ContextPtr context, IDatabase & system_database, b
     attachNoDescription<StorageSystemReplicas>(context, system_database, "replicas", "Contains information and status of all table replicas on current server. Each replica is represented by a single row.");
     attachNoDescription<StorageSystemDatabaseReplicas>(context, system_database, "database_replicas", "Contains information and status of all database replicas on current server. Each database replica is represented by a single row.");
     attach<StorageSystemReplicationQueue>(context, system_database, "replication_queue", "Contains information about tasks from replication queues stored in ClickHouse Keeper, or ZooKeeper, for each table replica.");
+#if CLICKHOUSE_CLOUD
+    attach<StorageSystemVirtualParts>(context, system_database, "virtual_parts", "Contains the virtual parts of SharedMergeTree tables (current parts and operations in progress) as this replica knows them.");
+    attach<StorageSystemSharedMergeTreeFetches>(context, system_database, "shared_merge_tree_fetches", "Contains the loads of new parts of SharedMergeTree tables in progress on this replica.");
+    attach<StorageSystemSharedMergeTreeOutdatedParts>(context, system_database, "shared_merge_tree_outdated_parts", "Contains the outdated parts of SharedMergeTree tables, waiting for the confirmation that no replica reads them.");
+    attach<StorageSystemSharedMergeTreeCondemnedParts>(context, system_database, "shared_merge_tree_condemned_parts", "Contains the condemned parts of SharedMergeTree tables about to be removed by PartsKillerThread.");
+#endif
     attach<StorageSystemDDLWorkerQueue>(context, system_database, "distributed_ddl_queue", "Contains information about distributed DDL queries (ON CLUSTER clause) that were executed on a cluster.");
     attach<StorageSystemDistributionQueue>(context, system_database, "distribution_queue", "Contains information about local files that are in the queue to be sent to the shards. These local files contain new parts that are created by inserting new data into the Distributed table in asynchronous mode.");
     attach<StorageSystemDictionaries>(context, system_database, "dictionaries", "Contains information about dictionaries.");

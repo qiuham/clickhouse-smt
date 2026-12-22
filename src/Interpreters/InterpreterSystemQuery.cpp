@@ -105,6 +105,9 @@
 #include <base/sleep.h>
 
 #include "config.h"
+#if CLICKHOUSE_CLOUD
+#include <Storages/StorageSharedMergeTree.h>
+#endif
 
 #if USE_PROTOBUF
 #include <Formats/ProtobufSchemas.h>
@@ -213,6 +216,10 @@ namespace ActionLocks
     extern const StorageActionBlockType ViewRefresh;
     extern const StorageActionBlockType ViewRefreshPause;
     extern const StorageActionBlockType StreamConsume;
+#if CLICKHOUSE_CLOUD
+    extern const StorageActionBlockType VirtualPartsUpdate;
+    extern const StorageActionBlockType ReduceBlockingParts;
+#endif
 }
 
 namespace
@@ -275,6 +282,12 @@ AccessType getRequiredAccessType(StorageActionBlockType action_type)
         return AccessType::SYSTEM_VIEWS;
     if (action_type == ActionLocks::StreamConsume)
         return AccessType::SYSTEM_STREAMING_ENGINES;
+#if CLICKHOUSE_CLOUD
+    if (action_type == ActionLocks::VirtualPartsUpdate)
+        return AccessType::SYSTEM_VIRTUAL_PARTS_UPDATE;
+    if (action_type == ActionLocks::ReduceBlockingParts)
+        return AccessType::SYSTEM_REDUCE_BLOCKING_PARTS;
+#endif
     throw Exception(ErrorCodes::LOGICAL_ERROR, "Unknown action type: {}", std::to_string(action_type));
 }
 
@@ -904,6 +917,20 @@ BlockIO InterpreterSystemQuery::execute()
             system_context->reconnectZooKeeper("triggered via SYSTEM RECONNECT ZOOKEEPER command");
             break;
         }
+#if CLICKHOUSE_CLOUD
+        case Type::STOP_VIRTUAL_PARTS_UPDATE:
+            startStopAction(ActionLocks::VirtualPartsUpdate, false);
+            break;
+        case Type::START_VIRTUAL_PARTS_UPDATE:
+            startStopAction(ActionLocks::VirtualPartsUpdate, true);
+            break;
+        case Type::STOP_REDUCE_BLOCKING_PARTS:
+            startStopAction(ActionLocks::ReduceBlockingParts, false);
+            break;
+        case Type::START_REDUCE_BLOCKING_PARTS:
+            startStopAction(ActionLocks::ReduceBlockingParts, true);
+            break;
+#endif
         case Type::STOP_MERGES:
             startStopAction(ActionLocks::PartsMerge, false);
             break;
@@ -1447,6 +1474,16 @@ StoragePtr InterpreterSystemQuery::doRestartReplica(const StorageID & replica, C
         return nullptr;
     }
 
+#if CLICKHOUSE_CLOUD
+    /// SharedMergeTree restarts in place (design 5.11.8): partialShutdown + re-activate, no detach + attach. The query context
+    /// (not system_context) is passed so the wait is cancellable (agy M1).
+    if (auto * shared = typeid_cast<StorageSharedMergeTree *>(table.get()))
+    {
+        shared->restartReplica(getContext());
+        return table;
+    }
+#endif
+
     /// The resolved pointer must not outlive this check. `waitDetachedTableNotInUse` below waits
     /// for the last reference to the detached table to be released.
     if (!castStorage<StorageReplicatedMergeTree>(table, DeferredTable::Load))
@@ -1628,7 +1665,11 @@ void InterpreterSystemQuery::restartReplicas(ContextMutablePtr system_context)
 
         for (auto it = elem.second->getTablesIterator(getContext()); it->isValid(); it->next())
         {
-            if (castStorage<StorageReplicatedMergeTree>(it->table(), DeferredTable::Skip))
+            if (castStorage<StorageReplicatedMergeTree>(it->table(), DeferredTable::Skip)
+#if CLICKHOUSE_CLOUD
+                || castStorage<StorageSharedMergeTree>(it->table(), DeferredTable::Skip)
+#endif
+            )
             {
                 if (!access_is_granted_globally && !access->isGranted(AccessType::SYSTEM_RESTART_REPLICA, elem.first, it->name()))
                 {
@@ -2209,6 +2250,10 @@ bool InterpreterSystemQuery::trySyncReplica(StoragePtr table, SyncReplicaMode sy
         }
         LOG_TRACE(log, "SYNC REPLICA {}: OK", table_id_.getNameForLogs());
     }
+#if CLICKHOUSE_CLOUD
+    else if (auto * storage_shared = castStorage<StorageSharedMergeTree>(table, DeferredTable::Load).get())
+        storage_shared->syncReplica(sync_replica_mode, src_replicas);
+#endif
     else
         return false;
 
@@ -2240,6 +2285,15 @@ void InterpreterSystemQuery::waitLoadingParts()
 {
     getContext()->checkAccess(AccessType::SYSTEM_WAIT_LOADING_PARTS, table_id);
     StoragePtr table = DatabaseCatalog::instance().getTable(table_id, getContext());
+
+#if CLICKHOUSE_CLOUD
+    /// SharedMergeTree loads its parts through the parts updater, not the base async loader (design 7.1).
+    if (auto * shared = typeid_cast<StorageSharedMergeTree *>(table.get()))
+    {
+        shared->waitLoadingParts(getContext());
+        return;
+    }
+#endif
 
     if (auto * merge_tree = castStorage<MergeTreeData>(table, DeferredTable::Load).get())
     {

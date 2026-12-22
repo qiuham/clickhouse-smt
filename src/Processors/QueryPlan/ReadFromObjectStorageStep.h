@@ -47,6 +47,7 @@ public:
     /// In distributed query plan, this step will be executed in a distributed manner - shards will be read in parallel.
     void setDistributedRead(size_t bucket_count);
     Strings getShardsForDistributedRead() const;
+    UInt64 totalRows() const;
 
     bool isSerializable() const override { return true; }
     void serialize(Serialization & ctx) const override;

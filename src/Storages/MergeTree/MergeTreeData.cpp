@@ -6253,8 +6253,14 @@ void MergeTreeData::checkAlterIsPossible(const AlterCommands & commands, Context
             MergeTreeSettings::checkCanSet(setting_name, new_value);
             const Field * current_value = current_changes.tryGet(setting_name);
 
-            if ((!current_value || *current_value != new_value)
-                && MergeTreeSettings::isReadonlySetting(setting_name))
+#if CLICKHOUSE_CLOUD
+            /// SharedMergeTree may change some more settings (MergeTreeSettings::isSMTReadonlySetting).
+            const bool is_readonly_setting = isSharedStorage() ? MergeTreeSettings::isSMTReadonlySetting(setting_name)
+                                                               : MergeTreeSettings::isReadonlySetting(setting_name);
+#else
+            const bool is_readonly_setting = MergeTreeSettings::isReadonlySetting(setting_name);
+#endif
+            if ((!current_value || *current_value != new_value) && is_readonly_setting)
             {
                 throw Exception(ErrorCodes::READONLY_SETTING, "Setting '{}' is readonly for storage '{}'", setting_name, getName());
             }
@@ -6295,7 +6301,13 @@ void MergeTreeData::checkAlterIsPossible(const AlterCommands & commands, Context
             const auto & setting_name = current_setting.name;
             const Field * new_value = new_changes.tryGet(setting_name);
             /// Prevent unsetting readonly setting
-            if (MergeTreeSettings::isReadonlySetting(setting_name) && !new_value)
+#if CLICKHOUSE_CLOUD
+            const bool is_readonly_setting = isSharedStorage() ? MergeTreeSettings::isSMTReadonlySetting(setting_name)
+                                                               : MergeTreeSettings::isReadonlySetting(setting_name);
+#else
+            const bool is_readonly_setting = MergeTreeSettings::isReadonlySetting(setting_name);
+#endif
+            if (is_readonly_setting && !new_value)
             {
                 throw Exception(ErrorCodes::READONLY_SETTING, "Setting '{}' is readonly for storage '{}'", setting_name, getName());
             }

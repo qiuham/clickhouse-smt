@@ -1,0 +1,65 @@
+#pragma once
+
+#include <Core/BackgroundSchedulePoolTaskHolder.h>
+#include <Common/Logger.h>
+#include <base/types.h>
+
+#include <atomic>
+
+
+namespace DB
+{
+
+class StorageSharedMergeTree;
+
+/** Activates the replica of a SharedMergeTree table and keeps it active (as ReplicatedMergeTreeRestartingThread does for RMT):
+  *   runImpl -> tryStartup -> activateReplica -> setNotReadonly.
+  * Activation creates `replicas/<r>/is_active`, sets `host` and `replicas` in one multi, then updates the parts from Keeper,
+  * and only then the table accepts writes. When the session is lost, partialShutdown() makes the table readonly: writes,
+  * merges, mutations and partition commands are refused, SELECT keeps reading the local parts.
+  */
+class SharedMergeTreeRestartingThread
+{
+public:
+    explicit SharedMergeTreeRestartingThread(StorageSharedMergeTree & storage_);
+
+    void start(bool schedule);
+    void wakeup();
+    void shutdown(bool part_of_full_shutdown);
+    void run();
+    /// SYSTEM RESTART REPLICA (design 5.11.8): the forced restart is serialized on the restarting thread itself — set the
+    /// replica readonly, shut its background tasks down, then re-activate (a new `is_active` generation) and start them again.
+    /// Returns the new replica generation, or 0 when the restart failed.
+    int64_t restart();
+    /// The bound pooled session was renewed elsewhere (a fence): ask the restarting thread to run the normal
+    /// readonly -> partialShutdown -> re-activate cycle for this table.
+    void noteSessionLost();
+
+private:
+    /// Returns whether the replica is active.
+    bool runImpl();
+    bool tryStartup();
+    void activateReplica();
+    void partialShutdown(bool part_of_full_shutdown = false);
+    void setReadonly(bool on_shutdown = false);
+    void setNotReadonly();
+
+    StorageSharedMergeTree & storage;
+    const String log_name;
+    const LoggerPtr log;
+    std::atomic<bool> need_stop {false};
+    std::atomic<bool> session_lost {false};
+
+    /// What this server writes into `is_active`: lets it remove its own node left by a previous session.
+    const String active_node_identifier;
+
+    BackgroundSchedulePoolTaskHolder task;
+    Int64 check_period_ms = 0;
+    UInt32 consecutive_check_failures = 0;
+    /// Serializes the forced restart (SYSTEM RESTART REPLICA) with the background activation (agy M3): only one runs runImpl
+    /// at a time.
+    std::mutex restart_mutex;
+    bool first_time = true;
+};
+
+}

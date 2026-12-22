@@ -132,7 +132,11 @@ private:
     size_t copyFileToDiskByObjectKey(const String & object_key, DiskPtr destination_disk, const String & destination_path, WriteMode write_mode) const;
 #endif
 
+#if CLICKHOUSE_CLOUD
+    String getObjectKey(const String & file_name) const override;
+#else
     String getObjectKey(const String & file_name) const;
+#endif
     std::unique_ptr<ReadBufferFromFileBase> readFileByObjectKey(const BackupFileInfo & info) const;
 
     /// Copies a lightweight-snapshot (object-key) entry to the destination through a live write buffer

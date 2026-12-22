@@ -46,6 +46,9 @@
 #include <boost/multi_index/ordered_index.hpp>
 #include <boost/multi_index/global_fun.hpp>
 #include <boost/range/iterator_range_core.hpp>
+#if CLICKHOUSE_CLOUD
+#include <Access/EnabledMaskingPolicies.h>
+#endif
 
 namespace DB
 {
@@ -1340,7 +1343,7 @@ public:
         const MutationsSnapshotPtr & mutations,
         const ContextPtr & query_context
 #if CLICKHOUSE_CLOUD
-        , const EnabledMaskingPoliciesPtr & enabled_masking_policies
+        , const EnabledMaskingPoliciesPtr & enabled_masking_policies = nullptr
 #endif
         );
 

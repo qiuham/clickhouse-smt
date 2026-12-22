@@ -1,0 +1,189 @@
+#pragma once
+
+#include <Storages/MergeTree/MergeTreeData.h>
+#include <Storages/MergeTree/MergeTreeMutationStatus.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeMutationEntry.h>
+#include <Interpreters/CancellationCode.h>
+#include <Common/Logger.h>
+#include <Common/ZooKeeper/IKeeper.h>
+
+#include <atomic>
+#include <condition_variable>
+#include <map>
+#include <mutex>
+#include <optional>
+
+
+namespace zkutil
+{
+class ZooKeeper;
+using ZooKeeperPtr = std::shared_ptr<ZooKeeper>;
+}
+
+namespace DB
+{
+
+class StorageSharedMergeTree;
+
+/** The mutations and the structure versions of a SharedMergeTree table as this replica knows them (design 5.7): the entries of
+  * `{table}/mutations`, by partition and mutation version (as the mutation part of ReplicatedMergeTreeQueue), the completion of
+  * each entry, and the application of new structure versions in the order of ReplicatedMergeTreeAltersSequence.
+  *
+  * Official traces: `Mutations::applySharedData` (the name), the mutation entry of RMT, `finished_mutations_to_keep`,
+  * `replicated_max_mutations_in_one_entry`; how the official class is cut is not known [推断].
+  *
+  * A round (update()) runs in the first stage of the parts updater, also while SYSTEM STOP VIRTUAL PARTS UPDATE holds: it reads
+ * `mutations` and `{table}/metadata` with a watch (a pure structure ALTER changes only `metadata` and `columns`, and the watch
+ * is what wakes the other replicas), the entries that changed, the instances of the affected partitions, decides the completion
+ * of the unfinished entries by reading Keeper directly (the four conditions of design 5.7), and cancels the local executions of
+ * entries killed meanwhile. The structure is applied separately (applyStructure()), only by the paths that may advance it (the
+ * parts updater after update(), the waits of ALTER, the insert that rewrites a part, the startup): update() never replaces the
+ * structure, so alter() may call it while it holds the alter lock (no self-deadlock).
+ *
+ * applyStructure() applies one structure version at a time, in the order of ReplicatedMergeTreeAltersSequence (metadata stage
+ * -> data stage -> next metadata stage):
+ *   - local version v; an ALTER entry of version v that is not done and not killed: its data stage is not done, stay;
+ *   - otherwise the smallest ALTER entry above v whose data stage is not done is applied exactly (the structure stored in that
+ *     entry), so nothing above it is applied while its data part is not done everywhere (the ALTER mutation k is executed only
+ *     by replicas at version k);
+ *   - otherwise the latest `metadata` and `columns` (read as one pair, re-checked for a change during the read) are applied,
+ *     jumping over pure metadata versions.
+ * The local structure is replaced first, `replicas/<r>/metadata_version` is set last; a failure keeps the version for the next
+ * round (as executeMetadataAlter), and the published version is remembered so that a failed write of it is retried even when
+ * the local version does not grow.
+ */
+class SharedMergeTreeMutations
+{
+public:
+    struct Status
+    {
+        SharedMergeTreeMutationEntryPtr entry;
+        int32_t node_version = 0;
+        bool is_done = false;
+        time_t finish_time = 0;
+        String latest_failed_part;
+        time_t latest_fail_time = 0;
+        String latest_fail_reason;
+        String latest_fail_error_code_name;
+    };
+    using StatusPtr = std::shared_ptr<Status>;
+    using ByPartition = std::map<String, std::map<Int64, StatusPtr>>;
+    explicit SharedMergeTreeMutations(StorageSharedMergeTree & storage_);
+
+    void update(const zkutil::ZooKeeperPtr & zookeeper, Coordination::WatchCallbackPtr watch);
+    /// Applies the next structure version(s) of the table (design 5.7, ReplicatedMergeTreeAltersSequence). Called only by the
+    /// paths that may advance the structure: the parts updater after update(), the waits of ALTER, the insert that rewrites a
+    /// part, the startup. It is never called from update(), so alter() may update() while it holds the alter lock.
+    void applyStructure(const zkutil::ZooKeeperPtr & zookeeper);
+    /// A new Keeper session: what this replica published about itself is gone with the old session.
+    void invalidateSession();
+
+    bool hasEntries() const;
+    MutationCounters getCounters() const;
+    std::map<String, MutationCommands> getUnfinishedCommands() const;
+    std::vector<MergeTreeMutationStatus> getStatus() const;
+    MergeTreeData::MutationsSnapshotPtr getSnapshot(const MergeTreeData::IMutationsSnapshot::Params & params) const;
+
+    /// The selection of the part mutations, the same for way A and way B (as ReplicatedMergeTreeMergePredicate::
+    /// getExpectedMutationVersion): the version to mutate the part to and the alter version of the last ALTER entry included.
+    struct Expected
+    {
+        Int64 mutation_version = 0;
+        Int32 alter_version = -1;
+    };
+    std::optional<Expected> getExpectedMutationVersion(const MergeTreeData::DataPartPtr & part) const;
+
+    /// The commands to apply to `part` to bring it to `desired_version`, and the entries (path, version of the node) the commit
+    /// checks: a KILL changes the version of its entry, and the commit then fails.
+    struct CommandsToApply
+    {
+        MutationCommands commands;
+        std::vector<std::pair<String, int32_t>> entries;
+        Strings ids;
+        /// The instance of the partition (the czxid of `block_numbers/<p>`) the entries apply to.
+        int64_t partition_instance = 0;
+    };
+    std::optional<CommandsToApply> getCommandsForPart(const MergeTreeData::DataPartPtr & part, Int64 desired_version) const;
+
+    /// The instance of a partition as the last round read it (the czxid of `block_numbers/<p>`): 0 if it is not known.
+    int64_t getPartitionInstance(const String & partition_id) const;
+    bool hasUnfinishedEntriesForPartition(const String & partition_id) const;
+
+    /// The failures stay in the memory of this replica (design 5.7).
+    void noteFailure(const Strings & ids, const String & part_name, int code, const String & reason);
+
+    /// `mutations_sync` / `alter_sync` (design 5.7): the completion conditions hold and the result is in the local set; for
+    /// `sync_level >= 2` it also waits until the target replicas applied it (the remote wait of design step 10).
+    void waitForMutation(const zkutil::ZooKeeperPtr & zookeeper, const String & znode_name, UInt64 sync_level, ContextPtr query_context);
+    /// The local structure is at least `version`.
+    void waitForMetadataVersion(const zkutil::ZooKeeperPtr & zookeeper, Int32 version, ContextPtr query_context);
+
+    /// KILL MUTATION: `is_killed = 1` with the version of the entry (idempotent).
+    CancellationCode kill(const zkutil::ZooKeeperPtr & zookeeper, const String & mutation_id);
+
+    /// Removes the finished entries but the last `finished_mutations_to_keep` (called by OutdatedPartsQuorumThread, which knows
+    /// that no inactive replica within the cutoff blocks the removal): only a continuous prefix of finished entries; an ALTER
+    /// entry stays while some part (active or outdated) or some active replica is at an older structure version.
+    void truncate(const zkutil::ZooKeeperPtr & zookeeper);
+
+    /// The instance of every partition known (also used by the reads of the table).
+    std::map<String, int64_t> getPartitionInstances() const;
+
+    /// The commands of the ALTER entries with a version in (from_version, to_version], in the order of their versions (an
+    /// insert made with the older structure is converted with them, design 5.7 item 6): DROP and RENAME first, then the casts,
+    /// then the new columns. The entries needed for a conversion are not truncated while a part at the older structure exists.
+    MutationCommands getAlterCommands(Int32 from_version, Int32 to_version) const;
+
+    /// A snapshot of the mutations to execute (not killed, in the current instance of their partitions) for the merge
+    /// predicate (design 5.7): as ReplicatedMergeTreeQueue::getCurrentMutationVersion / getNextMutationVersion
+    /// (ReplicatedMergeTreeQueue.cpp:2012-2039), two parts may merge only when their current mutation version is the same.
+    struct MergeState
+    {
+        std::map<String, std::map<Int64, StatusPtr>> by_partition;
+        Int64 getCurrentMutationVersion(const String & partition_id, Int64 data_version) const;
+        Int64 getNextMutationVersion(const String & partition_id, Int64 data_version) const;
+    };
+    std::shared_ptr<const MergeState> getMergeState() const;
+
+private:
+    class Snapshot;
+
+    void updateImpl(const zkutil::ZooKeeperPtr & zookeeper, Coordination::WatchCallbackPtr watch);
+    /// Design 5.7, the completion of `entry`: in every affected partition that is still the instance of the entry, (1) no
+    /// committing block number below the version, then (2) read directly from Keeper: no part record (not covered by a drop
+    /// range) and no intention result with a data version below it. Patch parts come with step 9.
+    bool checkDone(const zkutil::ZooKeeperPtr & zookeeper, const SharedMergeTreeMutationEntry & entry) const;
+    void applyStructureVersion(const zkutil::ZooKeeperPtr & zookeeper, Int32 version, const String & metadata_str, const String & columns_str);
+    /// Writes `replicas/<r>/metadata_version` (and the per-replica copies of `metadata` and `columns`, if they exist) and
+    /// remembers the published version: a failed write is retried by the next applyStructure() even if the local version
+    /// did not grow (design 5.7, as executeMetadataAlter).
+    void publishReplicaMetadataVersion(const zkutil::ZooKeeperPtr & zookeeper, Int32 version, const String & metadata_str, const String & columns_str);
+    /// Rebuilds the indices from `by_znode` and `partition_instances`.
+    void rebuildLocked();
+    void checkWaitInterrupted(const ContextPtr & query_context) const;
+
+    StorageSharedMergeTree & storage;
+    LoggerPtr log;
+
+    /// One round at a time (the updater and a waiting query may run one).
+    std::mutex update_mutex;
+    /// One structure application at a time (several paths may call applyStructure() at once: the parts updater, the waits of
+    /// ALTER, concurrent inserts that rewrite parts, the startup). Kept apart from update_mutex so alter() may hold the alter
+    /// lock and call update() without waiting for a structure application.
+    std::mutex apply_structure_mutex;
+
+    mutable std::mutex mutex;
+    std::condition_variable changed;
+    std::map<String, StatusPtr> by_znode;
+    /// The entries to execute: not killed, in the current instance of the partition.
+    ByPartition by_partition;
+    /// The entries for the reads (on-fly conversions): also the killed ALTER entries, whose structure stays (design 5.7).
+    ByPartition by_partition_for_reads;
+    std::map<String, int64_t> partition_instances;
+    MutationCounters counters;
+    /// The last structure version written to `replicas/<r>/metadata_version` in this session; -1 until the first write. Reset
+    /// by invalidateSession() (a new session).
+    std::atomic<Int32> published_replica_metadata_version {-1};
+};
+
+}

@@ -195,6 +195,14 @@ public:
     /// (see `WriteSettings::inline_file_max_bytes`).
     virtual bool supportsInlineData() const { return false; }
 
+#if CLICKHOUSE_CLOUD
+    /// The inline threshold the storage itself asks for the file at `path` (0: none); the writer takes the larger of it and
+    /// `WriteSettings::inline_file_max_bytes`. [推断] How the official build passes a table's
+    /// shared_merge_tree_blobs_list_inline_file_max_bytes to the writer is not public; the writers of parts take
+    /// Context::getWriteSettings(), which does not know the table.
+    virtual size_t getInlineFileMaxBytes(const std::string & /* path */) const { return 0; }
+#endif
+
     /// Returns true if underlying blob ids generator uses random.
     virtual bool areBlobPathsRandom() const = 0;
 

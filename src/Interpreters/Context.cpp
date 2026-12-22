@@ -119,6 +119,11 @@
 #include <Interpreters/Cluster.h>
 #include <Interpreters/InterserverIOHandler.h>
 #include <Interpreters/Context.h>
+#if CLICKHOUSE_CLOUD
+#include <Backups/BackupsHelper.h>
+#include <Server/StatelessWorker/StatelessWorkersProvider.h>
+#include <Storages/SharedMergeTree/PartsKillerThread.h>
+#endif
 #include <Interpreters/DDLWorker.h>
 #include <Interpreters/DDLTask.h>
 #include <Interpreters/HypotheticalObjectStore.h>
@@ -454,6 +459,7 @@ namespace ServerSetting
     extern const ServerSettingsBool dictionaries_lazy_load;
     extern const ServerSettingsInt32 os_threads_nice_value_zookeeper_client_send_receive;
     extern const ServerSettingsBool enforce_keeper_component_tracking;
+    extern const ServerSettingsUInt64 max_zookeeper_pooled_connections;
     extern const ServerSettingsUInt64 max_table_size_to_drop;
     extern const ServerSettingsUInt64 max_partition_size_to_drop;
     extern const ServerSettingsUInt64 max_part_num_to_warn;
@@ -521,6 +527,14 @@ struct ContextSharedPart : boost::noncopyable
 
     mutable zkutil::ZooKeeperPtr zookeeper TSA_GUARDED_BY(zookeeper_mutex);                 /// Client for ZooKeeper.
     ConfigurationPtr zookeeper_config TSA_GUARDED_BY(zookeeper_mutex);                      /// Stores zookeeper configs
+    /// Server-level pooled ZooKeeper sessions (official setting `max_zookeeper_pooled_connections`, step 11).
+    struct PooledSlot
+    {
+        zkutil::ZooKeeperPtr zookeeper;
+        UInt64 generation = 0;
+    };
+    mutable std::mutex zookeeper_pool_mutex;
+    std::vector<PooledSlot> zookeeper_pool TSA_GUARDED_BY(zookeeper_pool_mutex);
 
     ConfigurationPtr sensitive_data_masker_config;
 
@@ -673,6 +687,13 @@ struct ContextSharedPart : boost::noncopyable
     OnceFlag distributed_schedule_pool_initialized;
     mutable BackgroundSchedulePoolPtr distributed_schedule_pool TSA_GUARDED_BY(schedule_pools_mutex); /// A thread pool that can run different jobs in background (used for distributed sends)
     OnceFlag message_broker_schedule_pool_initialized;
+#if CLICKHOUSE_CLOUD
+    /// The server-wide threads of SharedMergeTree, created on first use (Context::getPartsKillerThread, getSnapshotCleanerThread).
+    mutable std::mutex shared_merge_tree_threads_mutex;
+    mutable std::shared_ptr<SharedMergeTreeServerThread> parts_killer_thread TSA_GUARDED_BY(shared_merge_tree_threads_mutex);
+    mutable std::shared_ptr<SharedMergeTreeServerThread> snapshot_cleaner_thread TSA_GUARDED_BY(shared_merge_tree_threads_mutex);
+    bool shared_merge_tree_threads_shut_down TSA_GUARDED_BY(shared_merge_tree_threads_mutex) = false;
+#endif
     mutable BackgroundSchedulePoolPtr message_broker_schedule_pool TSA_GUARDED_BY(schedule_pools_mutex); /// A thread pool that can run different jobs in background (used for message brokers, like RabbitMQ and Kafka)
     OnceFlag iceberg_schedule_pool_initialized;
     mutable BackgroundSchedulePoolPtr iceberg_schedule_pool TSA_GUARDED_BY(schedule_pools_mutex); /// A thread pool that runs background metadata refresh for all active Iceberg tables
@@ -1079,6 +1100,27 @@ struct ContextSharedPart : boost::noncopyable
         for (const auto & cache_data : FileCacheFactory::instance().getUniqueInstances())
             cache_data->cache->deactivateBackgroundOperations();
 
+#if CLICKHOUSE_CLOUD
+        /// The server-wide threads of SharedMergeTree stop before the schedule pools are joined, and, like the MergeTree
+        /// background executors above, before the database catalog: DatabaseCatalog::shutdown() can throw, which would skip
+        /// a stop placed after it and leave the threads stuck on GlobalThreadPool. Tables are still registered; their shutdown
+        /// (which runs during DatabaseCatalog::shutdown()) unregisters through the never-throwing
+        /// unregisterSharedMergeTreeTable(), so a thread that is already stopped is a no-op.
+        {
+            std::shared_ptr<SharedMergeTreeServerThread> delete_parts_killer_thread;
+            std::shared_ptr<SharedMergeTreeServerThread> delete_snapshot_cleaner_thread;
+            {
+                std::lock_guard lock(shared_merge_tree_threads_mutex);
+                shared_merge_tree_threads_shut_down = true;
+                delete_parts_killer_thread = std::move(parts_killer_thread);
+                delete_snapshot_cleaner_thread = std::move(snapshot_cleaner_thread);
+            }
+            for (auto * thread : {delete_parts_killer_thread.get(), delete_snapshot_cleaner_thread.get()})
+                if (thread)
+                    thread->shutdown();
+        }
+#endif
+
         LOG_TRACE(log, "Shutting down database catalog");
         DatabaseCatalog::shutdown([this]()
         {
@@ -1227,6 +1269,17 @@ struct ContextSharedPart : boost::noncopyable
         }
         if (delete_zookeeper)
             delete_zookeeper->finalize("shutdown");
+
+        std::vector<zkutil::ZooKeeperPtr> delete_pooled_zookeepers;
+        {
+            std::lock_guard lock(zookeeper_pool_mutex);
+            for (auto & slot : zookeeper_pool)
+                if (slot.zookeeper)
+                    delete_pooled_zookeepers.push_back(std::move(slot.zookeeper));
+            zookeeper_pool.clear();
+        }
+        for (auto & zk : delete_pooled_zookeepers)
+            zk->finalize("shutdown");
 
         std::map<String, zkutil::ZooKeeperPtr> delete_auxiliary_zookeepers;
         {
@@ -5765,6 +5818,47 @@ BackgroundSchedulePoolPtr Context::getDistributedSchedulePool() const
     return shared->distributed_schedule_pool;
 }
 
+#if CLICKHOUSE_CLOUD
+SharedMergeTreeServerThread & Context::getPartsKillerThread() const
+{
+    std::lock_guard lock(shared->shared_merge_tree_threads_mutex);
+    if (shared->shared_merge_tree_threads_shut_down)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The server-wide threads of SharedMergeTree are asked for after the shutdown");
+    if (!shared->parts_killer_thread)
+        shared->parts_killer_thread = PartsKillerThread::create();
+    return *shared->parts_killer_thread;
+}
+
+SharedMergeTreeServerThread & Context::getSnapshotCleanerThread() const
+{
+    std::lock_guard lock(shared->shared_merge_tree_threads_mutex);
+    if (shared->shared_merge_tree_threads_shut_down)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The server-wide threads of SharedMergeTree are asked for after the shutdown");
+    if (!shared->snapshot_cleaner_thread)
+        shared->snapshot_cleaner_thread = SnapshotCleanerThread::create();
+    return *shared->snapshot_cleaner_thread;
+}
+
+void Context::unregisterSharedMergeTreeTable(const StorageSharedMergeTree & table) const
+{
+    /// Never throws: a table whose shutdown runs after the server-wide threads are stopped (an exceptional or a delayed
+    /// destruction) must not be interrupted here. The threads are copied under the lock and unregistered outside it: their
+    /// unregisterTable() waits for the running round, and holding the global mutex meanwhile would block every CREATE/ATTACH
+    /// and the server shutdown (and could deadlock with a worker thread releasing the last table reference).
+    std::shared_ptr<SharedMergeTreeServerThread> parts_killer;
+    std::shared_ptr<SharedMergeTreeServerThread> snapshot_cleaner;
+    {
+        std::lock_guard lock(shared->shared_merge_tree_threads_mutex);
+        parts_killer = shared->parts_killer_thread;
+        snapshot_cleaner = shared->snapshot_cleaner_thread;
+    }
+    if (parts_killer)
+        parts_killer->unregisterTable(&table);
+    if (snapshot_cleaner)
+        snapshot_cleaner->unregisterTable(&table);
+}
+#endif
+
 BackgroundSchedulePoolPtr Context::getMessageBrokerSchedulePool() const
 {
     callOnce(shared->message_broker_schedule_pool_initialized, [&] {
@@ -6172,6 +6266,51 @@ zkutil::ZooKeeperPtr Context::getZooKeeper() const
     }
 
     return shared->zookeeper;
+}
+
+Context::PooledZooKeeper Context::getPooledZooKeeper(const String & key) const
+{
+    auto component_guard = Coordination::setCurrentComponent("Context::getPooledZooKeeper");
+    const UInt64 max_connections = getServerSettings()[ServerSetting::max_zookeeper_pooled_connections];
+    if (max_connections == 0)
+        return {getZooKeeper(), 0};
+
+    ConfigurationPtr zookeeper_config_copy;
+    {
+        std::lock_guard lock(shared->zookeeper_mutex);
+        zookeeper_config_copy = shared->zookeeper_config;
+    }
+
+    std::lock_guard pool_lock(shared->zookeeper_pool_mutex);
+    /// A deterministic binding of the table key to a slot: no per-table map, so no unbounded growth over CREATE/DROP.
+    const size_t slot_index = std::hash<String>{}(key) % max_connections;
+    if (shared->zookeeper_pool.size() <= slot_index)
+        shared->zookeeper_pool.resize(slot_index + 1);
+
+    auto & slot = shared->zookeeper_pool[slot_index];
+    if (!slot.zookeeper)
+    {
+        const auto & config = zookeeper_config_copy ? *zookeeper_config_copy : getConfigRef();
+        zkutil::ZooKeeperArgs args(config, zkutil::getZooKeeperConfigName(config));
+        args.send_receive_os_threads_nice_value = getServerSettings()[ServerSetting::os_threads_nice_value_zookeeper_client_send_receive];
+        args.enforce_component_tracking = getServerSettings()[ServerSetting::enforce_keeper_component_tracking];
+        /// Every pooled slot needs its own session fence path: `check_session_valid` checks the session node version of
+        /// the server UUID path, and sharing it with the main session (or another slot) would make one session's
+        /// initSession kill the others on their next checked multi (step 11).
+        args.sessions_path = (fs::path(args.sessions_path) / ("pool_" + std::to_string(slot_index))).string();
+        slot.zookeeper = zkutil::ZooKeeper::create(std::move(args), getZooKeeperLog(), getAggregatedZooKeeperLog());
+        slot.generation = 1;
+        if (isServerCompletelyStarted())
+            slot.zookeeper->setServerCompletelyStarted();
+    }
+    else if (slot.zookeeper->expired())
+    {
+        slot.zookeeper = slot.zookeeper->startNewSession();
+        ++slot.generation;
+        if (isServerCompletelyStarted())
+            slot.zookeeper->setServerCompletelyStarted();
+    }
+    return {slot.zookeeper, slot.generation};
 }
 
 int64_t Context::getZooKeeperLastZXIDSeen() const
@@ -8510,6 +8649,13 @@ void Context::setServerCompletelyStarted()
             for (auto & zk : shared->auxiliary_zookeepers)
                 zk.second->setServerCompletelyStarted();
         }
+
+        {
+            std::lock_guard lock(shared->zookeeper_pool_mutex);
+            for (auto & slot : shared->zookeeper_pool)
+                if (slot.zookeeper)
+                    slot.zookeeper->setServerCompletelyStarted();
+        }
     }
 
     std::lock_guard lock(shared->mutex);
@@ -9244,5 +9390,27 @@ Poco::Timespan HTTPContext::getSendTimeout() const
 {
     return context->getSettingsRef()[Setting::http_send_timeout];
 }
+
+
+#if CLICKHOUSE_CLOUD
+/// The Context members that Context.h declares under CLICKHOUSE_CLOUD. The features behind them (snapshot mounts, Shared Catalog,
+/// stateless workers) are not supported in this build.
+void Context::setSnapshotMountProvenanceToPersist(std::shared_ptr<const SnapshotMountProvenance> provenance)
+{
+    /// computeSnapshotMountProvenance() never produces one in this build.
+    if (provenance)
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Restoring a table as a mount of a snapshot is not supported in this build");
+}
+
+void Context::setVersionToWaitSharedCatalog(UInt64) const
+{
+    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Shared Catalog is not supported in this build");
+}
+
+std::shared_ptr<StatelessWorkersProvider> Context::getStatelessWorkersProvider() const
+{
+    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Discovery of stateless workers is not supported in this build");
+}
+#endif
 
 }

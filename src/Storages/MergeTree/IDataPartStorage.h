@@ -1,6 +1,10 @@
 #pragma once
 #include <Core/NamesAndTypes.h>
 #include <Disks/WriteMode.h>
+#include "config.h"
+#if CLICKHOUSE_CLOUD
+#include <Disks/DiskCommitTransactionOptions.h>
+#endif
 #include <IO/ReadBufferFromFileBase.h>
 #include <IO/WriteBufferFromFileBase.h>
 #include <IO/WriteSettings.h>
@@ -390,6 +394,12 @@ public:
     /// It may be flush of buffered data or similar.
     virtual void precommitTransaction() = 0;
     virtual bool hasActiveTransaction() const = 0;
+#if CLICKHOUSE_CLOUD
+    virtual TransactionCommitOutcomeVariant tryCommitTransaction(const TransactionCommitOptionsVariant & options) = 0;
+    virtual void undoTransaction() = 0;
+    virtual void serializeAuxiliaryInfo(WriteBuffer & out) const = 0;
+    virtual void deserializeAuxiliaryInfo(ReadBuffer & in) = 0;
+#endif
 
     /// Returns true if underlying filesystem is case-insensitive,
     /// e.g. file_name and FILE_NAME are the same files.

@@ -70,6 +70,11 @@ class SystemLogs;
 
 class ColumnsDescription;
 struct ContextSharedPart;
+#if CLICKHOUSE_CLOUD
+struct SnapshotMountProvenance;
+class StatelessWorkersProvider;
+class SharedMergeTreeServerThread;
+#endif
 class ContextAccess;
 class ContextAccessWrapper;
 class Field;
@@ -1243,6 +1248,19 @@ public:
     bool isUnderRestore() const { return is_under_restore; }
     void setUnderRestore(bool under_restore) { is_under_restore = under_restore; }
 
+#if CLICKHOUSE_CLOUD
+    void setSnapshotMountProvenanceToPersist(std::shared_ptr<const SnapshotMountProvenance> provenance);
+    void setVersionToWaitSharedCatalog(UInt64 version) const;
+    std::shared_ptr<StatelessWorkersProvider> getStatelessWorkersProvider() const;
+    /// The server-wide threads of SharedMergeTree (PartsKillerThread, SnapshotCleanerThread): created when the first table asks
+    /// for them, stopped and destroyed by the shutdown of the server (as the schedule pools).
+    SharedMergeTreeServerThread & getPartsKillerThread() const;
+    SharedMergeTreeServerThread & getSnapshotCleanerThread() const;
+    /// Removes the table from both server-wide threads if they are still there. Never throws: after the threads are shut down
+    /// (or were never created) it is a no-op, so the shutdown of a delayed table is never interrupted.
+    void unregisterSharedMergeTreeTable(const class StorageSharedMergeTree & table) const;
+#endif
+
     String getDefaultFormat() const;    /// If default_format is not specified, some global default format is returned.
     void setDefaultFormat(const String & name);
 
@@ -1520,6 +1538,15 @@ public:
     /// If the current session is expired at the time of the call, synchronously creates and returns a new session with the startNewSession() call.
     /// If no ZooKeeper configured, throws an exception.
     std::shared_ptr<zkutil::ZooKeeper> getZooKeeper() const;
+    /// The server-level lazy pool of ZooKeeper sessions (official setting `max_zookeeper_pooled_connections`, step 11).
+    /// `key` (the table's Keeper path) is bound to one fixed slot; the returned generation changes when the session of that
+    /// slot expired and was renewed (the caller must drop what it cached from the old session and fence again).
+    struct PooledZooKeeper
+    {
+        std::shared_ptr<zkutil::ZooKeeper> zookeeper;
+        UInt64 generation = 0;
+    };
+    PooledZooKeeper getPooledZooKeeper(const String & key) const;
     /// Same as above but return a zookeeper connection from auxiliary_zookeepers configuration entry.
     std::shared_ptr<zkutil::ZooKeeper> getAuxiliaryZooKeeper(const String & name) const;
     /// If name == "default", same as getZooKeeper(), otherwise same as getAuxiliaryZooKeeper().
