@@ -479,7 +479,7 @@ echo "== F9 review 2. a session lost while another replica ALTERs: the same proc
 mk rc9 "$FAST" "(k UInt64, v String)" "ORDER BY k"
 q1 "INSERT INTO d.rc9 $S VALUES (1, 'a')"
 check "rc9: s1 is registered before the pause" "1" "$(zcount "$Z/replicas/s1' AND name = 'is_active")"
-RC9_LINES=$(grep -c . $T/s1/server.log); RC9_PID=$(cat $T/s1.pid)
+RC9_LINES=$(wc -l < $T/s1/server.log); RC9_PID=$(cat $T/s1.pid)
 kill -STOP $RC9_PID
 check "rc9: the session of the paused s1 expired" "0" "$(wait_eq 9602 "SELECT count() FROM system.zookeeper WHERE path = '$Z/replicas/s1' AND name = 'is_active'" 0 60)"
 q2 "ALTER TABLE d.rc9 ADD COLUMN z UInt32 DEFAULT 3 SETTINGS alter_sync = 0"
@@ -496,34 +496,69 @@ check "rd: the table exists on both replicas" "1|1" "$(q1 "SELECT count() FROM s
 q1 "INSERT INTO rd.t $S VALUES (1)"
 rd_digest() { q1 "SELECT value FROM system.zookeeper WHERE path = '/$SMT_RUN/rd/replicas/s1|$1' AND name = 'digest'"; }
 RD1=$(rd_digest r1); RD2=$(rd_digest r2)
+is_num() { [[ "$1" =~ ^[0-9]+$ ]] && echo 1 || echo 0; }
+check "rd: both digests are numbers before the ALTER" "1|1" "$(is_num "$RD1")|$(is_num "$RD2")"
 timeout 120 "$CH" client --port 9601 --database rd -q "ALTER TABLE rd.t ADD COLUMN z UInt32 DEFAULT 4 SETTINGS alter_sync = 2" > $T/f9-rd2.out 2>&1 < /dev/null
+check "rd: the ALTER succeeds" "0" "$?"
+check "rd: the definition in the database has the column" "1" "$(q1 "SELECT count() FROM system.zookeeper WHERE path = '/$SMT_RUN/rd/metadata' AND name = 't' AND value LIKE '%\`z\` UInt32%'")"
 check "rd: both replicas have the column" "UInt32|UInt32" "$(q1 "SELECT type FROM system.columns WHERE database = 'rd' AND table = 't' AND name = 'z'")|$(wait_eq 9602 "SELECT type FROM system.columns WHERE database = 'rd' AND table = 't' AND name = 'z'" UInt32 60)"
-check "rd: both digests in Keeper advanced" "1|1" "$([ "$(rd_digest r1)" != "$RD1" ] && echo 1 || echo 0)|$([ "$(rd_digest r2)" != "$RD2" ] && echo 1 || echo 0)"
-RD_L1=$(grep -c . $T/s1/server.log); RD_L2=$(grep -c . $T/s2/server.log)
+check "rd: an ALTER of the structure and the comment together is refused before the table (InterpreterAlterQuery)" "1|0" "$(timeout 60 "$CH" client --port 9601 --database rd -q "ALTER TABLE rd.t MODIFY COMMENT 'x', ADD COLUMN y UInt32" 2>&1 < /dev/null | grep -c QUERY_IS_PROHIBITED)|$(q1 "SELECT count() FROM system.columns WHERE database = 'rd' AND table = 't' AND name = 'y'")"
+RD1B=$(rd_digest r1); RD2B=$(rd_digest r2)
+check "rd: both digests in Keeper advanced to a new number" "1|1|1|1" "$(is_num "$RD1B")|$(is_num "$RD2B")|$([ "$RD1B" != "$RD1" ] && echo 1 || echo 0)|$([ "$RD2B" != "$RD2" ] && echo 1 || echo 0)"
+RD_L1=$(wc -l < $T/s1/server.log); RD_L2=$(wc -l < $T/s2/server.log)
 stop_pid $T/s1.pid; stop_pid $T/s2.pid
 start_server 1 || exit 1; start_server 2 || exit 1
 check "rd: the table is readable after the restart of both" "4|4" "$(wait_eq 9601 "SELECT z FROM rd.t" 4 60)|$(wait_eq 9602 "SELECT z FROM rd.t" 4 60)"
-rd_init() { tail -n +$(($2 + 1)) $T/$1/server.log | grep 'DatabaseReplicated\|DDLWorker(rd)' | grep -c "$3"; }
-check "rd: the replication of the database was initialized again" "1|1" "$([ $(rd_init s1 $RD_L1 'Trying to initialize replication') -gt 0 ] && echo 1 || echo 0)|$([ $(rd_init s2 $RD_L2 'Trying to initialize replication') -gt 0 ] && echo 1 || echo 0)"
-check "rd: no replica is lost by its digest" "0|0" "$(tail -n +$((RD_L1 + 1)) $T/s1/server.log | grep -c 'Replica seems to be lost')|$(tail -n +$((RD_L2 + 1)) $T/s2/server.log | grep -c 'Replica seems to be lost')"
+rd_active() { wait_eq 9601 "SELECT count() FROM system.zookeeper WHERE path = '/$SMT_RUN/rd/replicas/s1|$1' AND name = 'active'" 1 60; }
+rd_log() { tail -n +$(($2 + 1)) $T/$1/server.log | grep -c "$3"; }
+check "rd: both replicas of the database are active again" "1|1" "$(rd_active r1)|$(rd_active r2)"
+check "rd: this start finished the initialization" "1|1" "$([ $(rd_log s1 $RD_L1 'DDLWorker(rd).*Finishing replica initialization') -gt 0 ] && echo 1 || echo 0)|$([ $(rd_log s2 $RD_L2 'DDLWorker(rd).*Finishing replica initialization') -gt 0 ] && echo 1 || echo 0)"
+check "rd: no replica is lost by its digest" "0|0" "$(rd_log s1 $RD_L1 'Replica seems to be lost')|$(rd_log s2 $RD_L2 'Replica seems to be lost')"
+check "rd: the digests did not change" "$RD1B|$RD2B" "$(rd_digest r1)|$(rd_digest r2)"
+# A new replica of the database creates the table from the definition in Keeper, which must have the column.
+R=$(q2 "DROP DATABASE rd SYNC"); check "rd: r2 dropped its database" "0||0" "$?|$R|$(q2 "SELECT count() FROM system.databases WHERE name = 'rd'")"
+R=$(q2 "CREATE DATABASE rd ENGINE = Replicated('/$SMT_RUN/rd', 's1', 'r3')"); check "rd: r3 is created and active" "0||1" "$?|$R|$(rd_active r3)"
+check "rd: a new replica gets the table with the column" "UInt32|4" "$(wait_eq 9602 "SELECT type FROM system.columns WHERE database = 'rd' AND table = 't' AND name = 'z'" UInt32 60)|$(wait_eq 9602 "SELECT z FROM rd.t" 4 60)"
+
+echo "== F9 review 4. an ALTER in a Replicated database is sent again with the operations of its DDL task when the version of mutations moves"
+R1=$(q1 "CREATE DATABASE re ENGINE = Replicated('/$SMT_RUN/re', 's1', 'r1')"); R2=$(q2 "CREATE DATABASE re ENGINE = Replicated('/$SMT_RUN/re', 's1', 'r2')")
+check "re: both replicas created" "|" "$R1|$R2"
+timeout 60 "$CH" client --port 9601 --database re -q "CREATE TABLE re.t (k UInt64, v UInt64) ENGINE = SharedMergeTree ORDER BY k" > $T/f9-re0.out 2>&1 < /dev/null
+check "re: the table is created on both" "0|1" "$?|$(wait_eq 9602 "SELECT count() FROM system.tables WHERE database = 're' AND name = 't'" 1 60)"
+REZ=$(q1 "SELECT zookeeper_path FROM system.replicas WHERE database = 're' AND table = 't'")
+re_version() { q1 "SELECT version FROM system.zookeeper WHERE path = '$REZ' AND name = 'mutations'"; }
+REV=$(re_version)
+for _ in $(seq 1 20000); do echo "INSERT INTO system.zookeeper (name, path, value) SETTINGS async_insert = 0 SELECT 'mutations', '$REZ', '';"; done > $T/f9-re.sql
+"$CH" client --port 9602 --queries-file $T/f9-re.sql > $T/f9-reb.out 2>&1 < /dev/null & REB=$!   # Moves the version of `mutations` all the time.
+REF=0; for i in $(seq 1 12); do timeout 90 "$CH" client --port 9601 --database re -q "ALTER TABLE re.t ADD COLUMN c$i UInt32 DEFAULT $i SETTINGS distributed_ddl_task_timeout = 60, alter_sync = 1" > $T/f9-re$i.out 2>&1 < /dev/null || { REF=$((REF + 1)); tail -c 300 $T/f9-re$i.out; }; done
+check "re: the version was still moving after the last ALTER" "1|1" "$(kill -0 $REB 2>/dev/null && echo 1 || echo 0)|$([ $(re_version) -gt $((REV + 100)) ] && echo 1 || echo 0)"
+kill $REB 2>/dev/null; wait $REB 2>/dev/null
+check "re: twelve ALTERs finished on every host" "0" "$REF"
+check "re: both replicas and the definition have the columns" "12|12|1" "$(q1 "SELECT count() FROM system.columns WHERE database = 're' AND table = 't' AND name LIKE 'c%'")|$(wait_eq 9602 "SELECT count() FROM system.columns WHERE database = 're' AND table = 't' AND name LIKE 'c%'" 12 60)|$(q1 "SELECT count() FROM system.zookeeper WHERE path = '/$SMT_RUN/re/metadata' AND name = 't' AND value LIKE '%c12%'")"
 
 echo "== F9 review 2. a patch publish with an unknown outcome is decided by its memo id"
-mk pm9 "$FAST, $LWS" "(id UInt64, c1 UInt64)" "ORDER BY id"
+mk pm9 "$FAST, $LWS, max_bytes_to_merge_at_max_space_in_pool = 1" "(id UInt64, c1 UInt64)" "ORDER BY id"
 q1 "INSERT INTO d.pm9 $S VALUES (1, 1)"
 memos() { q1 "SELECT count() FROM system.zookeeper WHERE path IN (SELECT '$Z/memo_ids/' || name FROM system.zookeeper WHERE path = '$Z/memo_ids')"; }
-patch_objects() { local d; d=$(q1 "SELECT value FROM system.zookeeper WHERE path = '$Z' AND name = 'path_on_disk'"); zcount "/$SMT_RUN/${d%/}' AND name LIKE 'patch-%"; }
+patch_objects() { local d; d=$(q1 "SELECT value FROM system.zookeeper WHERE path = '$Z' AND name = 'path_on_disk'"); q1 "SELECT arraySort(groupArray(name)) FROM system.zookeeper WHERE path = '/$SMT_RUN/${d%/}' AND name LIKE 'patch-%'"; }
+patch_locks() { q1 "SELECT count() FROM system.zookeeper WHERE path IN (SELECT '$Z/block_numbers/' || name FROM system.zookeeper WHERE path = '$Z/block_numbers') AND name LIKE 'block-%'"; }
+armed() { q1 "SELECT enabled FROM system.fail_points WHERE name = 'smt_commit_write_zk_fail_$1'"; }   # A ONCE failpoint: 0 after it fired.
 LWU="SETTINGS enable_lightweight_update = 1"
 q1 "UPDATE d.pm9 SET c1 = c1 + 1 WHERE 1 $LWU"
 check "pm9: the insert and the patch have one memo id each" "2" "$(memos)"
 q1 "SYSTEM ENABLE FAILPOINT smt_commit_write_zk_fail_after_op"
-check "pm9: applied, response lost: the update succeeds" "" "$(q1 "UPDATE d.pm9 SET c1 = c1 + 1 WHERE 1 $LWU")"
+check "pm9: the failure after the operation is armed" "1" "$(armed after_op)"
+R=$(q1 "UPDATE d.pm9 SET c1 = c1 + 1 WHERE 1 $LWU"); RC=$?
+check "pm9: applied, response lost: the update succeeds, the failure fired" "0||0" "$RC|$R|$(armed after_op)"
 q1 "SYSTEM DISABLE FAILPOINT smt_commit_write_zk_fail_after_op"
-check "pm9: applied once" "3|3" "$(q1 "SELECT c1 FROM d.pm9 SETTINGS apply_patch_parts = 1")|$(memos)"
+check "pm9: applied once, no lock left" "3|3|0" "$(q1 "SELECT c1 FROM d.pm9 SETTINGS apply_patch_parts = 1")|$(memos)|$(patch_locks)"
 PM9_OBJ=$(patch_objects)
 q1 "SYSTEM ENABLE FAILPOINT smt_commit_write_zk_fail_before_op"
-check "pm9: not sent: the update fails" "1" "$(q1 "UPDATE d.pm9 SET c1 = c1 + 1 WHERE 1 $LWU" | grep -c KEEPER_EXCEPTION)"
+check "pm9: the failure before the operation is armed" "1" "$(armed before_op)"
+R=$(q1 "UPDATE d.pm9 SET c1 = c1 + 1 WHERE 1 $LWU"); RC=$?
+check "pm9: not sent: the update fails, the failure fired" "1|1|0" "$([ $RC != 0 ] && echo 1 || echo 0)|$(echo "$R" | grep -c KEEPER_EXCEPTION)|$(armed before_op)"
 q1 "SYSTEM DISABLE FAILPOINT smt_commit_write_zk_fail_before_op"
-check "pm9: nothing applied, no memo id, no object left" "3|3|1" "$(q1 "SELECT c1 FROM d.pm9 SETTINGS apply_patch_parts = 1")|$(memos)|$([ "$(patch_objects)" -le "$PM9_OBJ" ] && echo 1 || echo 0)"
+check "pm9: nothing applied, no memo id, no object, no lock left" "3|3|$PM9_OBJ|0" "$(q1 "SELECT c1 FROM d.pm9 SETTINGS apply_patch_parts = 1")|$(memos)|$(patch_objects)|$(patch_locks)"
 q1 "UPDATE d.pm9 SET c1 = c1 + 1 WHERE 1 $LWU"
 check "pm9: the next update succeeds" "4" "$(q1 "SELECT c1 FROM d.pm9 SETTINGS apply_patch_parts = 1")"
 

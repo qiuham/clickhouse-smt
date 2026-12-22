@@ -341,3 +341,32 @@ openai 另提的“解析失败的变更条目”：`update()` 原来记日志�
 
 新增测试（`fixfull_test.sh`）：断线期间别的副本 ALTER、原进程恢复可写（rc9）；Replicated 库两副本 digest 前进、重启不判丢失（rd）；补丁发布“已提交但丢回复”和“没发出去”两种结果（pm9）。
 没有测试覆盖的：分区冲突和结构升版同时发生后的补丁重算（现有故障点停在发布前的版本检查之前，触发不到）。
+
+## 二十、F9 代码审查第 3 轮修改记录（2026-12-22）
+
+依据：`review-openai-f9-code-3.md`、`review-agy-f9-code-3.md`。代码在 `f9-r2`，这一轮的改动是 `git diff 889d49023 HEAD`。编译和测试改在 coder 的 smt pod 上做（配置同旧基线：不关 JIT/DWARF/BLAKE3，S3 用 WEKA）。
+
+改了的：
+- **分片更新线程丢重试（两家都提）**：`update()` 或 `applyStructure()` 抛错、或返回 false，都按 `shared_merge_tree_max_parts_update_backoff_ms` 重试，不再等 idle 周期。`applyStructure` 循环 100 次仍不稳定改为返回 false。两个函数加 `[[nodiscard]]`。
+- **Replicated 库的公共建表定义没跟着 ALTER 更新（openai 2、agy S4，既有问题）**：照 `StorageReplicatedMergeTree.cpp:7140–7151`，把 DDL 任务的操作和 `{db}/metadata/<表>` 放进 ALTER 的同一个 multi；带库事务时确定没提交就照 `:7195` 抛 `CANNOT_ASSIGN_ALTER`，由 DDLWorker 重试。
+- **agy S1**：补丁冲突重算前先释放旧的补丁块号锁。
+- **测试**：`rd` 改核退出码、digest 是数字且变化、公共定义含新列、两端 `active` 出现、`Finishing replica initialization`、重启后 digest 不变，并加“新库副本从公共定义建表”；`pm9` 核故障真的注入、对象目录名集合不变、没有剩余块号锁，并禁后台合并。
+
+不改的（请复审确认，不同意就说）：
+- **辅助 Keeper 的库（openai 3）**：RMT 的 `executeMetadataAlter`（`StorageReplicatedMergeTree.cpp:6757–6775`）同样用表的 Keeper 会话建库事务，没有任何检查。按“不比官方保守”的原则不加拒绝，记入已知限制。
+- **补丁重算时列被删，先报 `NO_SUCH_COLUMN_IN_TABLE`（openai 4）**：没有错误发布；用户重试同一条 UPDATE 也是这个错误，报它比报“可重试的 ABORTED”更准确。
+- **桶重选次数上限（agy S2）**：每次重选要求当前分钟的桶是开着的，已关的桶不会重开，不会原地空转。
+- openai 的其它建议（异常锁按实例释放、非 Coordination 异常、L>H）：没有正常路径能触发，不在 F9 内扩大范围，记入总账。
+
+第 4 轮 agy 提的“混合设置/注释的 ALTER 在 Replicated 库里抛 LOGICAL_ERROR”：触发不了。`InterpreterAlterQuery.cpp:325–340` 的 `validateReplicatedDatabaseSegments`（`:672` 调用）在进表之前就以 `QUERY_IS_PROHIBITED` 拒绝，对所有引擎生效。不改代码，`rd` 段加一条断言守住。
+
+第 4 轮 openai（`review-openai-f9-code-4.md`）的处理：
+- 1（DDL 任务重试后可能漏写 `finished`）：不走 DDLWorker 重试。库事务的操作只取出一次、每次发送都带上（`ZooKeeperMultiRequest` 构造时深拷贝请求），SMT 原来的循环照常重试；上文“确定没提交就抛 `CANNOT_ASSIGN_ALTER`”作废。版本落后（`metadata` 的 CheckVersion 失败）仍和 RMT 一样抛出。加两个分片的测试（`re`）。
+- 2（辅助 Keeper 的库）：不改，agy 认可。RMT 用同一写法；不同路径时整批失败并报错，只有 default 上恰好有同路径的另一个 Replicated 库才会写错。记入总账的已知限制。
+- 3、4（`pm9`、`rd` 的断言）：改用 `system.fail_points` 判断故障是否触发；核 DROP/CREATE 的退出码和 r3 的 `active`。
+
+第 5 轮：agy 放行（`review-agy-f9-code-5.md`）；openai（`review-openai-f9-code-5.md`）确认三条原地重试正确、辅助 Keeper 接受为已知限制，另提两条：
+- 非初始分片遇表版本落后，经 DDLWorker 重试会漏写 `finished`：**不改**。抛的错误与 `StorageReplicatedMergeTree.cpp:7185–7193` 相同，消费状态操作的是官方 `DDLWorker`，RMT 一样；要求 Replicated 库有多个分片，SMT 靠共享存储，不分片部署。记入总账（官方已有问题）。
+- `re` 的两个分片实际是同一张表：改成单分片两副本，由初始执行者撞 `mutations` 版本，仍覆盖“带库事务的 multi 重发”。
+
+测试（smt pod，代码 `6ca726778`，二进制 sha256 开头 `2eb0b42f186c0984`，2026-12-22 20:20–20:37 北京时间，`run_parallel.sh` 8 组并行）：25 组中 24 组全过，fixfull 148/0（含 rc9、rd、re、pm9）。`step5-blobs` 有 2 条失败，查明是测试竞争：先写待删记录、后写它的锁，中间 PartsKiller 正常删掉了记录，后写的锁又把父节点建成空值。改成一条 INSERT（一个 multi）同时写入后，step5、step5-blobs 各 58/0。官方 stateless 全量 20:43 开始跑（轮名 `smt-r1`，并发 32）。

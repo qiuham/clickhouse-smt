@@ -118,8 +118,8 @@ check "rows" "3" "$(q1 "SELECT sum(k) FROM d.sn")"
 echo "== 5. a broken condemned record is counted and kept; a lock held by someone else is a conflict"
 mk b "$NOBG, $FAST" "$NOBG, $FAST"; ZB=$Z
 q1 "INSERT INTO system.zookeeper (name, path, value) $S VALUES ('all_7_7_0', '$ZB/condemned_parts', 'garbage')"
-q1 "INSERT INTO system.zookeeper (name, path, value) $S VALUES ('all_8_8_0', '$ZB/condemned_parts', 'format version: 1\\npartition: all\\nrecord_czxid: 1\\nmoved_zxid: 1\\n')"
-q1 "INSERT INTO system.zookeeper (name, path, value) $S VALUES ('lock', '$ZB/condemned_parts/all_8_8_0', 'someone')"
+# The record and its lock in one Keeper multi: the PartsKiller must not remove the record before the lock exists.
+q1 "INSERT INTO system.zookeeper (name, path, value) $S VALUES ('all_8_8_0', '$ZB/condemned_parts', 'format version: 1\\npartition: all\\nrecord_czxid: 1\\nmoved_zxid: 1\\n'), ('lock', '$ZB/condemned_parts/all_8_8_0', 'someone')"
 L0=$(ev 9602 SharedMergeTreeCondemnedPartsLockConflict)
 sleep 4
 check "broken record kept and shown" "all_7_7_0,all_8_8_0|1" "$(records $ZB condemned_parts)|$(q1 "SELECT broken FROM system.shared_merge_tree_condemned_parts WHERE table = 'b' AND part_name = 'all_7_7_0'")"
