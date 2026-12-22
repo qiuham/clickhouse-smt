@@ -315,3 +315,29 @@ F16 节（openai 建议）：两次 ATTACH 都断言退出码 0；第二次后 s
 | 测试 | `fixfull_test.sh` 增加纯结构中间版 v2/H3、本地 v0 不匹配 v_stop、L=v_stop 的读写、M4 0/1 预算、kc 退出码与表/本次启动日志限定；窗口 1 的 RENAME 原值改为非默认哨兵。step8 保持第 17 节语义 | 受限调度池、真实 CAS 故障注入和 CheckStat 重读仍 ≤ 的确定性覆盖另列未覆盖，不用固定 sleep 冒充 |
 
 测试（smt pod，二进制 sha256 开头 `56e4f7042a968ec0`，2026-12-21 北京时间下午）：fixfull 116/0，step2 112/0，step11 50/0；官方 stateless 受影响测试 25 OK、0 FAIL。step4–step10、step12 当时在重跑，结果没有取回（之后 coder 连不上），不算通过。全量 run_all.sh、全量 stateless 未跑。
+
+## 十九、F9 代码审查第 2 轮修改记录（2026-12-22）
+
+依据：`review-openai-f9-code-2.md`（7 条必须改）、`review-agy-f9-code-2.md`（2 条必须改，与前者第 2、6、7 条重合）。代码在 GitHub 分支 `f9-r2`，相对 `ae8442fdb` 的改动见 `2026-12-22-f9-impl-r2.diff`。**本节写时还没编译完、没跑测试。**
+
+| 条 | 改法 |
+|---|---|
+| 1 恢复时读的先后 | 先读稳定的公共结构对，再 `update()` 刷新 ALTER 条目；L ≥ H 分支核对 `checkTableStructure` 返回的版本，和先前读到的不同就 Failed 重试 |
+| 2 重连后永久只读 | 恢复替换不再看 `partial_shutdown_event` |
+| 3 Replicated 库 | `applyStructureVersion` 照 RMT：先查 `canExecuteReplicatedMetadataAlter`，再带 `ZooKeeperMetadataTransaction(is_initial_query=false)`；副本版本仍在本地落盘后单独发布（与 RMT 不同：RMT 放进同一事务；F9 护栏要求节点值不能早于本地结构） |
+| 4 副本实例 | `publishReplicaMetadataVersion` 的 czxid 必填，补发也核对 |
+| 5 补丁冲突重算 | 重算前核版本值和节点 czxid；重算取到的快照版本变了也报结构变更的 ABORTED |
+| 6 补丁对象清理 | `onFinish` 第 2 阶段用一个 `SCOPE_EXIT`：明确未提交就逐件删除（单件出错不影响其它），已提交或结果未知就不删 |
+| 7 补丁结果未知 | 补丁的发布 multi 也带 `CheckStat(桶)` + `Create(memo_ids/<桶>/<memo id>)`，和普通写入共用 `SharedMergeTreePublishMemo`；非用户错误、或没有响应的错误都先 fence 再按 memo 判定；无法判定报 `UNKNOWN_STATUS_OF_TRANSACTION` 并保留对象 |
+
+agy 建议的处理：
+- S1：两次紧挨着的库状态查询删掉一次；落盘前的表身份由 `DatabaseOrdinary::alterTable` 的 UUID 校验负责，不另加。
+- S2、S3：已含在第 4、5 条。S5：两个官方头文件显式包含 `config.h`（同 `AccessControl.h`）。S6：测试笔误已删。
+- S4 不改：每个 ALTER 条目创建时都写入 `metadata_str`，没有“版本等于 L 但结构为空”的写入路径。
+
+openai 另提的“解析失败的变更条目”：`update()` 原来记日志后跳过，等于把未完成的 ALTER 当作不存在。改成照 `ReplicatedMergeTreeQueue::updateMutations`：解析失败直接抛出、下一轮重试；读条目时除 `ZNONODE` 外的错误也抛出。
+
+新增 Keeper 用法登记：`memo_ids/<桶>/` 每个补丁发布多一个节点，清理和普通写入相同，不新增路径。
+
+新增测试（`fixfull_test.sh`）：断线期间别的副本 ALTER、原进程恢复可写（rc9）；Replicated 库两副本 digest 前进、重启不判丢失（rd）；补丁发布“已提交但丢回复”和“没发出去”两种结果（pm9）。
+没有测试覆盖的：分区冲突和结构升版同时发生后的补丁重算（现有故障点停在发布前的版本检查之前，触发不到）。

@@ -397,7 +397,6 @@ MID9_LOG_LINES=$(grep -c . $T/s1/server.log)
 stop_pid $T/s1.pid
 kc "set '$Z/replicas/s1/metadata_version' '0'" >/dev/null
 check "replica version reset succeeds" "0" "$?"
-check "M1: forcing the old node to v0 succeeds" "0" "$?"
 check "M1: the persisted node really is v0 before the restart" "0" "$(kc "get '$Z/replicas/s1/metadata_version'")"
 q2 "ALTER TABLE d.mid9 ADD COLUMN z UInt32 DEFAULT 9 SETTINGS alter_sync = 1"  # v3, while s1 is down
 start_server 1 || exit 1
@@ -475,6 +474,58 @@ check "the stale CREATE fails instead of registering v0" "1" "$(grep -Ec 'INCOMP
 check "no s2 replica node was left behind" "0" "$(q1 "SELECT count() FROM system.zookeeper WHERE path = '$Z/replicas' AND name = 's2'")"
 q2 "CREATE TABLE d.rg9 UUID '$U' (k UInt64, v String, z UInt32 DEFAULT 4) ENGINE = SharedMergeTree ORDER BY k SETTINGS $FAST"
 check "registration with the current structure succeeds" "1" "$(q1 "SELECT count() FROM system.zookeeper WHERE path = '$Z/replicas' AND name = 's2'")"
+
+echo "== F9 review 2. a session lost while another replica ALTERs: the same process restores its structure and writes again"
+mk rc9 "$FAST" "(k UInt64, v String)" "ORDER BY k"
+q1 "INSERT INTO d.rc9 $S VALUES (1, 'a')"
+check "rc9: s1 is registered before the pause" "1" "$(zcount "$Z/replicas/s1' AND name = 'is_active")"
+RC9_LINES=$(grep -c . $T/s1/server.log); RC9_PID=$(cat $T/s1.pid)
+kill -STOP $RC9_PID
+check "rc9: the session of the paused s1 expired" "0" "$(wait_eq 9602 "SELECT count() FROM system.zookeeper WHERE path = '$Z/replicas/s1' AND name = 'is_active'" 0 60)"
+q2 "ALTER TABLE d.rc9 ADD COLUMN z UInt32 DEFAULT 3 SETTINGS alter_sync = 0"
+kill -CONT $RC9_PID
+check "rc9: s1 restored v1 without a process restart" "1|UInt32|0" "$(wait_eq 9602 "SELECT value FROM system.zookeeper WHERE path = '$Z/replicas/s1' AND name = 'metadata_version'" 1 90)|$(wait_eq 9601 "SELECT type FROM system.columns WHERE database = 'd' AND table = 'rc9' AND name = 'z'" UInt32 60)|$(wait_eq 9601 "SELECT is_readonly FROM system.replicas WHERE database = 'd' AND table = 'rc9'" 0 60)"
+check "rc9: it went through the replacement during a reconnect" "1" "$([ $(tail -n +$((RC9_LINES + 1)) $T/s1/server.log | grep 'Replacing the unproven local structure' | grep -c 'd.rc9') -gt 0 ] && echo 1 || echo 0)"
+q1 "INSERT INTO d.rc9 (k, v) $S VALUES (2, 'b')"
+check "rc9: writable again" "2|6" "$(q1 "SELECT count() FROM d.rc9")|$(q1 "SELECT sum(z) FROM d.rc9")"
+
+echo "== F9 review 2. a Replicated database: the structure applied in the background commits the digest of the database"
+q1 "CREATE DATABASE rd ENGINE = Replicated('/$SMT_RUN/rd', 's1', 'r1')"; q2 "CREATE DATABASE rd ENGINE = Replicated('/$SMT_RUN/rd', 's1', 'r2')"
+timeout 120 "$CH" client --port 9601 --database rd -q "CREATE TABLE rd.t (k UInt64) ENGINE = SharedMergeTree ORDER BY k" > $T/f9-rd.out 2>&1 < /dev/null
+check "rd: the table exists on both replicas" "1|1" "$(q1 "SELECT count() FROM system.tables WHERE database = 'rd' AND name = 't'")|$(wait_eq 9602 "SELECT count() FROM system.tables WHERE database = 'rd' AND name = 't'" 1 60)"
+q1 "INSERT INTO rd.t $S VALUES (1)"
+rd_digest() { q1 "SELECT value FROM system.zookeeper WHERE path = '/$SMT_RUN/rd/replicas/s1|$1' AND name = 'digest'"; }
+RD1=$(rd_digest r1); RD2=$(rd_digest r2)
+timeout 120 "$CH" client --port 9601 --database rd -q "ALTER TABLE rd.t ADD COLUMN z UInt32 DEFAULT 4 SETTINGS alter_sync = 2" > $T/f9-rd2.out 2>&1 < /dev/null
+check "rd: both replicas have the column" "UInt32|UInt32" "$(q1 "SELECT type FROM system.columns WHERE database = 'rd' AND table = 't' AND name = 'z'")|$(wait_eq 9602 "SELECT type FROM system.columns WHERE database = 'rd' AND table = 't' AND name = 'z'" UInt32 60)"
+check "rd: both digests in Keeper advanced" "1|1" "$([ "$(rd_digest r1)" != "$RD1" ] && echo 1 || echo 0)|$([ "$(rd_digest r2)" != "$RD2" ] && echo 1 || echo 0)"
+RD_L1=$(grep -c . $T/s1/server.log); RD_L2=$(grep -c . $T/s2/server.log)
+stop_pid $T/s1.pid; stop_pid $T/s2.pid
+start_server 1 || exit 1; start_server 2 || exit 1
+check "rd: the table is readable after the restart of both" "4|4" "$(wait_eq 9601 "SELECT z FROM rd.t" 4 60)|$(wait_eq 9602 "SELECT z FROM rd.t" 4 60)"
+rd_init() { tail -n +$(($2 + 1)) $T/$1/server.log | grep 'DatabaseReplicated\|DDLWorker(rd)' | grep -c "$3"; }
+check "rd: the replication of the database was initialized again" "1|1" "$([ $(rd_init s1 $RD_L1 'Trying to initialize replication') -gt 0 ] && echo 1 || echo 0)|$([ $(rd_init s2 $RD_L2 'Trying to initialize replication') -gt 0 ] && echo 1 || echo 0)"
+check "rd: no replica is lost by its digest" "0|0" "$(tail -n +$((RD_L1 + 1)) $T/s1/server.log | grep -c 'Replica seems to be lost')|$(tail -n +$((RD_L2 + 1)) $T/s2/server.log | grep -c 'Replica seems to be lost')"
+
+echo "== F9 review 2. a patch publish with an unknown outcome is decided by its memo id"
+mk pm9 "$FAST, $LWS" "(id UInt64, c1 UInt64)" "ORDER BY id"
+q1 "INSERT INTO d.pm9 $S VALUES (1, 1)"
+memos() { q1 "SELECT count() FROM system.zookeeper WHERE path IN (SELECT '$Z/memo_ids/' || name FROM system.zookeeper WHERE path = '$Z/memo_ids')"; }
+patch_objects() { local d; d=$(q1 "SELECT value FROM system.zookeeper WHERE path = '$Z' AND name = 'path_on_disk'"); zcount "/$SMT_RUN/${d%/}' AND name LIKE 'patch-%"; }
+LWU="SETTINGS enable_lightweight_update = 1"
+q1 "UPDATE d.pm9 SET c1 = c1 + 1 WHERE 1 $LWU"
+check "pm9: the insert and the patch have one memo id each" "2" "$(memos)"
+q1 "SYSTEM ENABLE FAILPOINT smt_commit_write_zk_fail_after_op"
+check "pm9: applied, response lost: the update succeeds" "" "$(q1 "UPDATE d.pm9 SET c1 = c1 + 1 WHERE 1 $LWU")"
+q1 "SYSTEM DISABLE FAILPOINT smt_commit_write_zk_fail_after_op"
+check "pm9: applied once" "3|3" "$(q1 "SELECT c1 FROM d.pm9 SETTINGS apply_patch_parts = 1")|$(memos)"
+PM9_OBJ=$(patch_objects)
+q1 "SYSTEM ENABLE FAILPOINT smt_commit_write_zk_fail_before_op"
+check "pm9: not sent: the update fails" "1" "$(q1 "UPDATE d.pm9 SET c1 = c1 + 1 WHERE 1 $LWU" | grep -c KEEPER_EXCEPTION)"
+q1 "SYSTEM DISABLE FAILPOINT smt_commit_write_zk_fail_before_op"
+check "pm9: nothing applied, no memo id, no object left" "3|3|1" "$(q1 "SELECT c1 FROM d.pm9 SETTINGS apply_patch_parts = 1")|$(memos)|$([ "$(patch_objects)" -le "$PM9_OBJ" ] && echo 1 || echo 0)"
+q1 "UPDATE d.pm9 SET c1 = c1 + 1 WHERE 1 $LWU"
+check "pm9: the next update succeeds" "4" "$(q1 "SELECT c1 FROM d.pm9 SETTINGS apply_patch_parts = 1")"
 
 check "no LOGICAL_ERROR in the logs" "0" "$(cat $T/s1/server.err.log $T/s2/server.err.log 2>/dev/null | grep -c 'LOGICAL_ERROR\|Logical error')"
 echo "PASS=$PASS FAIL=$FAIL"
