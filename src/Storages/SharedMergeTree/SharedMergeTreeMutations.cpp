@@ -126,10 +126,19 @@ public:
             {
                 if (seen_all_metadata_mutations || alter_version > params.metadata_version)
                     continue;
-                if (alter_version > part_metadata_version)
+                if (alter_version <= part_metadata_version)
+                    seen_all_metadata_mutations = true;
+                else if (entry->block_numbers.contains(partition_id))
                     addSupportedCommands(entry->commands, mutation_version, result);
                 else
-                    seen_all_metadata_mutations = true;
+                {
+                    /// CLEAR changes the data and not the structure: it belongs only to the partitions the ALTER was assigned to
+                    /// (one of them with IN PARTITION, and none that was created later).
+                    MutationCommands structure_commands;
+                    std::ranges::copy_if(entry->commands, std::back_inserter(structure_commands),
+                        [](const MutationCommand & command) { return !command.clear; });
+                    addSupportedCommands(structure_commands, mutation_version, result);
+                }
             }
             else if (!seen_all_data_mutations)
             {
