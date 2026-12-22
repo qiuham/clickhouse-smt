@@ -37,6 +37,9 @@ public:
     void onFinish() override;
 
 private:
+    /// Drops the parts that were not published and removes their objects.
+    void undoParts();
+
     /// One patch part, written and waiting for the publish.
     struct PartToCommit
     {
@@ -55,6 +58,8 @@ private:
     ContextPtr context;
     bool allow_retry = true;
     LoggerPtr log;
+    /// The files of all the patch parts: committed together with their records (see onFinish()).
+    DiskTransactionPtr disk_transaction;
     std::vector<PartToCommit> parts_to_commit;
 };
 

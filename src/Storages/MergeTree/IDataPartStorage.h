@@ -397,6 +397,9 @@ public:
 #if CLICKHOUSE_CLOUD
     virtual TransactionCommitOutcomeVariant tryCommitTransaction(const TransactionCommitOptionsVariant & options) = 0;
     virtual void undoTransaction() = 0;
+    /// As beginTransaction(), but the operations go into a transaction owned by the caller, who commits or undoes it: several
+    /// parts are published by one commit.
+    virtual void joinTransaction(DiskTransactionPtr shared_transaction) = 0;
     virtual void serializeAuxiliaryInfo(WriteBuffer & out) const = 0;
     virtual void deserializeAuxiliaryInfo(ReadBuffer & in) = 0;
 #endif

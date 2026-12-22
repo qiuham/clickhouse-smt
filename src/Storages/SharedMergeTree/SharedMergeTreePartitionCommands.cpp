@@ -996,6 +996,7 @@ void StorageSharedMergeTree::truncate(const ASTPtr &, const StorageMetadataPtr &
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::truncate");
     /// As RMT: the work is done in Keeper, selects need not wait for it (StorageReplicatedMergeTree::truncate).
     table_holder.release();
+    assertNotReadonly();
     assertWritable(*this);
     auto check_interrupted = makeCheckInterrupted(*this);
     const fs::path table_path = zookeeper_path;
@@ -1472,6 +1473,7 @@ void StorageSharedMergeTree::movePartitionToTable(const StoragePtr & dest_table,
     dest->delayInsertOrThrowIfNeeded(nullptr, query_context, true);
     assertSameSharedDisk(*this, *dest);
     assertWritable(*this);
+    dest->assertNotReadonly();
     assertWritable(*dest);
 
     const String partition_id = getPartitionIDFromQuery(partition, query_context);

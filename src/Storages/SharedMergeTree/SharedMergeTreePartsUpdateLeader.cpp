@@ -307,12 +307,14 @@ std::optional<SharedMergeTreePartsUpdateLeader::LeaderInfo> SharedMergeTreeParts
         throw zkutil::KeeperException::fromPath(code, root);
     std::sort(zones.begin(), zones.end());
 
-    /// Only a replica that is active NOW with exactly the generation written into its election node may be a leader, and a
+    /// Only a replica that is active with exactly the generation written into its election node may be a leader, and a
     /// node with another generation must never be treated as one (old session / reconnected replica). Filtering happens
     /// before duplicate-replica deduplication, so a new node of a restarted replica is not hidden behind a stale one.
-    auto fresh_replicas = storage.replica_set.get(zookeeper, /*fresh=*/ true);
+    /// The cached set, kept by its watches: this runs in every update of every replica, and a fresh read asks Keeper about all
+    /// the replicas. The caller checks the generation of the chosen leader in Keeper and reads Keeper itself if it is gone.
+    auto replicas = storage.replica_set.get(zookeeper);
     std::map<String, int64_t> active_generations;
-    for (const auto & replica : fresh_replicas->replicas)
+    for (const auto & replica : replicas->replicas)
         if (replica.active && replica.active_czxid != 0)
             active_generations[replica.name] = replica.active_czxid;
 

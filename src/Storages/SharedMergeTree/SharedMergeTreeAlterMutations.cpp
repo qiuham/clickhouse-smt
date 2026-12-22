@@ -139,10 +139,6 @@ void StorageSharedMergeTree::setTableStructure(const StorageID & table_id, const
 void StorageSharedMergeTree::checkAlterIsPossible(const AlterCommands & commands, ContextPtr local_context) const
 {
     MergeTreeData::checkAlterIsPossible(commands, local_context);
-    /// As StorageReplicatedMergeTree (R:6879-6886): `table_readonly` is not supported, also inside a mixed ALTER.
-    for (const auto & command : commands)
-        if (command.type == AlterCommand::MODIFY_SETTING && command.settings_changes.tryGet("table_readonly"))
-            throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The `table_readonly` setting is not supported for {}", getName());
     /// One shared disk: a TTL that moves parts has nowhere to move them (design 5.8).
     auto metadata_handle = getInMemoryMetadataPtr(local_context, false);
     StorageInMemoryMetadata future_metadata = *metadata_handle;
@@ -285,7 +281,7 @@ void StorageSharedMergeTree::mutate(const MutationCommands & commands, ContextPt
     /// As StorageReplicatedMergeTree::mutate (R:8479-8618): the block numbers of the affected partitions are taken, then one
     /// multi checks the version of `mutations` and creates the entry, so a later entry has larger block numbers everywhere.
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::mutate");
-    assertWritableForAlter();
+    assertNotReadonly();
     delayMutationOrThrowIfNeeded(&partial_shutdown_event, query_context);
 
     SharedMergeTreeMutationEntry entry;
@@ -380,6 +376,9 @@ void StorageSharedMergeTree::alter(const AlterCommands & commands, ContextPtr qu
     /// As StorageReplicatedMergeTree::alter (R:6858-7215).
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::alter");
     assertWritableForAlter();
+    /// As StorageMergeTree::alter: the settings can always be changed, so that `table_readonly` can be turned off.
+    if (!commands.isSettingsAlter())
+        assertNotReadonly();
 
     auto table_id = getStorageID();
     const auto & query_settings = query_context->getSettingsRef();
@@ -675,7 +674,7 @@ void StorageSharedMergeTree::waitForReplicasMetadataVersion(Int32 version, bool 
     /// `replication_wait_for_inactive_replica_timeout` (0: not at all, negative: forever).
     const Int64 inactive_timeout = query_context->getSettingsRef()[Setting::replication_wait_for_inactive_replica_timeout];
     const time_t start = time(nullptr);
-    while (true)
+    for (bool first = true;; first = false)
     {
         if (shutdown_called || partial_shutdown_event.tryWait(0))
             throw Exception(ErrorCodes::ABORTED, "The table is shut down while waiting");
@@ -683,7 +682,7 @@ void StorageSharedMergeTree::waitForReplicasMetadataVersion(Int32 version, bool 
             element->checkTimeLimit();
 
         auto zookeeper = getZooKeeper();
-        auto replicas = replica_set.get(zookeeper, /*fresh=*/ true);
+        auto replicas = replica_set.get(zookeeper, /*fresh=*/ first);   /// Then the watches keep it.
         Strings paths;
         std::vector<const SharedMergeTreeReplicaSet::Replica *> waited;
         for (const auto & replica : replicas->replicas)

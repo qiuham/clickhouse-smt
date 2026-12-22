@@ -170,16 +170,13 @@ void OutdatedPartsQuorumThread::trigger()
 void OutdatedPartsQuorumThread::run()
 {
     auto component_guard = Coordination::setCurrentComponent("OutdatedPartsQuorumThread::run");
-    if (!blocker.isCancelled())
+    try
     {
-        try
-        {
-            runImpl();
-        }
-        catch (...)
-        {
-            tryLogCurrentException(log, "Failed to confirm outdated parts");
-        }
+        runImpl();
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, "Failed to confirm outdated parts");
     }
     /// The period of the cleanup thread of ReplicatedMergeTree ([推断]: no setting of its own is known).
     const auto settings = storage.getSettings();
@@ -189,33 +186,19 @@ void OutdatedPartsQuorumThread::run()
     task->scheduleAfter(delay_ms);
 }
 
-std::optional<std::map<String, String>> OutdatedPartsQuorumThread::readReplicas(const zkutil::ZooKeeperPtr & zookeeper, int32_t & replicas_version)
+bool OutdatedPartsQuorumThread::updateInactiveReplicas(const SharedMergeTreeReplicaSet::Snapshot & snapshot, UInt64 session_timeout_ms)
 {
-    /// Fresh: the move checks the version of `replicas` read here.
-    auto snapshot = storage.replica_set.get(zookeeper, /*fresh=*/ true);
-    replicas_version = snapshot->replicas_version;
-
-    const auto settings = storage.getSettings();
-    time_t cutoff = (*settings)[MergeTreeSetting::shared_merge_tree_inactive_replica_cutoff_seconds].totalSeconds();
+    time_t cutoff = (*storage.getSettings())[MergeTreeSetting::shared_merge_tree_inactive_replica_cutoff_seconds].totalSeconds();
     if (cutoff == 0)
-        cutoff = static_cast<time_t>(2 * zookeeper->getSessionTimeoutMS() / 1000);
+        cutoff = static_cast<time_t>(2 * session_timeout_ms / 1000);
     const time_t now = time(nullptr);
 
-    std::map<String, String> result;
     std::map<String, Inactivity> still_inactive;
     bool blocked = false;
-    for (const auto & replica : snapshot->replicas)
+    for (const auto & replica : snapshot.replicas)
     {
-        if (replica.active)
-        {
-            if (!replica.has_host)
-                throw zkutil::KeeperException::fromPath(Coordination::Error::ZNONODE,
-                    fs::path(storage.zookeeper_path) / "replicas" / replica.name / "host");
-            result.emplace(replica.name, replica.host);
-            continue;
-        }
-        if (!replica.has_host)
-            continue;   /// The replica is being dropped.
+        if (replica.active || !replica.has_host)
+            continue;   /// Without `host` the replica is being dropped.
 
         /// Since when it is inactive: the first time this process saw it inactive in the same activation (`host` is set by
         /// every activation, so another mzxid restarts the time).
@@ -234,9 +217,43 @@ std::optional<std::map<String, String>> OutdatedPartsQuorumThread::readReplicas(
     }
     /// Only after a complete read: a failed read keeps the known times.
     inactive_replicas = std::move(still_inactive);
-    if (blocked)
+    return !blocked;
+}
+
+std::optional<std::map<String, String>> OutdatedPartsQuorumThread::readReplicas(const zkutil::ZooKeeperPtr & zookeeper, int32_t & replicas_version)
+{
+    /// Fresh: the move checks the version of `replicas` read here.
+    auto snapshot = storage.replica_set.get(zookeeper, /*fresh=*/ true);
+    replicas_version = snapshot->replicas_version;
+
+    std::map<String, String> result;
+    for (const auto & replica : snapshot->replicas)
+    {
+        if (!replica.active)
+            continue;
+        if (!replica.has_host)
+            throw zkutil::KeeperException::fromPath(Coordination::Error::ZNONODE,
+                fs::path(storage.zookeeper_path) / "replicas" / replica.name / "host");
+        result.emplace(replica.name, replica.host);
+    }
+    if (!updateInactiveReplicas(*snapshot, zookeeper->getSessionTimeoutMS()))
         return {};
     return result;
+}
+
+bool OutdatedPartsQuorumThread::isInGroup(const String & batch_name, const Strings & active_replicas) const
+{
+    /// The group of the batch: rendezvous hash of the batch name and the replica name ([推断] of the key).
+    const size_t group_size = std::max<UInt64>(1, (*storage.getSettings())[MergeTreeSetting::shared_merge_tree_outdated_parts_group_size]);
+    std::vector<std::pair<UInt64, String>> ranked;
+    ranked.reserve(active_replicas.size());
+    for (const auto & replica : active_replicas)
+        ranked.emplace_back(sipHash64(batch_name + "/" + replica), replica);
+    std::sort(ranked.begin(), ranked.end(), std::greater<>());
+    for (size_t i = 0; i < std::min(group_size, ranked.size()); ++i)
+        if (ranked[i].second == storage.replica_name)
+            return true;
+    return false;
 }
 
 void OutdatedPartsQuorumThread::cleanupUnusedPatches(const zkutil::ZooKeeperPtr & zookeeper)
@@ -333,8 +350,30 @@ void OutdatedPartsQuorumThread::runImpl()
     const fs::path table_path = storage.zookeeper_path;
     const auto settings = storage.getSettings();
 
+    /// The table-wide work (the truncation of the mutations, the unused patches, the old hashes and memo ids) belongs to the
+    /// parts update leaders, as RMT gives it to its leader ("a loose condition": several cleaners at a time are safe).
+    const bool is_leader = storage.parts_update_leader.isLeader();
+
+    /// The cached set says which batches are for this replica and since when the others are inactive. It is only a division of
+    /// the work: the decision below reads the replicas from Keeper.
+    auto cached_replicas = storage.replica_set.get(zookeeper);
+    updateInactiveReplicas(*cached_replicas, zookeeper->getSessionTimeoutMS());
+
     Strings batch_names = zookeeper->getChildren(table_path / "outdated_parts");
     std::sort(batch_names.begin(), batch_names.end());
+
+    /// Off: the outdated records are not advanced (design 6.2 item 6, [推断]).
+    std::set<String> own_batches;
+    if ((*settings)[MergeTreeSetting::shared_merge_tree_enable_outdated_parts_check])
+    {
+        const Strings active_replicas = cached_replicas->getActive();
+        for (const auto & name : batch_names)
+            if (isInGroup(name, active_replicas))
+                own_batches.insert(name);
+    }
+    /// A leader reads every batch, for the metric of the table; the others only their own.
+    if (!is_leader)
+        std::erase_if(batch_names, [&](const String & name) { return !own_batches.contains(name); });
 
     struct Batch
     {
@@ -375,13 +414,17 @@ void OutdatedPartsQuorumThread::runImpl()
             }
         }
     }
-    storage.updateKeeperMetric(CurrentMetrics::SharedMergeTreeOutdatedPartsInKeeper, storage.reported_outdated_parts, parts_in_keeper);
+    storage.updateKeeperMetric(CurrentMetrics::SharedMergeTreeOutdatedPartsInKeeper, storage.reported_outdated_parts, is_leader ? parts_in_keeper : 0);
+    if (!is_leader)
+        cached_stats_for_deduplication_hashes.clear();
+    if (!is_leader && batches.empty())
+        return;
 
     int32_t replicas_version = 0;
     auto replicas = readReplicas(zookeeper, replicas_version);
     /// The finished mutations are truncated by this thread too (design 5.7), when no inactive replica within the cutoff
     /// blocks it (MergeTreeSettings.cpp:1685-1691).
-    if (replicas)
+    if (is_leader && replicas)
     {
         try
         {
@@ -401,9 +444,8 @@ void OutdatedPartsQuorumThread::runImpl()
         }
     }
 
-    /// The old deduplication hashes and memo ids, by the parts update leaders (as RMT clears the blocks in its cleanup thread
-    /// on the leader, "a loose condition": several cleaners at a time are safe). Each in its own try: one does not stop the other.
-    if (storage.parts_update_leader.isLeader())
+    /// The old deduplication hashes and memo ids. Each in its own try: one does not stop the other.
+    if (is_leader)
     {
         try
         {
@@ -428,32 +470,14 @@ void OutdatedPartsQuorumThread::runImpl()
             tryLogCurrentException(log, "Failed to remove old memo ids");
         }
     }
-    else
-        cached_stats_for_deduplication_hashes.clear();
-
-    /// Off: the outdated records are not advanced (design 6.2 item 6, [推断]).
-    if (!(*settings)[MergeTreeSetting::shared_merge_tree_enable_outdated_parts_check] || batches.empty())
-        return;
     if (!replicas || !replicas->contains(storage.replica_name))
         return;
 
-    const size_t group_size = std::max<UInt64>(1, (*settings)[MergeTreeSetting::shared_merge_tree_outdated_parts_group_size]);
     const size_t at_once = std::max<UInt64>(1, (*settings)[MergeTreeSetting::shared_merge_tree_max_outdated_parts_to_process_at_once]);
 
     for (const auto & batch : batches)
     {
-        if (!batch.content)
-            continue;
-
-        /// The group of the batch: rendezvous hash of the batch name and the replica name ([推断] of the key).
-        std::vector<std::pair<UInt64, String>> ranked;
-        for (const auto & [replica, _] : *replicas)
-            ranked.emplace_back(sipHash64(batch.name + "/" + replica), replica);
-        std::sort(ranked.begin(), ranked.end(), std::greater<>());
-        bool in_group = false;
-        for (size_t i = 0; i < std::min(group_size, ranked.size()); ++i)
-            in_group |= ranked[i].second == storage.replica_name;
-        if (!in_group)
+        if (!batch.content || !own_batches.contains(batch.name))
             continue;
 
         ProfileEvents::increment(ProfileEvents::SharedMergeTreeOutdatedPartsConfirmationInvocations);

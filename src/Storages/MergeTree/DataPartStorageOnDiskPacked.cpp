@@ -610,6 +610,17 @@ void DataPartStorageOnDiskPacked::undoTransaction()
     writer.reset();
     is_precommitted = false;
 }
+
+void DataPartStorageOnDiskPacked::joinTransaction(DiskTransactionPtr shared_transaction)
+{
+    if (transaction || writer)
+        throw Exception(ErrorCodes::LOGICAL_ERROR,
+            "Uncommitted{}transaction already exists", has_shared_transaction ? " shared " : " ");
+
+    transaction = std::move(shared_transaction);
+    has_shared_transaction = true;
+    resetWriterFromTransaction();
+}
 #endif
 
 String DataPartStorageOnDiskPacked::getRelativeDataPath() const

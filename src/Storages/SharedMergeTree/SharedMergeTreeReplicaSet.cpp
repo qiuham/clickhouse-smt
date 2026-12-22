@@ -133,6 +133,18 @@ SharedMergeTreeReplicaSet::SharedMergeTreeReplicaSet(StorageSharedMergeTree & st
     refresh_trigger->fn = [this] { trigger(); };
     task = storage.getContext()->getSchedulePool()->createTask(storage.getStorageID(), log_name, [this] { run(); });
     task->deactivate();
+    watch = makeWatch();
+}
+
+SharedMergeTreeReplicaSet::Watch SharedMergeTreeReplicaSet::makeWatch() const
+{
+    auto changes = std::make_shared<std::atomic<UInt64>>(0);
+    auto callback = std::make_shared<Coordination::WatchCallback>([changes, trigger = refresh_trigger](const Coordination::WatchResponse &)
+    {
+        ++*changes;
+        trigger->notify();   /// refresh task, itself throttled to 200 ms
+    });
+    return {std::move(changes), std::move(callback)};
 }
 
 SharedMergeTreeReplicaSet::~SharedMergeTreeReplicaSet()
@@ -221,7 +233,7 @@ void SharedMergeTreeReplicaSet::invalidate()
 {
     std::lock_guard lock(mutex);
     cached.reset();
-    changed.reset();
+    watch = makeWatch();
     ++generation;
 }
 
@@ -229,6 +241,7 @@ void SharedMergeTreeReplicaSet::invalidate()
 SharedMergeTreeReplicaSet::SnapshotPtr SharedMergeTreeReplicaSet::get(const zkutil::ZooKeeperPtr & zookeeper, bool fresh)
 {
     uint64_t generation_at_start = 0;
+    Watch session_watch;
     {
         std::lock_guard lock(mutex);
         const time_t lifetime = (*storage.getSettings())[MergeTreeSetting::shared_merge_tree_replica_set_max_lifetime_seconds].totalSeconds();
@@ -236,7 +249,7 @@ SharedMergeTreeReplicaSet::SnapshotPtr SharedMergeTreeReplicaSet::get(const zkut
         const UInt64 age_ms = static_cast<UInt64>(std::chrono::duration_cast<std::chrono::milliseconds>(now - last_read_time).count());
         if (!fresh && cached)
         {
-            const bool marked_changed = changed && changed->load();
+            const bool marked_changed = watch.changes->load() != cached_changes;
             /// Lazy cache with a 200 ms throttle for watch-triggered changes; for the official special value 0 the cache is
             /// only valid within that window.
             if (!marked_changed && lifetime > 0 && time(nullptr) - cached->read_time < lifetime)
@@ -247,29 +260,25 @@ SharedMergeTreeReplicaSet::SnapshotPtr SharedMergeTreeReplicaSet::get(const zkut
                 return cached;
         }
         generation_at_start = generation;
+        session_watch = watch;
     }
-    return read(zookeeper, generation_at_start);
+    return read(zookeeper, generation_at_start, std::move(session_watch));
 }
 
-SharedMergeTreeReplicaSet::SnapshotPtr SharedMergeTreeReplicaSet::read(const zkutil::ZooKeeperPtr & zookeeper, uint64_t generation_at_start)
+SharedMergeTreeReplicaSet::SnapshotPtr SharedMergeTreeReplicaSet::read(
+    const zkutil::ZooKeeperPtr & zookeeper, uint64_t generation_at_start, Watch session_watch)
 {
     ProfileEvents::increment(ProfileEvents::SharedMergeTreeReplicaSetUpdatesFromZooKeeper);
     ProfileEventTimeIncrement<Microseconds> elapsed(ProfileEvents::SharedMergeTreeReplicaSetUpdatesFromZooKeeperMicroseconds);
 
-    /// The watches are set before the reads: a change during the read marks the result as changed at once.
-    auto new_changed = std::make_shared<std::atomic<bool>>(false);
-    auto trigger = refresh_trigger;
-    auto watch = std::make_shared<Coordination::WatchCallback>([new_changed, trigger](const Coordination::WatchResponse &)
-    {
-        new_changed->store(true);
-        trigger->notify();   /// refresh task, itself throttled to 200 ms
-    });
+    /// The counter is taken before the reads: a change during the read marks the result as changed at once.
+    const UInt64 changes_at_start = session_watch.changes->load();
 
     const fs::path replicas_path = fs::path(storage.zookeeper_path) / "replicas";
     auto result = std::make_shared<Snapshot>();
     result->read_time = time(nullptr);
     Coordination::Stat replicas_stat;
-    Strings names = zookeeper->getChildrenWatch(replicas_path, &replicas_stat, watch);
+    Strings names = zookeeper->getChildrenWatch(replicas_path, &replicas_stat, session_watch.callback);
     result->replicas_version = replicas_stat.version;
 
     Strings active_paths;
@@ -285,7 +294,7 @@ SharedMergeTreeReplicaSet::SnapshotPtr SharedMergeTreeReplicaSet::read(const zku
     std::vector<std::future<Coordination::ExistsResponse>> active_futures;
     active_futures.reserve(active_paths.size());
     for (const auto & active_path : active_paths)
-        active_futures.push_back(zookeeper->asyncTryExistsNoThrow(active_path, watch));
+        active_futures.push_back(zookeeper->asyncTryExistsNoThrow(active_path, session_watch.callback));
     for (size_t i = 0; i < names.size(); ++i)
     {
         Replica replica;
@@ -308,7 +317,7 @@ SharedMergeTreeReplicaSet::SnapshotPtr SharedMergeTreeReplicaSet::read(const zku
     }
     ProfileEvents::increment(ProfileEvents::SharedMergeTreeReplicaSetUpdatesFromZooKeeperRequests, requests);
 
-    /// One lock: `cached` and `changed` are replaced together, and only if the session was not invalidated meanwhile.
+    /// One lock: `cached` and `cached_changes` are replaced together, and only if the session was not invalidated meanwhile.
     /// Publish the aggregated replica metrics for this table (active, inactive, total), unless the table was unregistered
     /// (full shutdown): an in-flight read must not put a shut-down table back into the global metrics.
     UInt64 active_count = 0;
@@ -322,7 +331,7 @@ SharedMergeTreeReplicaSet::SnapshotPtr SharedMergeTreeReplicaSet::read(const zku
     if (generation == generation_at_start)
     {
         cached = result;
-        changed = new_changed;
+        cached_changes = changes_at_start;
     }
     if (!unregistered)
         replicaMetricsRegistry().report(this, active_count, result->replicas.size());

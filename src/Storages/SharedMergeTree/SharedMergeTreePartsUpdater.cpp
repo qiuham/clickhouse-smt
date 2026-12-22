@@ -457,12 +457,19 @@ bool SharedMergeTreePartsUpdater::updateVirtualParts(bool force_direct)
     if (is_leader)
     {
         /// A leader watches the data of every partition (design 5.10): set the data watch together with the stat check.
+        /// All sent at once, as the replica set does: one round trip, not one per partition.
+        std::vector<std::future<Coordination::ExistsResponse>> futures;
+        futures.reserve(partitions.size());
         for (const auto & partition_id : partitions)
+            futures.push_back(zookeeper->asyncTryExistsNoThrow(table_path / "parts" / partition_id, task->getWatchCallback()));
+        for (size_t i = 0; i < partitions.size(); ++i)
         {
-            const String partition_path = table_path / "parts" / partition_id;
-            Coordination::Stat stat;
-            bool exists = zookeeper->existsWatch(partition_path, &stat, task->getWatchCallback());
-            if (!exists)
+            const auto & partition_id = partitions[i];
+            const auto response = futures[i].get();
+            if (response.error != Coordination::Error::ZOK && response.error != Coordination::Error::ZNONODE)
+                throw zkutil::KeeperException::fromPath(response.error, table_path / "parts" / partition_id);
+            const auto & stat = response.stat;
+            if (response.error == Coordination::Error::ZNONODE)
             {
                 /// Removed after the listing: the next listing decides.
                 virtual_parts.setIncomplete(partition_id, true);
@@ -938,7 +945,7 @@ MergeTreeData::DataPartPtr SharedMergeTreePartsUpdater::loadPartForDistributedRe
     const auto deadline = std::chrono::steady_clock::now() + max_wait;
     for (;;)
     {
-        if (storage.shutdown_called || fetches_blocker.isCancelled())
+        if (storage.shutdown_called)
             return nullptr;
         auto acquired = acquire(part, plan_id, /*take=*/ true, "disk");
         switch (acquired.state)
@@ -1003,7 +1010,7 @@ SharedMergeTreePartsUpdater::CatchUpResult SharedMergeTreePartsUpdater::schedule
         {
             /// The metadata of a new part is loaded by the fetches executor, `shared_merge_tree_parts_load_batch_size` jobs at
             /// a time ("Amount of fetch parts metadata jobs to schedule at once"); the partition switches when all are here.
-            const bool take = !executor_full && result.scheduled_loads < load_batch && !fetches_blocker.isCancelled();
+            const bool take = !executor_full && result.scheduled_loads < load_batch;
             auto acquired = acquire(part, plan.id, take, fetch_source);
             if (acquired.state == Acquired::State::Loaded)
             {

@@ -100,7 +100,8 @@ public:
         String partition_id,
         PatchPartIndex patch_part_index,
         ContextPtr context,
-        bool may_have_leftover = true);
+        bool may_have_leftover = true,
+        DiskTransactionPtr shared_transaction = nullptr);
 
     MergeTreeData::MergingParams::Mode getMergingMode() const
     {
@@ -140,7 +141,8 @@ private:
         std::optional<PatchPartIndex> patch_part_index,
         ContextPtr context,
         UInt64 block_number,
-        bool may_have_leftover);
+        bool may_have_leftover,
+        DiskTransactionPtr shared_transaction = nullptr);
 
     static MergeTreeTemporaryPartPtr writeProjectionPartImpl(
         const String & part_name,

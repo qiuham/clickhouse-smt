@@ -311,7 +311,7 @@ void SharedMergeTreeMergeSelectingTask::run()
         if (!storage.is_readonly)
             releaseOwnLeftIntentions();
         /// SYSTEM STOP MERGES stops this replica only (02440); the setting stops assignments and takeovers (design 5.5).
-        if (!storage.is_readonly && !storage.merger_mutator.merges_blocker.isCancelled()
+        if (!storage.is_readonly && !storage.isReadonlyBySetting() && !storage.merger_mutator.merges_blocker.isCancelled()
             && !(*settings)[MergeTreeSetting::shared_merge_tree_disable_merges_and_mutations_assignment])
         {
             takeOverIntentions();
@@ -558,7 +558,7 @@ bool SharedMergeTreeMergeSelectingTask::claimAssigned(const MergeAssignment & as
     /// Under `select_mutex`, as every claim: the intention is registered as live before it is written (releaseOwnLeftIntentions).
     std::lock_guard lock(select_mutex);
     const auto settings = storage.getSettings();
-    if (storage.is_readonly || storage.merger_mutator.merges_blocker.isCancelled()
+    if (storage.is_readonly || storage.isReadonlyBySetting() || storage.merger_mutator.merges_blocker.isCancelled()
         || (*settings)[MergeTreeSetting::shared_merge_tree_disable_merges_and_mutations_assignment] || !storage.canClaimMoreMerges())
         return false;
 

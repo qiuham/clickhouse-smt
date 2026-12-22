@@ -706,9 +706,10 @@ MergeTreeTemporaryPartPtr MergeTreeDataWriter::writeTempPatchPart(
     String partition_id,
     PatchPartIndex patch_part_index,
     ContextPtr context,
-    bool may_have_leftover)
+    bool may_have_leftover,
+    DiskTransactionPtr shared_transaction)
 {
-    return writeTempPartImpl(block, std::move(metadata_snapshot), std::move(partition_id), std::move(patch_part_index), std::move(context), data.insert_increment.get(), may_have_leftover);
+    return writeTempPartImpl(block, std::move(metadata_snapshot), std::move(partition_id), std::move(patch_part_index), std::move(context), data.insert_increment.get(), may_have_leftover, std::move(shared_transaction));
 }
 
 MergeTreeTemporaryPartPtr MergeTreeDataWriter::writeTempPartImpl(
@@ -718,7 +719,8 @@ MergeTreeTemporaryPartPtr MergeTreeDataWriter::writeTempPartImpl(
     std::optional<PatchPartIndex> patch_part_index,
     ContextPtr context,
     UInt64 block_number,
-    bool may_have_leftover)
+    bool may_have_leftover,
+    [[maybe_unused]] DiskTransactionPtr shared_transaction)
 {
     auto temp_part = std::make_unique<MergeTreeTemporaryPart>();
     Block & block = *block_with_partition.block;
@@ -932,7 +934,12 @@ MergeTreeTemporaryPartPtr MergeTreeDataWriter::writeTempPartImpl(
         .build();
 
     auto data_part_storage = new_data_part->getDataPartStoragePtr();
-    data_part_storage->beginTransaction();
+#if CLICKHOUSE_CLOUD
+    if (shared_transaction)
+        data_part_storage->joinTransaction(std::move(shared_transaction));
+    else
+#endif
+        data_part_storage->beginTransaction();
 
     if ((*data.storage_settings.get())[MergeTreeSetting::assign_part_uuids])
         new_data_part->uuid = UUIDHelpers::generateV4();

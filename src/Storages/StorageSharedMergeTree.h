@@ -128,6 +128,10 @@ public:
     String getZooKeeperPath() const { return zookeeper_path; }
     String getReplicaName() const { return replica_name; }
     bool isTableReadOnly() const { return is_readonly; }
+    /// The setting `table_readonly`: as StorageMergeTree, no foreground modifications and no merges or mutations.
+    bool isReadonlyBySetting() const;
+    /// Neither the replica nor the table (the setting) is readonly.
+    void assertNotReadonly() const;
     bool arePartsLoadedOnce() const { return parts_loaded_once; }
 
     /// Block number locks: `{table}/block_numbers/<partition_id>/block-`. Creates the partition (block_numbers/<p> and

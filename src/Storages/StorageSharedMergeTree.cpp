@@ -134,8 +134,6 @@ namespace ActionLocks
     extern const StorageActionBlockType PartsMerge;
     extern const StorageActionBlockType PartsTTLMerge;
     extern const StorageActionBlockType ReduceBlockingParts;
-    extern const StorageActionBlockType Cleanup;
-    extern const StorageActionBlockType PartsFetch;
 }
 
 namespace ErrorCodes
@@ -152,6 +150,7 @@ namespace ErrorCodes
     extern const int NOT_INITIALIZED;
     extern const int REPLICA_ALREADY_EXISTS;
     extern const int SUPPORT_IS_DISABLED;
+    extern const int TABLE_IS_PERMANENTLY_READ_ONLY;
     extern const int TABLE_IS_READ_ONLY;
 }
 
@@ -231,10 +230,6 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     if (disk->getMetadataStorage()->getZooKeeperName() != zookeeper_info.zookeeper_name)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Disk {} keeps its metadata in Keeper '{}', the table uses Keeper '{}'",
             disk->getName(), disk->getMetadataStorage()->getZooKeeperName(), zookeeper_info.zookeeper_name);
-
-    /// As StorageReplicatedMergeTree (R:467-468): `table_readonly` is not supported, except for FORCE_ATTACH / FORCE_RESTORE.
-    if (mode <= LoadingStrictnessLevel::ATTACH && (*getSettings())[MergeTreeSetting::table_readonly])
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The `table_readonly` setting is not supported for SharedMergeTree");
 
     const bool attach = LoadingStrictnessLevel::ATTACH <= mode;
 
@@ -1494,6 +1489,19 @@ void StorageSharedMergeTree::read(
         query_plan = std::move(*plan);
 }
 
+bool StorageSharedMergeTree::isReadonlyBySetting() const
+{
+    return (*getSettings())[MergeTreeSetting::table_readonly];
+}
+
+void StorageSharedMergeTree::assertNotReadonly() const
+{
+    if (is_readonly)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Table is in readonly mode: replica_path={}", replica_path);
+    if (isReadonlyBySetting())
+        throw Exception(ErrorCodes::TABLE_IS_PERMANENTLY_READ_ONLY, "Table is in readonly mode");
+}
+
 SinkToStoragePtr StorageSharedMergeTree::write(const ASTPtr & /*query*/, const StorageMetadataPtr & metadata_snapshot, ContextPtr local_context, bool async_insert)
 {
     if (local_context->getCurrentTransaction())
@@ -1501,8 +1509,7 @@ SinkToStoragePtr StorageSharedMergeTree::write(const ASTPtr & /*query*/, const S
 
     /// A readonly replica refuses writes (design 5.11) before it uploads anything: without a session the parts could not be
     /// committed, and the disk would wait for Keeper while writing the files.
-    if (is_readonly)
-        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Table is in readonly mode: replica_path={}", replica_path);
+    assertNotReadonly();
 
     return std::make_shared<SharedMergeTreeSink>(
         async_insert, *this, metadata_snapshot, local_context->getSettingsRef()[Setting::max_partitions_per_insert_block], local_context);
@@ -2156,9 +2163,8 @@ ActionLock StorageSharedMergeTree::getActionLock(StorageActionBlockType action_t
 {
     if (action_type == ActionLocks::VirtualPartsUpdate)
         return parts_updater.getBlocker().cancel();
-    /// SYSTEM STOP FETCHES stops the loads of new parts only (design 2.5), as it stops the fetches of RMT.
-    if (action_type == ActionLocks::PartsFetch)
-        return parts_updater.getFetchesBlocker().cancel();
+    /// Not ActionLocks::PartsFetch ("impossible to stop fetches", 01013) and not ActionLocks::Cleanup ("StorageSharedMergeTree
+    /// does not implement ActionLocks::Cleanup", 02491).
     /// SYSTEM STOP MERGES stops the merges of this replica only (02440).
     if (action_type == ActionLocks::PartsMerge)
         return merger_mutator.merges_blocker.cancel();
@@ -2166,14 +2172,12 @@ ActionLock StorageSharedMergeTree::getActionLock(StorageActionBlockType action_t
         return merger_mutator.ttl_merges_blocker.cancel();
     if (action_type == ActionLocks::ReduceBlockingParts)
         return reduce_blocking_parts_blocker.cancel();
-    if (action_type == ActionLocks::Cleanup)
-        return outdated_parts_quorum_thread.getBlocker().cancel();
     return {};
 }
 
 void StorageSharedMergeTree::onActionLockRemove(StorageActionBlockType action_type)
 {
-    if (action_type == ActionLocks::VirtualPartsUpdate || action_type == ActionLocks::PartsFetch)
+    if (action_type == ActionLocks::VirtualPartsUpdate)
         parts_updater.trigger();
     if (action_type == ActionLocks::PartsMerge || action_type == ActionLocks::PartsTTLMerge)
     {
@@ -2182,8 +2186,6 @@ void StorageSharedMergeTree::onActionLockRemove(StorageActionBlockType action_ty
     }
     if (action_type == ActionLocks::ReduceBlockingParts)
         reduce_blocking_parts_task.trigger();
-    if (action_type == ActionLocks::Cleanup)
-        outdated_parts_quorum_thread.trigger();
 }
 
 size_t StorageSharedMergeTree::getMaxMergeTasks() const
@@ -2450,8 +2452,7 @@ bool StorageSharedMergeTree::optimize(
     ContextPtr query_context)
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::optimize");
-    if (is_readonly)
-        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Table is in readonly mode: replica_path={}", replica_path);
+    assertNotReadonly();
 
     /// As StorageReplicatedMergeTree::optimize (stateless fix plan item 13c).
     const auto mode = (*getSettings())[MergeTreeSetting::deduplicate_merge_projection_mode];

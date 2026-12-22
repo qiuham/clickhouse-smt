@@ -2,8 +2,8 @@
 
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeCleanupThread.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeReplicaSet.h>
 #include <Core/Types.h>
-#include <Common/ActionBlocker.h>
 #include <Common/Logger.h>
 #include <Common/ZooKeeper/IKeeper.h>
 
@@ -83,8 +83,6 @@ public:
     void start();
     void stop();
     void trigger();
-    /// `SYSTEM STOP CLEANUP` (ActionLocks::Cleanup): while held, a run confirms nothing.
-    ActionBlocker & getBlocker() { return blocker; }
 
 private:
     void run();
@@ -95,6 +93,10 @@ private:
     /// Returns the active replicas (name -> host value), or nothing if a replica that is inactive since less than the cutoff
     /// blocks the removal now.
     std::optional<std::map<String, String>> readReplicas(const zkutil::ZooKeeperPtr & zookeeper, int32_t & replicas_version);
+    /// Remembers since when the inactive replicas are inactive. False if one of them blocks the removal now.
+    bool updateInactiveReplicas(const SharedMergeTreeReplicaSet::Snapshot & snapshot, UInt64 session_timeout_ms);
+    /// Whether this replica is one of those that handle the batch.
+    bool isInGroup(const String & batch_name, const Strings & active_replicas) const;
     /// Moves the confirmed parts (name, record czxid) of a batch to `condemned_parts`.
     void moveToCondemned(const zkutil::ZooKeeperPtr & zookeeper, const String & batch_name, int64_t batch_czxid,
         int32_t replicas_version, const std::set<std::pair<String, int64_t>> & confirmed);
@@ -103,7 +105,6 @@ private:
     const String log_name;
     const LoggerPtr log;
     BackgroundSchedulePoolTaskHolder task;
-    ActionBlocker blocker;
 
     /// An inactive replica: since when it is inactive here, and the mzxid of its `host` then (design 6.2 item 4: an activation
     /// sets `host`, so another mzxid is another inactivity). Kept across failed reads and lost sessions.

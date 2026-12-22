@@ -76,7 +76,6 @@ public:
     /// and the on-demand load of a distributed read. The view update, the removals, the switches of partitions whose parts
     /// are all loaded, sessions and cleanup go on. A synchronous catch-up asked for explicitly (activation, SYSTEM SYNC
     /// REPLICA, select_sequential_consistency) still loads.
-    ActionBlocker & getFetchesBlocker() { return fetches_blocker; }
     /// The completion signal of the first stage: the mzxid of `{table}/virtual_parts` read at the start of the latest round
     /// that read every partition consistently. A view is at least as new as a moment M once this is >= the mzxid read at M.
     int64_t getCompleteViewZxid() const { return complete_view_zxid.load(); }
@@ -198,7 +197,6 @@ private:
 
     VirtualParts virtual_parts;
     ActionBlocker update_blocker;
-    ActionBlocker fetches_blocker;
 
     /// Snapshot and plan id taken together (makePlan).
     mutable std::mutex plan_mutex;

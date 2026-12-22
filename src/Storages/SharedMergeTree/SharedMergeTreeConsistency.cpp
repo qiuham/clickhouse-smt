@@ -7,12 +7,29 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/ProcessList.h>
 #include <Core/Settings.h>
+#include <Common/CurrentMetrics.h>
 #include <Common/FailPoint.h>
+#include <Common/ThreadPool.h>
 #include <Common/logger_useful.h>
+#include <Common/setThreadName.h>
+#include <Common/threadPoolCallbackRunner.h>
 #include <base/sleep.h>
+
+namespace CurrentMetrics
+{
+    extern const Metric SharedMergeTreeThreads;
+    extern const Metric SharedMergeTreeThreadsActive;
+    extern const Metric SharedMergeTreeThreadsScheduled;
+}
 
 namespace DB
 {
+
+namespace
+{
+/// The replicas asked at a time by one query that waits for the others; the threads only wait for the answers.
+constexpr size_t MAX_WAIT_FOR_PARTS_THREADS = 64;
+}
 
 namespace Setting
 {
@@ -189,7 +206,8 @@ void StorageSharedMergeTree::waitForReplicasToSeeParts(
     /// again (agy M3).
     std::map<String, int64_t> done;
     UInt64 backoff_ms = 50;
-    while (true)
+    std::unique_ptr<ThreadPool> pool;
+    for (bool first = true;; first = false)
     {
         if (shutdown_called || partial_shutdown_event.tryWait(0))
             throw Exception(ErrorCodes::ABORTED, "The table is shut down while waiting");
@@ -197,7 +215,7 @@ void StorageSharedMergeTree::waitForReplicasToSeeParts(
             element->checkTimeLimit();
 
         auto zookeeper = getZooKeeper();
-        auto replicas = replica_set.get(zookeeper, /*fresh=*/ true);
+        auto replicas = replica_set.get(zookeeper, /*fresh=*/ first);   /// Then the watches keep it.
 
         std::vector<const SharedMergeTreeReplicaSet::Replica *> targets;
         bool unfinished_inactive = false;
@@ -233,22 +251,41 @@ void StorageSharedMergeTree::waitForReplicasToSeeParts(
         }
 
         bool all_ready = !unfinished_inactive;
-        for (const auto * replica : targets)
+        /// All of them at once (design 5.7): each question waits on the other side until the replica is ready, or for some time.
+        std::vector<UInt8> ready(targets.size(), 0);
+        auto ask = [&](size_t i)
         {
             try
             {
-                if (SharedMergeTreeWaitForPartsEndpoint::ask(
-                        *this, fs::path(zookeeper_path) / "replicas" / replica->name, ReplicatedMergeTreeAddress(replica->host),
-                        target_view_zxid, questions))
-                    done[replica->name] = replica->host_stat.mzxid;
-                else
-                    all_ready = false;
+                ready[i] = SharedMergeTreeWaitForPartsEndpoint::ask(
+                    *this, fs::path(zookeeper_path) / "replicas" / targets[i]->name, ReplicatedMergeTreeAddress(targets[i]->host),
+                    target_view_zxid, questions);
             }
             catch (...)
             {
                 /// Online but the HTTP request failed: not inactive, not success; exponential backoff (design 5.7).
-                all_ready = false;
+                tryLogCurrentException(log, fmt::format("Cannot ask replica {} whether it sees the parts", targets[i]->name), LogsLevel::debug);
             }
+        };
+        if (targets.size() == 1)
+            ask(0);
+        else if (!targets.empty())
+        {
+            if (!pool)
+                pool = std::make_unique<ThreadPool>(
+                    CurrentMetrics::SharedMergeTreeThreads, CurrentMetrics::SharedMergeTreeThreadsActive,
+                    CurrentMetrics::SharedMergeTreeThreadsScheduled, std::min(targets.size(), MAX_WAIT_FOR_PARTS_THREADS));
+            ThreadPoolCallbackRunnerLocal<void> runner(*pool, ThreadName::MERGETREE_FETCH);
+            for (size_t i = 0; i < targets.size(); ++i)
+                runner.enqueueAndKeepTrack([&ask, i] { ask(i); });
+            runner.waitForAllToFinishAndRethrowFirstError();
+        }
+        for (size_t i = 0; i < targets.size(); ++i)
+        {
+            if (ready[i])
+                done[targets[i]->name] = targets[i]->host_stat.mzxid;
+            else
+                all_ready = false;
         }
         if (all_ready)
             return;

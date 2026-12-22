@@ -292,6 +292,16 @@ void DataPartStorageOnDiskFull::undoTransaction()
     transaction.reset();
 }
 
+void DataPartStorageOnDiskFull::joinTransaction(DiskTransactionPtr shared_transaction)
+{
+    if (transaction)
+        throw Exception(ErrorCodes::LOGICAL_ERROR,
+            "Uncommitted{}transaction already exists", has_shared_transaction ? " shared " : " ");
+
+    transaction = std::move(shared_transaction);
+    has_shared_transaction = true;
+}
+
 MutableDataPartStoragePtr DataPartStorageOnDiskFull::freeze(
     const std::string & to,
     const std::string & dir_path,

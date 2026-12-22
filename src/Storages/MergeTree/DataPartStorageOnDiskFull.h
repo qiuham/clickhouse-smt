@@ -50,6 +50,7 @@ public:
 #if CLICKHOUSE_CLOUD
     TransactionCommitOutcomeVariant tryCommitTransaction(const TransactionCommitOptionsVariant & options) override;
     void undoTransaction() override;
+    void joinTransaction(DiskTransactionPtr shared_transaction) override;
     void serializeAuxiliaryInfo(WriteBuffer &) const override {}
     void deserializeAuxiliaryInfo(ReadBuffer &) override {}
 

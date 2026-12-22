@@ -9,18 +9,20 @@
 #include <Interpreters/PartLog.h>
 #include <Core/Settings.h>
 #include <Disks/DiskCommitTransactionOptions.h>
+#include <Disks/IDiskTransaction.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Common/FailPoint.h>
 #include <Common/logger_useful.h>
-#include <base/scope_guard.h>
 #include <base/sleep.h>
 
 #include <boost/algorithm/string/predicate.hpp>
 
+#include <optional>
 #include <set>
+#include <utility>
 
 
 namespace DB
@@ -67,7 +69,27 @@ SharedMergeTreeSinkPatch::~SharedMergeTreeSinkPatch()
 {
     /// The holder releases its Keeper locks (as ~ReplicatedMergeTreeSinkPatch).
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSinkPatch::~SharedMergeTreeSinkPatch");
+    undoParts();
     holder.reset();
+}
+
+void SharedMergeTreeSinkPatch::undoParts()
+{
+    for (auto & part_to_commit : parts_to_commit)
+    {
+        try
+        {
+            part_to_commit.temp_part->cancel();
+        }
+        catch (...)
+        {
+            tryLogCurrentException(log);
+        }
+    }
+    parts_to_commit.clear();
+    if (disk_transaction)
+        disk_transaction->undo();
+    disk_transaction.reset();
 }
 
 void SharedMergeTreeSinkPatch::consume(Chunk & chunk)
@@ -88,8 +110,11 @@ void SharedMergeTreeSinkPatch::consume(Chunk & chunk)
             throw Exception(ErrorCodes::LOGICAL_ERROR, "Not found block number for original partition {}", original_partition_id);
         const UInt64 data_version = it->second;
         auto patch_part_index = buildPatchPartIndex(*current_block.block, data_version, patch_metadata);
+        if (!disk_transaction)
+            disk_transaction = storage.getSharedDisk()->createTransaction();
         auto temp_part = storage.writer.writeTempPatchPart(
-            current_block, patch_metadata.metadata, patch_partition_id, std::move(patch_part_index), context);
+            current_block, patch_metadata.metadata, patch_partition_id, std::move(patch_part_index), context,
+            /*may_have_leftover=*/ true, disk_transaction);
         if (!temp_part->part)
             continue;
         PartToCommit part_to_commit;
@@ -109,11 +134,11 @@ void SharedMergeTreeSinkPatch::onFinish()
     if (parts_to_commit.empty())
         return;
 
-    /// 方案 A (design 5.9): first commit every patch part to the shared disk under its final name (independent directories),
-    /// then one table-level Keeper multi publishes all the patch records atomically and removes all the block number locks.
+    /// One Keeper multi publishes the files of all the patch parts (one disk transaction) together with their records and
+    /// removes all the block number locks (design 5.9), as the commit of an insert does with one part.
     const fs::path table_path = storage.zookeeper_path;
 
-    /// 1. The min_block / max_block of every patch part (from block_numbers/patch-...) and the disk commit of every part.
+    /// 1. The min_block / max_block of every patch part (from block_numbers/patch-...) and its final name.
     struct Published
     {
         PartToCommit * part;
@@ -125,90 +150,43 @@ void SharedMergeTreeSinkPatch::onFinish()
     published.reserve(parts_to_commit.size());
     std::vector<EphemeralLockInZooKeeper> patch_locks;   /// Kept alive until the publish multi removed them.
     patch_locks.reserve(parts_to_commit.size());
-    try
+    for (auto & part_to_commit : parts_to_commit)
     {
-        for (auto & part_to_commit : parts_to_commit)
-        {
-            part_to_commit.temp_part->finalize();
-            auto & part = part_to_commit.temp_part->part;
-            if (!part->info.isPatch())
-                throw Exception(ErrorCodes::LOGICAL_ERROR, "Expected a patch part, got {}", part->name);
+        part_to_commit.temp_part->finalize();
+        auto & part = part_to_commit.temp_part->part;
+        if (!part->info.isPatch())
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Expected a patch part, got {}", part->name);
 
-            /// The min_block of the patch part is its own block number in block_numbers/patch-...; the data version is the
-            /// Op::Update block number of the original partition (design 5.9, agy M1). Only the block numbers parent is
-            /// created here: parts/patch-… is created by the publish multi (agy M3.3).
-            auto patch_lock = storage.allocatePatchBlockNumber(part_to_commit.patch_partition_id,
-                ZooKeeperWithFaultInjection::createInstance(0, 0, holder.zookeeper, "lightweight_update", log), {},
-                serializeCommittingBlockOpToString(CommittingBlock::Op::Unknown));
-            part->info.min_block = patch_lock.getNumber();
-            part->info.max_block = patch_lock.getNumber();
-            part->info.mutation = part_to_commit.data_version;
-            part->setName(part->getNewName(part->info));
+        /// The min_block of the patch part is its own block number in block_numbers/patch-...; the data version is the
+        /// Op::Update block number of the original partition (design 5.9, agy M1). Only the block numbers parent is
+        /// created here: parts/patch-… is created by the publish multi (agy M3.3).
+        auto patch_lock = storage.allocatePatchBlockNumber(part_to_commit.patch_partition_id,
+            ZooKeeperWithFaultInjection::createInstance(0, 0, holder.zookeeper, "lightweight_update", log), {},
+            serializeCommittingBlockOpToString(CommittingBlock::Op::Unknown));
+        part->info.min_block = patch_lock.getNumber();
+        part->info.max_block = patch_lock.getNumber();
+        part->info.mutation = part_to_commit.data_version;
+        part->setName(part->getNewName(part->info));
 
-            Coordination::Stat patch_partition_stat;
-            const bool patch_partition_exists = holder.zookeeper->exists(table_path / "parts" / part_to_commit.patch_partition_id, &patch_partition_stat);
+        Coordination::Stat patch_partition_stat;
+        const bool patch_partition_exists = holder.zookeeper->exists(table_path / "parts" / part_to_commit.patch_partition_id, &patch_partition_stat);
 
-            Published p;
-            p.part = &part_to_commit;
-            p.patch_block = patch_lock.getNumber();
-            p.patch_partition_czxid = patch_partition_stat.czxid;
-            p.patch_partition_exists = patch_partition_exists;
+        Published p;
+        p.part = &part_to_commit;
+        p.patch_block = patch_lock.getNumber();
+        p.patch_partition_czxid = patch_partition_stat.czxid;
+        p.patch_partition_exists = patch_partition_exists;
 
-            storage.getSharedDisk()->getMetadataStorage()->invalidateCache(fs::path(storage.getRelativeDataPath()) / part->name);
-            part->renameTo(part->name, /*remove_new_dir_if_exists=*/ false);
-            part->getDataPartStorage().commitTransaction();
+        storage.getSharedDisk()->getMetadataStorage()->invalidateCache(fs::path(storage.getRelativeDataPath()) / part->name);
+        part->renameTo(part->name, /*remove_new_dir_if_exists=*/ false);
 
-            patch_locks.push_back(std::move(patch_lock));
-            published.push_back(p);
-        }
-    }
-    catch (...)
-    {
-        /// Only the parts whose disk transaction already committed (those in `published`) are removed explicitly: a committed
-        /// transaction is not rolled back by undoTransaction() (it is a no-op after commitTransaction()). The uncommitted ones
-        /// are left to the temp_part destructor (agy M3).
-        for (const auto & p : published)
-        {
-            try
-            {
-                p.part->temp_part->part->getDataPartStorage().removeSharedRecursive(false);
-            }
-            catch (...)
-            {
-                tryLogCurrentException(log, "Failed to remove a committed patch part");
-            }
-        }
-        throw;
+        patch_locks.push_back(std::move(patch_lock));
+        published.push_back(p);
     }
 
-    /// 2. One table-level multi: the patch records, the notifications, the removal of all the block number locks (Op::Update
-    /// of the original partitions and the patch partitions), the checks of the versions read for the calculation
+    /// 2. The requests of the table in the multi: the patch records, the notifications, the removal of all the block number
+    /// locks (Op::Update of the original partitions and the patch partitions), the checks of the versions read for the calculation
     /// (alter_partition_version and this replica's structure version), and the memo id of this publish, design 5.9.
-
-    /// The objects are already committed to the disk: on every way out they are removed, unless the multi was applied or its
-    /// outcome is not known.
-    bool remove_on_exit = true;
-    auto remove_uncommitted_parts = [&]
-    {
-        for (auto & part_to_commit : parts_to_commit)
-        {
-            try
-            {
-                if (part_to_commit.temp_part && part_to_commit.temp_part->part)
-                    part_to_commit.temp_part->part->getDataPartStorage().removeSharedRecursive(false);
-            }
-            catch (...)
-            {
-                tryLogCurrentException(log, "Failed to remove a patch part that was not published");
-            }
-        }
-        parts_to_commit.clear();
-    };
-    SCOPE_EXIT({
-        if (remove_on_exit)
-            remove_uncommitted_parts();
-    });
-
     Coordination::Stat replica_metadata_stat;
     auto read_replica_metadata_version = [&]
     {
@@ -298,20 +276,6 @@ void SharedMergeTreeSinkPatch::onFinish()
         return ops;
     };
 
-    auto check_size = [&](const Coordination::Requests & ops_to_send)
-    {
-        /// The multi must fit one Keeper request (design 5.9): the number of patches and their record size. Only enforced when a
-        /// client-side limit is configured, same as the rest of SharedMergeTree (PartsRemover / ReduceBlockingPartsTask).
-        if (UInt64 limit = holder.zookeeper->getArgs().max_request_size)
-        {
-            size_t ops_bytes = 0;
-            for (const auto & op : ops_to_send)
-                ops_bytes += op->bytesSize() + 64;
-            if (ops_bytes >= limit)
-                throw Exception(ErrorCodes::ABORTED, "A lightweight update with {} patch parts does not fit one Keeper request", published.size());
-        }
-    };
-
     /// The instance (czxid) of a patch partition for the local-commit protection: a partition created by this very multi did
     /// not exist in step 1 (czxid 0), so its czxid is read again now that the directory exists (agy M7).
     auto patch_partition_czxid = [&](Published & p, const zkutil::ZooKeeperPtr & keeper)
@@ -372,24 +336,38 @@ void SharedMergeTreeSinkPatch::onFinish()
     fiu_do_on(FailPoints::smt_commit_write_zk_fail_after_op, { zookeeper->forceFailureAfterOperation(); });
 
     Coordination::Requests ops;
-    Coordination::Responses responses;
-    auto code = Coordination::Error::ZOK;
+    MetaInKeeperCommitOutcome outcome;
     size_t directory_retries = 0;
     size_t structure_guard_retries = 0;
+    /// The refused request of `ops`; nothing if a request of the disk was refused, or the multi was not sent at all.
+    std::optional<size_t> failed_idx;
     while (true)
     {
         ops = build_ops();
-        check_size(ops);
-        responses.clear();
-        /// No-throw: a hardware error (lost response, session loss) is the result-unknown outcome below, not an exception.
-        remove_on_exit = false;
-        code = zookeeper->tryMultiNoThrow(ops, responses, /*check_session_valid=*/ true);
+        failed_idx.reset();
+        /// The disk transaction is out of the hands of undoParts() while the multi may have been applied.
+        auto transaction = std::exchange(disk_transaction, nullptr);
+        try
+        {
+            /// The objects stay and the operations are kept for the next attempt (may_retry), as in SharedMergeTreeSink.
+            TransactionCommitOptionsVariant options = MetaInKeeperCommitOptions<ZooKeeperWithFaultInjection>{
+                .need_rollback_blobs = false, .may_retry = true, .zookeeper = zookeeper.get(), .additional_requests = ops};
+            outcome = getKeeperOutcome(transaction->tryCommit(options));
+        }
+        catch (...)
+        {
+            /// Does not prove that nothing was sent: decided by the memo id below.
+            tryLogCurrentException(log, "Failed to commit the patch parts");
+            outcome = {};
+            outcome.code = Coordination::Error::ZOPERATIONTIMEOUT;
+        }
+        const auto code = outcome.code;
         if (code == Coordination::Error::ZOK)
             return finish_committed(holder.zookeeper);
 
-        /// Refused as in SharedMergeTreeSink: a user error in the responses of the server, or ZBADARGUMENTS (refused by the client
-        /// before it was sent, bigger than `max_request_size`).
-        if (code != Coordination::Error::ZBADARGUMENTS && (!Coordination::isUserError(code) || responses.empty()))
+        /// Refused as in SharedMergeTreeSink: a user error in the responses of the server, or ZBADARGUMENTS (refused before it
+        /// was sent, for example bigger than `max_request_size`).
+        if (code != Coordination::Error::ZBADARGUMENTS && (!Coordination::isUserError(code) || outcome.responses.empty()))
         {
             /// Unknown outcome (design 5.9): the fence, then the memo id decides. Not the patch records: a published patch may
             /// be merged and moved to `outdated_parts` before it is looked for here.
@@ -411,15 +389,20 @@ void SharedMergeTreeSinkPatch::onFinish()
                     "the instance seen before the commit", memo.id, memo.bucket_path);
             if (*committed)
                 return finish_committed(fenced);
-            remove_on_exit = true;
+            disk_transaction = std::move(transaction);
             throw zkutil::KeeperException::fromPath(code, table_path / "parts");
         }
 
         /// The multi was not applied: the same objects can be sent again.
-        remove_on_exit = true;
-        if (responses.empty())
+        disk_transaction = std::move(transaction);
+        if (outcome.responses.empty())
+            throw Exception(ErrorCodes::ABORTED,
+                "The commit of a lightweight update with {} patch parts was refused before sending (too big? raise `max_request_size` of "
+                "Keeper; other reasons are in the server log)", published.size());
+        const size_t failed_request = zkutil::getFailedOpIndex(code, outcome.responses);
+        if (failed_request < outcome.first_additional_request_idx)
             break;
-        const size_t failed_idx = zkutil::getFailedOpIndex(code, responses);
+        failed_idx = failed_request - outcome.first_additional_request_idx;
 
         if (failed_idx == metadata_check_idx && code == Coordination::Error::ZBADVERSION)
         {
@@ -435,7 +418,7 @@ void SharedMergeTreeSinkPatch::onFinish()
             choose_memo_bucket();
         }
         else if (code == Coordination::Error::ZNODEEXISTS && directory_retries < published.size()
-            && std::ranges::find(dir_create_indices, failed_idx) != dir_create_indices.end())
+            && std::ranges::find(dir_create_indices, *failed_idx) != dir_create_indices.end())
         {
             /// A concurrent update created one of the first directories of the patch partitions after the check in step 1 (agy
             /// S1). Only the ones that now really exist get their CheckStat and lose their Create (agy M7, openai M2).
@@ -458,15 +441,18 @@ void SharedMergeTreeSinkPatch::onFinish()
 
     /// A user error: the multi was not applied. Classify by the failed request (agy M3.3): only the first request, the
     /// Check(alter_partition_version, V), means a concurrent partition command and a re-computation; an exhausted structure
-    /// guard conflict or an over-large multi fails at once.
-    const size_t failed_idx = responses.empty() ? ops.size() : zkutil::getFailedOpIndex(code, responses);
+    /// guard conflict or a conflict of the disk fails at once.
     const bool version_conflict = failed_idx == 0;
     if (!version_conflict || !allow_retry || holder.version_retries >= 3)
-        zkutil::KeeperMultiException::check(code, ops, responses);   /// A source gone, a metadata conflict or exhausted: fail.
+    {
+        /// A source gone, a metadata conflict or exhausted: fail.
+        throw zkutil::KeeperException::fromPath(
+            outcome.code, getFirstFailedPath(outcome.code, outcome.responses, outcome.first_additional_request_idx, ops));
+    }
     /// A partition conflict and a structure change may happen together. Never recompute the old UPDATE under newer columns.
     if (structure_changed())
         storage.throwStructureChangedDuringInsert();
-    remove_uncommitted_parts();
+    undoParts();
     ++holder.version_retries;
     holder.single.reset();
     holder.all.reset();

@@ -100,9 +100,19 @@ private:
             fn = nullptr;
         }
     };
-    /// Reads Keeper and, in one lock at the end, replaces `cached` and `changed` together: a stale snapshot is never paired
-    /// with a fresh "unchanged" flag. `generation_at_start` guards against invalidate() during the read (a new session).
-    SnapshotPtr read(const zkutil::ZooKeeperPtr & zookeeper, uint64_t generation_at_start);
+    /// The watch of all the reads of one session. One callback object: the Keeper client keeps a callback until its node changes,
+    /// and only the same object is not registered again by the next read. Its counter tells whether something changed since a
+    /// read began; shared with the callback, so a late watch after the table is gone is harmless.
+    struct Watch
+    {
+        std::shared_ptr<std::atomic<UInt64>> changes;
+        Coordination::WatchCallbackPtr callback;
+    };
+    Watch makeWatch() const;
+
+    /// Reads Keeper and, in one lock at the end, replaces `cached` and `cached_changes` together: a stale snapshot is never
+    /// paired with a newer counter of changes. `generation_at_start` guards against invalidate() during the read (a new session).
+    SnapshotPtr read(const zkutil::ZooKeeperPtr & zookeeper, uint64_t generation_at_start, Watch session_watch);
 
     StorageSharedMergeTree & storage;
     const String log_name;
@@ -116,8 +126,9 @@ private:
     bool unregistered TSA_GUARDED_BY(mutex) = false;
     mutable std::mutex mutex;
     SnapshotPtr cached;
-    /// Set by the watches of the cached snapshot; shared with them, so a late watch after the table is gone is harmless.
-    std::shared_ptr<std::atomic<bool>> changed;
+    Watch watch;
+    /// The counter of the watch when the read of `cached` began.
+    UInt64 cached_changes = 0;
     /// Increased by invalidate(): a read started before it must not write its snapshot back (the watches of the old session
     /// are gone).
     uint64_t generation = 0;

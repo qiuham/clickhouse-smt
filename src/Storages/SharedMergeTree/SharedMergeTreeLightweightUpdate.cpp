@@ -161,7 +161,7 @@ QueryPipeline StorageSharedMergeTree::updateLightweight(const MutationCommands &
     /// As StorageReplicatedMergeTree::updateLightweight (R:8764-8800), with the shared Keeper publish of the patch parts
     /// (SharedMergeTreeSinkPatch).
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::updateLightweight");
-    assertWritableForAlter();
+    assertNotReadonly();
 
     auto zookeeper = getZooKeeper();
     auto context_copy = Context::createCopy(query_context);
