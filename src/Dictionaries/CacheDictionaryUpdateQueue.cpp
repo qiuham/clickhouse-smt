@@ -1,0 +1,217 @@
+#include <Dictionaries/CacheDictionaryUpdateQueue.h>
+
+#include <Common/setThreadName.h>
+
+namespace DB
+{
+
+namespace ErrorCodes
+{
+    extern const int CACHE_DICTIONARY_UPDATE_FAIL;
+    extern const int CANNOT_SCHEDULE_TASK;
+    extern const int UNSUPPORTED_METHOD;
+    extern const int TIMEOUT_EXCEEDED;
+}
+
+namespace
+{
+
+Exception noFreeThreadException(const String & dictionary_name)
+{
+    return Exception(ErrorCodes::CANNOT_SCHEDULE_TASK,
+        "Cannot start an update of dictionary {}: no free thread in the pool for updates of cache dictionaries, "
+        "see the server setting `max_cache_dictionary_update_thread_pool_size`",
+        dictionary_name);
+}
+
+}
+
+template class CacheDictionaryUpdateUnit<DictionaryKeyType::Simple>;
+template class CacheDictionaryUpdateUnit<DictionaryKeyType::Complex>;
+
+template <DictionaryKeyType dictionary_key_type>
+CacheDictionaryUpdateQueue<dictionary_key_type>::CacheDictionaryUpdateQueue(
+    String dictionary_name_for_logs_,
+    CacheDictionaryUpdateQueueConfiguration configuration_,
+    ThreadPool & update_pool_,
+    UpdateFunction && update_func_)
+    : dictionary_name_for_logs(std::move(dictionary_name_for_logs_))
+    , configuration(configuration_)
+    , update_func(std::move(update_func_))
+    , update_queue(configuration.max_update_queue_size)
+    , update_pool(update_pool_)
+{
+}
+
+template <DictionaryKeyType dictionary_key_type>
+CacheDictionaryUpdateQueue<dictionary_key_type>::~CacheDictionaryUpdateQueue()
+{
+    if (update_queue.isFinished())
+        return;
+
+    try {
+        stopAndWait();
+    }
+    catch (...) // NOLINT(bugprone-empty-catch)
+    {
+        /// TODO: Write log
+    }
+}
+
+template <DictionaryKeyType dictionary_key_type>
+void CacheDictionaryUpdateQueue<dictionary_key_type>::tryPushToUpdateQueueOrThrow(CacheDictionaryUpdateUnitPtr<dictionary_key_type> & update_unit_ptr)
+{
+    if (update_queue.isFinished())
+        throw Exception(ErrorCodes::UNSUPPORTED_METHOD, "CacheDictionaryUpdateQueue finished");
+
+    if (!update_queue.tryPush(update_unit_ptr, configuration.update_queue_push_timeout_milliseconds))
+        throw DB::Exception(ErrorCodes::CACHE_DICTIONARY_UPDATE_FAIL,
+            "Cannot push to internal update queue in dictionary {}. "
+            "Timelimit of {} ms. exceeded. Current queue size is {}",
+            dictionary_name_for_logs,
+            std::to_string(configuration.update_queue_push_timeout_milliseconds),
+            std::to_string(update_queue.size()));
+
+    std::lock_guard lock(workers_mutex);
+
+    /// `stopAndWait` discards the requests of a finished queue.
+    if (update_queue.isFinished())
+        return;
+
+    /// A worker that has just left still holds its thread for a moment. So a dictionary without a worker waits a little for a thread.
+    UInt64 wait_microseconds = running_workers == 0 ? configuration.update_queue_push_timeout_milliseconds * 1000 : 0;
+
+    if (running_workers < configuration.max_threads_for_updates
+        && update_pool.trySchedule([this] { updateThreadFunction(); }, {}, wait_microseconds))
+    {
+        ++running_workers;
+        return;
+    }
+
+    /// A running worker takes the request later.
+    if (running_workers != 0)
+        return;
+
+    /// No worker runs and the pool gave no thread, so nothing will take the pending requests: refuse them.
+    CacheDictionaryUpdateUnitPtr<dictionary_key_type> unit;
+    while (update_queue.tryPop(unit))
+    {
+        {
+            std::lock_guard unit_lock(unit->update_mutex);
+            unit->is_refused = true;
+        }
+        unit->is_update_finished.notify_all();
+    }
+
+    throw noFreeThreadException(dictionary_name_for_logs);
+}
+
+template <DictionaryKeyType dictionary_key_type>
+void CacheDictionaryUpdateQueue<dictionary_key_type>::waitForCurrentUpdateFinish(CacheDictionaryUpdateUnitPtr<dictionary_key_type> & update_unit_ptr) const
+{
+    if (update_queue.isFinished())
+        throw Exception(ErrorCodes::UNSUPPORTED_METHOD, "CacheDictionaryUpdateQueue finished");
+
+    std::unique_lock<std::mutex> update_lock(update_unit_ptr->update_mutex);
+
+    bool result = update_unit_ptr->is_update_finished.wait_for(
+        update_lock,
+        std::chrono::milliseconds(configuration.query_wait_timeout_milliseconds),
+        [&]
+        {
+            return update_unit_ptr->is_done || update_unit_ptr->current_exception || update_unit_ptr->is_refused;
+        });
+
+    if (!result)
+    {
+        throw DB::Exception(
+            ErrorCodes::TIMEOUT_EXCEEDED,
+            "Dictionary {} source seems unavailable, because {} ms timeout exceeded.",
+            dictionary_name_for_logs,
+            toString(configuration.query_wait_timeout_milliseconds));
+    }
+
+    if (update_unit_ptr->is_refused)
+        throw noFreeThreadException(dictionary_name_for_logs);
+
+    if (update_unit_ptr->current_exception)
+    {
+        // Don't just rethrow it, because sharing the same exception object
+        // between multiple threads can lead to weird effects if they decide to
+        // modify it, for example, by adding some error context.
+        try
+        {
+            std::rethrow_exception(update_unit_ptr->current_exception);
+        }
+        catch (...)
+        {
+            throw DB::Exception(
+                ErrorCodes::CACHE_DICTIONARY_UPDATE_FAIL,
+                "Update failed for dictionary '{}': {}",
+                dictionary_name_for_logs,
+                getCurrentExceptionMessage(true /*with stack trace*/, true /*check embedded stack trace*/));
+        }
+    }
+}
+
+template <DictionaryKeyType dictionary_key_type>
+void CacheDictionaryUpdateQueue<dictionary_key_type>::stopAndWait()
+{
+    if (update_queue.isFinished())
+        throw Exception(ErrorCodes::UNSUPPORTED_METHOD, "CacheDictionaryUpdateQueue finished");
+
+    update_queue.clearAndFinish();
+    std::unique_lock lock(workers_mutex);
+    workers_finished.wait(lock, [this] { return running_workers == 0; });
+}
+
+template <DictionaryKeyType dictionary_key_type>
+void CacheDictionaryUpdateQueue<dictionary_key_type>::updateThreadFunction()
+{
+    setThreadName(ThreadName::CACHE_DICTIONARY_UPDATE_QUEUE);
+
+    while (true)
+    {
+        CacheDictionaryUpdateUnitPtr<dictionary_key_type> unit_to_update;
+        {
+            /// The check of the queue and the exit are one step under the mutex.
+            /// So a concurrent push either is seen here, or sees the decremented counter and starts a worker.
+            std::lock_guard lock(workers_mutex);
+            if (!update_queue.tryPop(unit_to_update))
+            {
+                --running_workers;
+                workers_finished.notify_all();
+                return;
+            }
+        }
+
+        try
+        {
+            /// Update
+            update_func(unit_to_update);
+
+            {
+                /// Notify thread about finished updating the bunch of ids
+                /// where their own ids were included.
+                std::lock_guard lock(unit_to_update->update_mutex);
+                unit_to_update->is_done = true;
+            }
+
+            unit_to_update->is_update_finished.notify_all();
+        }
+        catch (...)
+        {
+            {
+                std::lock_guard lock(unit_to_update->update_mutex);
+                unit_to_update->current_exception = std::current_exception(); // NOLINT(bugprone-throw-keyword-missing)
+            }
+
+            unit_to_update->is_update_finished.notify_all();
+        }
+    }
+}
+
+template class CacheDictionaryUpdateQueue<DictionaryKeyType::Simple>;
+template class CacheDictionaryUpdateQueue<DictionaryKeyType::Complex>;
+
+}
