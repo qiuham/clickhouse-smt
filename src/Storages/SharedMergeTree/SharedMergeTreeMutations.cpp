@@ -21,6 +21,7 @@
 #include <base/sleep.h>
 
 #include <ranges>
+#include <tuple>
 
 
 namespace DB
