@@ -566,10 +566,29 @@ bool SharedMergeTreePartsUpdater::updateVirtualParts(bool force_direct)
     if (changed.empty() && complete)
         ProfileEvents::increment(ProfileEvents::SharedMergeTreeVirtualPartsUpdatesFromZooKeeperFullyCached);
 
-    /// `shared_merge_tree_virtual_parts_discovery_batch` partitions at a time.
-    for (size_t begin = 0; begin < changed.size(); begin += discovery_batch)
+    /// The patches covered by a drop range of their original partition are removed before the range. So the patch partitions of a
+    /// changed partition are read after it: no range any more means no covered patches in what is read then. Until that they are
+    /// incomplete, no plan combines the new state of the one with the old state of the other.
     {
-        const size_t end = std::min(changed.size(), begin + discovery_batch);
+        const std::set<String> changed_set(changed.begin(), changed.end());
+        for (const auto & partition_id : partitions)
+            if (isPatchPartitionId(partition_id) && !changed_set.contains(partition_id)
+                && changed_set.contains(getOriginalPartitionIdOfPatch(partition_id)))
+            {
+                virtual_parts.setIncomplete(partition_id, true);
+                changed.push_back(partition_id);
+            }
+    }
+    const size_t regular_count
+        = std::ranges::stable_partition(changed, [](const String & partition_id) { return !isPatchPartitionId(partition_id); }).begin()
+        - changed.begin();
+    for (size_t i = regular_count; i < changed.size(); ++i)
+        virtual_parts.setIncomplete(changed[i], true);
+
+    /// `shared_merge_tree_virtual_parts_discovery_batch` partitions at a time.
+    for (size_t begin = 0, end = 0; begin < changed.size(); begin = end)
+    {
+        end = std::min(begin + discovery_batch, begin < regular_count ? regular_count : changed.size());
         Strings partition_paths;
         for (size_t i = begin; i < end; ++i)
             partition_paths.push_back(table_path / "parts" / changed[i]);
@@ -681,6 +700,8 @@ bool SharedMergeTreePartsUpdater::isLocalCommitProtected(const LocalCommit & com
 
 SharedMergeTreePartsUpdater::CatchUpPlan SharedMergeTreePartsUpdater::makePlan() const
 {
+    /// The view and the local parts are taken together: a part installed in between (installPart) would be in neither.
+    std::lock_guard switch_lock(switch_mutex);
     CatchUpPlan plan;
     {
         std::lock_guard lock(plan_mutex);
@@ -741,7 +762,7 @@ SharedMergeTreePartsUpdater::CatchUpPlan SharedMergeTreePartsUpdater::makePlan()
         {
             entry.boundary_partition_id = boundary_partition_id;
             if (boundary_state)
-                entry.boundary_state = *boundary_state;
+                entry.boundary_state.emplace().stat = boundary_state->stat;
         }
 
         /// A patch part is covered by the original partition's drop range when its data version is inside it (its block
@@ -1025,22 +1046,23 @@ bool SharedMergeTreePartsUpdater::installPart(
     /// With the switches of the partitions: what is known of the partition now decides, not the record read before the load. A
     /// removal known here may be applied already (or never had anything to remove here), so nobody would remove the part again.
     std::lock_guard lock(switch_mutex);
-    const auto view = virtual_parts.get();
-    auto known = view.partitions.find(partition_id);
-    /// Every publish sets the node of the partition, so a state with a smaller mzxid was read before the part appeared: its removal,
-    /// if any, comes with a later state and is applied then.
-    const int64_t known_zxid = known != view.partitions.end() ? known->second.stat.mzxid : view.listing_zxid;
-    if (known_zxid >= record_czxid)
+    const auto known = virtual_parts.findRecord(partition_id, name);
+    bool removed = false;
+    if (!known.partition_known)
     {
-        const VirtualParts::Record * record = nullptr;
-        if (known != view.partitions.end())
-            if (auto it = known->second.records.find(name); it != known->second.records.end())
-                record = &it->second;
-        if (!record || record->stat.czxid != record_czxid)
-        {
-            LOG_DEBUG(log, "Part {} was removed while it was loaded", name);
-            return false;
-        }
+        /// Not listed yet, or removed. This session has read everything that is known here, so its read of the record is not older.
+        Coordination::Stat stat;
+        removed = !storage.getZooKeeper()->exists(fs::path(storage.zookeeper_path) / "parts" / partition_id / name, &stat)
+            || stat.czxid != record_czxid;
+    }
+    else if (known.partition_mzxid >= record_czxid)
+        /// Every publish sets the node of the partition, so a state with a smaller mzxid was read before the part appeared: its
+        /// removal, if any, comes with a later state and is applied then.
+        removed = known.record_czxid != record_czxid;
+    if (removed)
+    {
+        LOG_DEBUG(log, "Part {} was removed while it was loaded", name);
+        return false;
     }
     if (storage.partCoveredByDropRange(part->info))
         return false;

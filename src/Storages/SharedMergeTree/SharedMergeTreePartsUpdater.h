@@ -205,7 +205,7 @@ private:
 
     /// One first stage at a time; the second stage takes only short locks (the loads, one switch at a time).
     std::mutex update_mutex;
-    std::mutex switch_mutex;
+    mutable std::mutex switch_mutex;
     std::atomic<UInt64> rounds_started = 0;
     std::atomic<int64_t> complete_view_zxid = 0;
 

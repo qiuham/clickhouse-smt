@@ -76,6 +76,13 @@ public:
     std::optional<Partition> get(const String & partition_id) const;
     /// Whether the known state of the partition is exactly the one in `partition` (the same stat).
     bool isSame(const String & partition_id, const Partition * partition) const;
+    struct KnownRecord
+    {
+        bool partition_known = false;
+        int64_t partition_mzxid = 0;
+        int64_t record_czxid = 0;   /// 0: no such record in the known state.
+    };
+    KnownRecord findRecord(const String & partition_id, const String & name) const;
 
     static bool isNewer(const Coordination::Stat & lhs, const Coordination::Stat & rhs);
 

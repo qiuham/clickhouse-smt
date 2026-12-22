@@ -165,6 +165,20 @@ VirtualParts::Snapshot VirtualParts::get() const
     return {partitions, incomplete, listing_round, listing_zxid, alter_partition_version};
 }
 
+VirtualParts::KnownRecord VirtualParts::findRecord(const String & partition_id, const String & name) const
+{
+    std::lock_guard lock(mutex);
+    KnownRecord result;
+    auto partition = partitions.find(partition_id);
+    if (partition == partitions.end())
+        return result;
+    result.partition_known = true;
+    result.partition_mzxid = partition->second.stat.mzxid;
+    if (auto record = partition->second.records.find(name); record != partition->second.records.end())
+        result.record_czxid = record->second.stat.czxid;
+    return result;
+}
+
 bool VirtualParts::isSame(const String & partition_id, const Partition * partition) const
 {
     std::lock_guard lock(mutex);
