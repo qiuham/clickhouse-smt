@@ -195,16 +195,6 @@ QueryPipeline StorageSharedMergeTree::updateLightweight(const MutationCommands &
     /// The snapshot of the shared storage taken before the wait may predate the writes that arrived during it.
     discardSharedStorageSnapshot(context_copy);
 
-    /// The calculation reads the local parts: make the local view current first, so a partition command that detached a source
-    /// meanwhile (its drop range) is seen and the update produces no patch for a source that is gone (design 5.9).
-    parts_updater.updateFromKeeper(/*force=*/ true);
-    mutations.update(zookeeper, {});
-
-    /// The calculation reads the local parts: make the local view current first, so a partition command that detached a source
-    /// meanwhile (its drop range) is seen and the update produces no patch for a source that is gone (design 5.9).
-    parts_updater.updateFromKeeper(/*force=*/ true);
-    mutations.update(zookeeper, {});
-
     /// The target version is read first (agy M2): the version whose partition-command boundaries the view must have applied
     /// before the calculation reads the local parts.
     Coordination::Stat target_alter_stat;
