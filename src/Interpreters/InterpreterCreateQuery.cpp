@@ -181,6 +181,9 @@ namespace MergeTreeSetting
 
 namespace ServerSetting
 {
+#if CLICKHOUSE_CLOUD
+    extern const ServerSettingsString default_replica_name;
+#endif
     extern const ServerSettingsBool distributed_ddl_use_initial_user_and_roles;
     extern const ServerSettingsBool ignore_empty_sql_security_in_create_view_query;
 }
@@ -1038,6 +1041,60 @@ bool isRemoteInlineDisk(const ASTPtr & disk_ast, const ContextPtr & context)
 
     throw unknown("disk type " + *type);
 }
+
+/// What the user wrote in a storage clause, taken before the default engine or the clause of an AS table is added to it.
+struct StatedStorage
+{
+    ASTPtr storage;
+    bool engine = false;
+    bool zero_granularity_bytes = false;
+};
+
+StatedStorage getStatedStorage(ASTStorage & storage)
+{
+    /// ENGINE is often omitted in Cloud: the settings are taken without it too.
+    StatedStorage res{.storage = storage.ptr(), .engine = storage.engine != nullptr};
+    if (storage.settings)
+        for (const auto & change : storage.settings->changes)
+            if (MergeTreeSettings::resolveName(change.name) == "index_granularity_bytes")
+                res.zero_granularity_bytes
+                    = MergeTreeSettings::castValueUtil("index_granularity_bytes", change.value).safeGet<UInt64>() == 0;
+    return res;
+}
+
+/// The replica name in the arguments of a Shared engine, if there is one. The arguments have a path and a replica name only if
+/// the first two are constant: those of the specialized engines name columns, they are identifiers, tuples or arrays. An
+/// expression for the replica name is replaced with its value, as evaluateEngineArgs in registerStorageMergeTree.cpp does: it can
+/// return a new value at each evaluation, and the table must get the name that is checked here. The path is not evaluated: with
+/// ON CLUSTER every host evaluates it itself, it may be another one on every shard.
+std::optional<String> evaluateReplicaName(ASTFunction & engine, const ContextPtr & context)
+{
+    if (!engine.arguments || engine.arguments->children.size() < 2)
+        return {};
+    ASTs & args = engine.arguments->children;
+    auto is_expression = [](const ASTPtr & arg)
+    {
+        const auto * function = arg->as<ASTFunction>();
+        return function && function->name != "tuple" && function->name != "array";
+    };
+    auto is_string = [](const ASTPtr & arg)
+    {
+        const auto * literal = arg->as<ASTLiteral>();
+        return literal && literal->value.getType() == Field::Types::String;
+    };
+
+    if (!is_string(args[0]) && !is_expression(args[0]))
+        return {};
+    if (is_expression(args[1]))
+    {
+        Field value = evaluateConstantExpression(args[1], context).first;
+        args[1] = make_intrusive<ASTLiteral>(value);
+    }
+    /// A value of another type is refused when the table is created.
+    if (!is_string(args[1]))
+        return {};
+    return args[1]->as<ASTLiteral &>().value.safeGet<String>();
+}
 }
 
 void InterpreterCreateQuery::convertTableEngineForCloud(ASTStorage & table_engine, TableProperties & properties) const
@@ -1183,6 +1240,22 @@ InterpreterCreateQuery::TableProperties InterpreterCreateQuery::getTableProperti
     ASTCreateQuery & create, LoadingStrictnessLevel mode)
 {
     /// Set the table engine if it was not specified explicitly.
+#if CLICKHOUSE_CLOUD
+    /// Only a definition the user gives now, as in registerStorageMergeTree.cpp. With ON CLUSTER and in a Replicated database it
+    /// is checked on the initiator, before the query is sent: the query that is sent has the arguments of an AS table in it.
+    std::vector<StatedStorage> stated_storages;
+    if (isFreshTableDefinition(mode, create.attach_short_syntax) && !internal && !create.isTemporary() && !is_restore_from_backup
+        && getContext()->getSettingsRef()[Setting::cloud_mode]
+        && !getContext()->isDDLOrOnClusterInternal() && !getContext()->isRecoveryFromStoredMetadata())
+    {
+        if (create.storage)
+            stated_storages.push_back(getStatedStorage(*create.storage));
+        if (create.targets)
+            for (ASTStorage * inner_storage : create.targets->getInnerEngines())
+                stated_storages.push_back(getStatedStorage(*inner_storage));
+    }
+#endif
+
     setEngine(create);
 
     /// We have to check access rights again (in case engine was changed).
@@ -1533,6 +1606,24 @@ InterpreterCreateQuery::TableProperties InterpreterCreateQuery::getTableProperti
         };
         if (is_keeper_engine(create.storage))
             create.has_uuid = true;
+    }
+
+    /// The restrictions of Cloud, by the engine the table gets (tests/clickhouse-test, cloud_skip_errors_list). Outside of the
+    /// block above: the engine of a full ATTACH is not converted, but it is checked.
+    for (const auto & stated : stated_storages)
+    {
+        auto * engine = stated.storage->as<ASTStorage &>().engine;
+        if (!engine || !startsWith(engine->name, "Shared") || !endsWith(engine->name, "MergeTree"))
+            continue;
+        if (stated.engine)
+        {
+            /// The default macro is what SHOW CREATE TABLE prints: it names no replica.
+            const auto replica_name = evaluateReplicaName(*engine, getContext());
+            if (replica_name && *replica_name != getContext()->getServerSettings()[ServerSetting::default_replica_name].toString())
+                throw Exception(ErrorCodes::BAD_ARGUMENTS, "Explicit replica_name is specified in SharedMergeTree arguments");
+        }
+        if (stated.zero_granularity_bytes)
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "{} table cannot have index granularity (bytes) equals zero", engine->name);
     }
 #endif
 

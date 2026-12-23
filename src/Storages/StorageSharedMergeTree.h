@@ -96,6 +96,17 @@ public:
     bool supportsDeduplication() const override { return true; }
     bool isSharedStorage() const override { return true; }
     bool storesMetadataVersionInPartAttributes() const override { return true; }
+    bool supportsTrivialCountOptimization(const StorageSnapshotPtr & storage_snapshot, ContextPtr query_context) const override;
+
+    /// The policy in the settings, but only while it has the one disk of this table; otherwise the last one that had.
+    StoragePolicyPtr getStoragePolicy() const override;
+
+    /// The settings a query gives to the table, checked for a new definition (CREATE, a full ATTACH) and by ALTER ... SETTING.
+    /// Never for a stored definition. `old_settings`: null for a new definition. `stated`: the settings the query itself
+    /// names, not the defaults of the server.
+    static void checkNewSettings(
+        const MergeTreeSettings & new_settings, const MergeTreeSettings * old_settings,
+        const SettingsChanges & stated, const ContextPtr & local_context);
 
     void startup() override;
     void flushAndPrepareForShutdown() override;
@@ -280,7 +291,7 @@ public:
     /// Whether another merge may be claimed: fewer than getMaxMergeTasks() claimed or executing.
     bool canClaimMoreMerges() const;
     /// The merges this replica may hold at once, the same bound for way A and for way B (what a worker reports, and the base of
-    /// `merges_prepare_count = auto`): the merge pool of the server and `max_replicated_merges_in_queue` [推断].
+    /// `merges_prepare_count = auto`): the size of the merge pool of the server.
     size_t getMaxMergeTasks() const;
     size_t getClaimedAndRunningMerges() const;
     /// Way B (design 5.5): the election, the coordinator and the worker run if `shared_merge_tree_enable_coordinated_merges`
@@ -318,6 +329,13 @@ public:
     /// `path_on_disk` of the table (design 5.1): the directory of the shared tree (without the trailing slash), the same for
     /// all replicas; empty until read. Written by the activation, read by queries: under its mutex.
     String getSharedPathOnDisk() const;
+
+    /// The disk of the table, checked in the constructor; it never changes while the table is loaded.
+    DiskPtr shared_disk;
+    /// The last storage policy of the table with only this disk, and the last one that was refused (logged once).
+    mutable std::mutex storage_policy_mutex;
+    mutable StoragePolicyPtr valid_storage_policy TSA_GUARDED_BY(storage_policy_mutex);
+    mutable StoragePolicyPtr refused_storage_policy TSA_GUARDED_BY(storage_policy_mutex);
 
     MergeTreeDataWriter writer;
     /// The replicas of the table (design 5.11): every reader of `{table}/replicas` goes through it.
@@ -389,6 +407,11 @@ private:
     friend class SharedMergeTreeSinkPatch;
 
     void assertWritableForAlter() const;
+    /// The background tasks follow a changed setting (`table_readonly`) at once.
+    void onSettingsChanged();
+    /// The storage policy of `new_settings` (complete, see completeSettings) keeps the table on its disk, and the
+    /// destinations of the TTL moves exist in it.
+    void checkStaysOnSharedDisk(const MergeTreeSettings & new_settings, const TTLDescriptions & move_ttls) const;
     /// As StorageReplicatedMergeTree::setTableStructure.
     void setTableStructure(const StorageID & table_id, const ContextPtr & local_context, ColumnsDescription new_columns,
         const ReplicatedMergeTreeTableMetadata::Diff & metadata_diff, int32_t new_metadata_version);
@@ -554,6 +577,8 @@ private:
     void restoreDataFromBackup(RestorerFromBackup & restorer, const String & data_path_in_backup, const std::optional<ASTs> & partitions) override;
     void startBackgroundMovesIfNeeded() override {}
     std::unique_ptr<MergeTreeSettings> getDefaultSettings() const override;
+    void completeSettings(MergeTreeSettings & settings, bool check_storage_policy) const override;
+    void checkNewStoragePolicy(const StoragePolicyPtr & new_storage_policy) const override;
 
     const TableZnodeInfo zookeeper_info;
 

@@ -1209,6 +1209,17 @@ static StoragePtr create(const StorageFactory::Arguments & args)
 
 #if CLICKHOUSE_CLOUD
     if (isShared(args.engine_name))
+    {
+        /// A definition the user gives now. Not a short ATTACH or the start of the server (not fresh), nor a definition that
+        /// is replayed: RESTORE, the recovery of a database, and another replica of a Replicated database, whose replay of a
+        /// full ATTACH also arrives as ATTACH.
+        const auto txn = args.getLocalContext()->getZooKeeperMetadataTransaction();
+        if (is_fresh_definition && !args.is_restore_from_backup && !args.getLocalContext()->isRecoveryFromStoredMetadata()
+            && (!txn || txn->isInitialQuery()))
+            StorageSharedMergeTree::checkNewSettings(
+                *storage_settings, /*old_settings=*/ nullptr,
+                args.storage_def->settings ? args.storage_def->settings->changes : SettingsChanges{}, args.getLocalContext());
+
         return std::make_shared<StorageSharedMergeTree>(
             zookeeper_info,
             args.mode,
@@ -1219,6 +1230,7 @@ static StoragePtr create(const StorageFactory::Arguments & args)
             date_column_name,
             merging_params,
             std::move(storage_settings));
+    }
 #endif
 
     if (replicated)

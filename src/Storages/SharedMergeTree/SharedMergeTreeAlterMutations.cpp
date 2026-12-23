@@ -4,6 +4,7 @@
 #include <Storages/AlterCommands.h>
 #include <Parsers/ASTLiteral.h>
 #include <Parsers/ASTPartition.h>
+#include <Parsers/ASTSetQuery.h>
 #include <Storages/MergeTree/EphemeralLockInZooKeeper.h>
 #include <Storages/MergeTree/MergeTreeCommittingBlock.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
@@ -54,7 +55,6 @@ namespace ErrorCodes
 {
     extern const int ABORTED;
     extern const int CANNOT_ASSIGN_ALTER;
-    extern const int NOT_IMPLEMENTED;
     extern const int TABLE_IS_READ_ONLY;
     extern const int UNFINISHED;
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
@@ -139,14 +139,49 @@ void StorageSharedMergeTree::setTableStructure(const StorageID & table_id, const
 void StorageSharedMergeTree::checkAlterIsPossible(const AlterCommands & commands, ContextPtr local_context) const
 {
     MergeTreeData::checkAlterIsPossible(commands, local_context);
-    /// One shared disk: a TTL that moves parts has nowhere to move them (design 5.8).
+
+    SettingsChanges stated;
+    bool changes_settings = false;
+    for (const auto & command : commands)
+    {
+        changes_settings |= command.isSettingsAlter();
+        if (command.type == AlterCommand::MODIFY_SETTING)
+            stated.insert(stated.end(), command.settings_changes.begin(), command.settings_changes.end());
+    }
+    if (!changes_settings)
+        return;
+
     auto metadata_handle = getInMemoryMetadataPtr(local_context, false);
     StorageInMemoryMetadata future_metadata = *metadata_handle;
     /// As MergeTreeData::checkAlterIsPossible: the auto-added statistics are not applied over (AlterCommands.cpp ADD_STATISTICS).
     removeImplicitStatistics(future_metadata.columns);
-    commands.apply(future_metadata, local_context, (*getSettings())[MergeTreeSetting::share_nested_offsets]);
-    if (!future_metadata.table_ttl.move_ttl.empty())
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "TTL ... TO DISK / TO VOLUME is not supported by {}: it has one shared disk", getName());
+    const auto current_settings = getSettings();
+    commands.apply(future_metadata, local_context, (*current_settings)[MergeTreeSetting::share_nested_offsets]);
+    if (!future_metadata.settings_changes)
+        return;   /// changeSettings() changes nothing either.
+
+    /// The settings after the ALTER, with the same three steps in the same order as MergeTreeData::changeSettings. The base
+    /// check above has already checked an inline disk.
+    auto future_settings = getDefaultSettings();
+    future_settings->applyChanges(
+        future_metadata.settings_changes->as<const ASTSetQuery &>().changes, local_context, /*is_loading_from_existing_metadata=*/ true);
+    completeSettings(*future_settings, /*check_storage_policy=*/ false);   /// Checked next, together with the TTL.
+
+    checkStaysOnSharedDisk(*future_settings, future_metadata.table_ttl.move_ttl);
+
+    /// As MergeTreeData::checkAlterIsPossible: only the first run of a DDL of a Replicated database decides.
+    const auto txn = local_context->getZooKeeperMetadataTransaction();
+    if (!txn || txn->isInitialQuery())
+        checkNewSettings(*future_settings, current_settings.get(), stated, local_context);
+}
+
+void StorageSharedMergeTree::onSettingsChanged()
+{
+    /// `table_readonly`: the coordinator resigns or is elected, the claimed merges are given back or merges start again.
+    merge_coordinator.triggerElection();
+    merge_selecting_task.trigger();
+    merge_worker.triggerFast();
+    background_operations_assignee.trigger();
 }
 
 int32_t StorageSharedMergeTree::readMutationsVersion(const zkutil::ZooKeeperPtr & zookeeper, Int64 & max_sequence, Int64 & min_sequence) const
@@ -400,6 +435,7 @@ void StorageSharedMergeTree::alter(const AlterCommands & commands, ContextPtr qu
     if (commands.isSettingsAlter())
     {
         changeSettings(future_metadata.settings_changes, table_lock_holder);
+        onSettingsChanged();
         if (statistics_changed)
             setInMemoryMetadata(future_metadata);
         DatabaseCatalog::instance().getDatabase(table_id.database_name)->alterTable(query_context, table_id, future_metadata, /*validate_new_create_query=*/true);
@@ -414,6 +450,7 @@ void StorageSharedMergeTree::alter(const AlterCommands & commands, ContextPtr qu
     if (commands.areNonReplicatedAlterCommands())
     {
         changeSettings(future_metadata.settings_changes, table_lock_holder);
+        onSettingsChanged();
         auto committed_metadata = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
         future_metadata.escape_index_filenames = committed_metadata->escape_index_filenames;
         for (auto & index : future_metadata.secondary_indices)
@@ -540,7 +577,10 @@ void StorageSharedMergeTree::alter(const AlterCommands & commands, ContextPtr qu
                 metadata_copy.setComment(future_metadata.comment);
             checkMetadataDoesNotExceedMaxQuerySize(table_id, metadata_copy, query_context);
             if (settings_are_changed)
+            {
                 changeSettings(metadata_copy.settings_changes, table_lock_holder);
+                onSettingsChanged();
+            }
             if (comment_is_changed)
                 setInMemoryMetadata(metadata_copy);
             DatabaseCatalog::instance().getDatabase(table_id.database_name)->alterTable(query_context, table_id, metadata_copy, /*validate_new_create_query=*/true);

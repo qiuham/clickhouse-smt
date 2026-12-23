@@ -6168,6 +6168,9 @@ void MergeTreeData::checkAlterIsPossible(const AlterCommands & commands, Context
         MergeTreeSettings::resolveDiskSetting(new_changes, local_context, /*is_loading_from_existing_metadata=*/!disk_setting_changed);
         auto copy = getDefaultSettings();
         copy->applyChanges(new_changes, local_context, /*is_loading_from_existing_metadata=*/true);
+#if CLICKHOUSE_CLOUD
+        completeSettings(*copy, /*check_storage_policy=*/ false);
+#endif
         alter_effective_settings = std::move(copy);
     }
 
@@ -6607,6 +6610,9 @@ void MergeTreeData::changeSettings(
                 if (new_storage_policy != old_storage_policy)
                 {
                     checkStoragePolicy(new_storage_policy);
+#if CLICKHOUSE_CLOUD
+                    checkNewStoragePolicy(new_storage_policy);
+#endif
 
                     std::unordered_set<String> all_diff_disk_names;
                     for (const auto & disk : new_storage_policy->getDisks())
@@ -6637,6 +6643,9 @@ void MergeTreeData::changeSettings(
         /// Reset to default settings before applying existing.
         auto copy = getDefaultSettings();
         copy->applyChanges(new_changes, getContext(), /*is_loading_from_existing_metadata=*/true);
+#if CLICKHOUSE_CLOUD
+        completeSettings(*copy, /*check_storage_policy=*/ true);
+#endif
         if (run_sanity_checks)
         {
             copy->sanityCheck(

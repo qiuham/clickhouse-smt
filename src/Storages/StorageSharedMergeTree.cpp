@@ -20,9 +20,11 @@
 #include <Interpreters/ProcessList.h>
 #include <Interpreters/MergeTreeTransaction/VersionMetadata.h>
 #include <Core/BackgroundSchedulePool.h>
+#include <Core/MergeSelectorAlgorithm.h>
 #include <Core/ServerUUID.h>
 #include <Core/ServerSettings.h>
 #include <Core/Settings.h>
+#include <Core/SettingsEnums.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
 #include <Disks/SingleDiskVolume.h>
 #include <IO/Operators.h>
@@ -33,7 +35,9 @@
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/ZooKeeper/ZooKeeperPathUtils.h>
+#include <Common/SettingsChanges.h>
 #include <Common/logger_useful.h>
+#include <Common/quoteString.h>
 #include <base/isSharedPtrUnique.h>
 #include <Common/FailPoint.h>
 #include <Common/ProfileEvents.h>
@@ -84,6 +88,9 @@ namespace Setting
     extern const SettingsBool allow_experimental_analyzer;
     extern const SettingsUInt64 max_partitions_per_insert_block;
     extern const SettingsBool select_sequential_consistency;
+    extern const SettingsBool cloud_mode;
+    extern const SettingsInt64 ignore_cold_parts_seconds;
+    extern const SettingsInt64 prefer_warmed_unmerged_parts_seconds;
 }
 
 namespace FailPoints
@@ -116,6 +123,10 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsString storage_policy;
     extern const MergeTreeSettingsBool shared_merge_tree_create_per_replica_metadata_nodes;
     extern const MergeTreeSettingsBool table_readonly;
+    extern const MergeTreeSettingsBool use_minimalistic_part_header_in_zookeeper;
+    extern const MergeTreeSettingsBool shared_merge_tree_enable_keeper_parts_extra_data;
+    extern const MergeTreeSettingsUInt64 index_granularity_bytes;
+    extern const MergeTreeSettingsMergeSelectorAlgorithm merge_selector_algorithm;
     extern const MergeTreeSettingsDeduplicateMergeProjectionMode deduplicate_merge_projection_mode;
 }
 
@@ -131,6 +142,7 @@ namespace ErrorCodes
 {
     extern const int ABORTED;
     extern const int BAD_ARGUMENTS;
+    extern const int BAD_TTL_EXPRESSION;
     extern const int CANNOT_ASSIGN_OPTIMIZE;
     extern const int INCOMPATIBLE_COLUMNS;
     extern const int LOGICAL_ERROR;
@@ -148,16 +160,48 @@ namespace ErrorCodes
 namespace
 {
 
-/// A table without its own storage policy or disk lives on the disk of <shared_merge_tree><disk> (design 5.1).
-std::unique_ptr<MergeTreeSettings> withSharedMergeTreeDisk(std::unique_ptr<MergeTreeSettings> settings, const ContextPtr & context)
+/// A table without its own storage policy or disk lives on the disk of <shared_merge_tree><disk> (design 5.1). Only for
+/// complete settings: a default disk set earlier would hide a storage policy applied after it.
+void setSharedMergeTreeDisk(MergeTreeSettings & settings, const ContextPtr & context)
 {
-    if (!(*settings)[MergeTreeSetting::storage_policy].changed && !(*settings)[MergeTreeSetting::disk].changed)
+    if (!settings[MergeTreeSetting::storage_policy].changed && !settings[MergeTreeSetting::disk].changed)
     {
         String disk_name = context->getConfigRef().getString("shared_merge_tree.disk", "");
         if (!disk_name.empty())
-            (*settings)[MergeTreeSetting::disk] = disk_name;
+            settings[MergeTreeSetting::disk] = disk_name;
     }
+}
+
+/// For the initializer of the constructor: the settings it is given are complete.
+std::unique_ptr<MergeTreeSettings> withSharedMergeTreeDisk(std::unique_ptr<MergeTreeSettings> settings, const ContextPtr & context)
+{
+    setSharedMergeTreeDisk(*settings, context);
     return settings;
+}
+
+/// As MergeTreeData::getStoragePolicy, for settings that are not (yet) those of the table.
+StoragePolicyPtr getStoragePolicyOfSettings(const MergeTreeSettings & settings, const ContextPtr & context)
+{
+    if (settings[MergeTreeSetting::disk].changed)
+        return context->getStoragePolicyFromDisk(settings[MergeTreeSetting::disk]);
+    return context->getStoragePolicy(settings[MergeTreeSetting::storage_policy]);
+}
+
+/// One shared disk whose files are in the same Keeper as the table: the disk takes the table requests into its multi.
+/// Returns the disk.
+DiskPtr checkSharedStoragePolicy(const StoragePolicyPtr & policy, const String & zookeeper_name)
+{
+    auto disks = policy->getDisks();
+    if (disks.size() != 1)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "SharedMergeTree needs exactly one disk, the storage policy has {}", disks.size());
+    const auto & disk = disks.front();
+    if (disk->getDataSourceDescription().metadata_type != MetadataStorageType::Keeper)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk {} is not", disk->getName());
+    if (disk->getMetadataStorage()->getZooKeeperName() != zookeeper_name)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Disk {} keeps its metadata in Keeper '{}', the table uses Keeper '{}'",
+            disk->getName(), disk->getMetadataStorage()->getZooKeeperName(), zookeeper_name);
+    return disk;
 }
 
 constexpr auto PART_RECORD_FORMAT = "format version: 1\n";
@@ -210,17 +254,13 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     if (!table_id_.hasUUID())
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "SharedMergeTree is not supported in databases without table UUIDs (Ordinary)");
 
-    /// One shared disk whose files are in the same Keeper as the table: the disk takes the table requests into its multi.
-    auto disks = getDisks();
-    if (disks.size() != 1)
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "SharedMergeTree needs exactly one disk, the storage policy has {}", disks.size());
-    const auto & disk = disks.front();
-    if (disk->getDataSourceDescription().metadata_type != MetadataStorageType::Keeper)
-        throw Exception(ErrorCodes::BAD_ARGUMENTS,
-            "SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk {} is not", disk->getName());
-    if (disk->getMetadataStorage()->getZooKeeperName() != zookeeper_info.zookeeper_name)
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Disk {} keeps its metadata in Keeper '{}', the table uses Keeper '{}'",
-            disk->getName(), disk->getMetadataStorage()->getZooKeeperName(), zookeeper_info.zookeeper_name);
+    {
+        auto policy = MergeTreeData::getStoragePolicy();
+        auto disk = checkSharedStoragePolicy(policy, zookeeper_info.zookeeper_name);
+        std::lock_guard lock(storage_policy_mutex);
+        valid_storage_policy = std::move(policy);
+        shared_disk = std::move(disk);
+    }
 
     const bool attach = LoadingStrictnessLevel::ATTACH <= mode;
 
@@ -472,7 +512,101 @@ void StorageSharedMergeTree::unregisterBlobsListTable()
 
 DiskPtr StorageSharedMergeTree::getSharedDisk() const
 {
-    return getDisks().front();
+    return shared_disk;
+}
+
+StoragePolicyPtr StorageSharedMergeTree::getStoragePolicy() const
+{
+    auto policy = MergeTreeData::getStoragePolicy();
+    if (!shared_disk)
+        return policy;   /// The constructor has not checked the disk yet.
+    std::lock_guard lock(storage_policy_mutex);
+    if (policy == valid_storage_policy)
+        return policy;
+    const auto disks = policy->getDisks();
+    if (disks.size() == 1 && disks.front() == shared_disk)
+    {
+        valid_storage_policy = policy;
+        refused_storage_policy.reset();
+        return policy;
+    }
+    /// A reload of the config gave the policy another disk. The table goes on with the policy it had: the same disk and the
+    /// same volume names (TTL ... TO VOLUME).
+    if (policy != refused_storage_policy)
+    {
+        refused_storage_policy = policy;
+        LOG_ERROR(log, "Storage policy {} has {} disks now, SharedMergeTree needs exactly one: the table stays on disk {}, "
+            "and it will not load after a restart with this policy", policy->getName(), disks.size(), shared_disk->getName());
+    }
+    return valid_storage_policy;
+}
+
+void StorageSharedMergeTree::checkNewStoragePolicy(const StoragePolicyPtr & new_storage_policy) const
+{
+    auto disk = checkSharedStoragePolicy(new_storage_policy, zookeeper_info.zookeeper_name);
+    if (disk != shared_disk)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "The data of table {} is on disk {}, its settings cannot change the disk to {}",
+            getStorageID().getNameForLogs(), shared_disk->getName(), disk->getName());
+}
+
+void StorageSharedMergeTree::checkStaysOnSharedDisk(const MergeTreeSettings & new_settings, const TTLDescriptions & move_ttls) const
+{
+    auto policy = getStoragePolicyOfSettings(new_settings, getContext());
+    checkNewStoragePolicy(policy);
+
+    /// The base checks the TTL with the policy before the ALTER. With a volume the new policy does not have, the table would
+    /// not load after a restart (checkTTLExpressions in the constructor of MergeTreeData).
+    for (const auto & ttl : move_ttls)
+    {
+        const bool is_volume = ttl.destination_type == DataDestinationType::VOLUME;
+        const bool found = is_volume ? policy->tryGetVolumeByName(ttl.destination_name) != nullptr
+                                     : policy->tryGetDiskByName(ttl.destination_name) != nullptr;
+        if (!ttl.if_exists && !found)
+            throw Exception(ErrorCodes::BAD_TTL_EXPRESSION, "No such {} {} for given storage policy",
+                is_volume ? "volume" : "disk", backQuote(ttl.destination_name));
+    }
+}
+
+void StorageSharedMergeTree::checkNewSettings(
+    const MergeTreeSettings & new_settings, const MergeTreeSettings * old_settings,
+    const SettingsChanges & stated, const ContextPtr & local_context)
+{
+    auto is_stated = [&](std::string_view name)
+    {
+        return std::ranges::any_of(stated, [&](const auto & change) { return MergeTreeSettings::resolveName(change.name) == name; });
+    };
+
+    /// By the value in effect (it may come from the config of the server). An ALTER is refused only if it makes the change,
+    /// so a table that already has the value can still change its other settings.
+    if (!new_settings[MergeTreeSetting::use_minimalistic_part_header_in_zookeeper]
+        && (!old_settings || (*old_settings)[MergeTreeSetting::use_minimalistic_part_header_in_zookeeper]))
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+            "SharedMergeTree does not support the setting `use_minimalistic_part_header_in_zookeeper = 0`");
+
+    if (new_settings[MergeTreeSetting::merge_selector_algorithm] == MergeSelectorAlgorithm::MANUAL
+        && (!old_settings || (*old_settings)[MergeTreeSetting::merge_selector_algorithm] != MergeSelectorAlgorithm::MANUAL))
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+            "SharedMergeTree does not support the setting `merge_selector_algorithm = 'manual'`");
+
+    /// Only if stated: an older `compatibility` makes 0 the default (SettingsChangesHistory.cpp).
+    if (is_stated("shared_merge_tree_enable_keeper_parts_extra_data")
+        && !new_settings[MergeTreeSetting::shared_merge_tree_enable_keeper_parts_extra_data])
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+            "The setting `shared_merge_tree_enable_keeper_parts_extra_data = 0` is not implemented");
+
+    /// The text of tests/clickhouse-test ("cloud_mode=1 restricts index_granularity=0"). A new definition is checked in
+    /// InterpreterCreateQuery, which knows what the user wrote. Only a stated 0, there and here.
+    if (old_settings && local_context->getSettingsRef()[Setting::cloud_mode]
+        && is_stated("index_granularity_bytes") && new_settings[MergeTreeSetting::index_granularity_bytes] == 0)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "SharedMergeTree table cannot have index granularity (bytes) equals zero");
+
+    /// Accepted, as the official tests set them (05317): they change the speed only.
+    for (std::string_view name : {"cache_populated_by_fetch", "cache_populated_by_fetch_filename_regexp",
+             "merge_max_bytes_to_prewarm_cache", "merge_total_max_bytes_to_prewarm_cache"})
+        if (is_stated(name))
+            LOG_INFO(getLogger("StorageSharedMergeTree"), "The setting `{}` has no effect: the cache warmer is not implemented", name);
 }
 
 Coordination::RequestPtr StorageSharedMergeTree::makeCheckStatRequest(
@@ -1400,6 +1534,14 @@ void StorageSharedMergeTree::read(
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::read");
     const auto & settings = local_context->getSettingsRef();
 
+    /// They change which parts are read: not ignored silently.
+    using NameAndValue = std::pair<std::string_view, Int64>;
+    for (const auto & [name, value] : {
+             NameAndValue{"ignore_cold_parts_seconds", settings[Setting::ignore_cold_parts_seconds].value},
+             NameAndValue{"prefer_warmed_unmerged_parts_seconds", settings[Setting::prefer_warmed_unmerged_parts_seconds].value}})
+        if (value != 0)
+            throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The setting `{}` is not implemented for {}", name, getName());
+
     /// Reading does not depend on the session: a readonly replica reads its local parts (design 5.11, 15.2); a replica that
     /// never loaded them is refused earlier (getStorageSnapshot).
     if (settings[Setting::select_sequential_consistency])
@@ -1489,6 +1631,15 @@ void StorageSharedMergeTree::read(
 
     if (plan)
         query_plan = std::move(*plan);
+}
+
+bool StorageSharedMergeTree::supportsTrivialCountOptimization(const StorageSnapshotPtr & storage_snapshot, ContextPtr query_context) const
+{
+    /// read() refuses these settings: a count must get there too.
+    const auto & settings = query_context->getSettingsRef();
+    if (settings[Setting::ignore_cold_parts_seconds] != 0 || settings[Setting::prefer_warmed_unmerged_parts_seconds] != 0)
+        return false;
+    return MergeTreeData::supportsTrivialCountOptimization(storage_snapshot, query_context);
 }
 
 Int32 StorageSharedMergeTree::getMinMetadataVersionOfLocalParts() const
@@ -2320,14 +2471,21 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
     /// otherwise false, and the assignee comes back after its backoff (a load that ends triggers it at once).
     bool scheduled = catch_up.scheduled_loads > 0;
     ClaimedIntentionPtr claimed;
+    /// Released (Keeper requests) outside the lock, as in partialShutdown().
+    std::deque<ClaimedIntentionPtr> to_release;
     {
         std::lock_guard lock(claimed_merges_mutex);
-        if (!claimed_merges.empty() && !merger_mutator.merges_blocker.isCancelled())
+        /// As StorageMergeTree::scheduleDataProcessingJob: no merge of a table with `table_readonly` is scheduled. The claimed
+        /// ones are given back, another replica may be writable.
+        if (isReadonlyBySetting())
+            to_release.swap(claimed_merges);
+        else if (!claimed_merges.empty() && !merger_mutator.merges_blocker.isCancelled())
         {
             claimed = std::move(claimed_merges.front());
             claimed_merges.pop_front();
         }
     }
+    to_release.clear();
     if (claimed)
     {
         /// The task counts itself in `running_merges` while it exists: also when it fails or is cancelled (the executor then
@@ -2751,8 +2909,8 @@ void StorageSharedMergeTree::syncReplica(SyncReplicaMode mode, const std::unorde
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::syncReplica");
     /// Design 5.13: LIGHTWEIGHT (the SharedMergeTree default, 02438) refreshes the parts and waits until this replica has
-    /// applied them; STRICT also waits for the intentions known to this replica (none before design step 4), so it is the
-    /// same now; PULL only refreshes the virtual parts.
+    /// applied them; STRICT does not wait for the merges and mutations in progress yet, so it is the same as LIGHTWEIGHT;
+    /// PULL only refreshes the virtual parts.
     if (!source_replicas.empty())
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "SYSTEM SYNC REPLICA ... FROM is not implemented for SharedMergeTree yet");
     if (is_readonly)
@@ -2834,9 +2992,18 @@ std::optional<CheckResult> StorageSharedMergeTree::checkDataNext(DataValidationT
 
 std::unique_ptr<MergeTreeSettings> StorageSharedMergeTree::getDefaultSettings() const
 {
-    /// The defaults include the shared disk, as the constructor sets it: MergeTreeData::changeSettings (ALTER MODIFY SETTING)
-    /// starts from these defaults, and the table must stay on its shared disk.
-    return withSharedMergeTreeDisk(std::make_unique<MergeTreeSettings>(getContext()->getReplicatedMergeTreeSettings()), getContext());
+    /// Without the shared disk: it is set last, by completeSettings().
+    return std::make_unique<MergeTreeSettings>(getContext()->getReplicatedMergeTreeSettings());
+}
+
+void StorageSharedMergeTree::completeSettings(MergeTreeSettings & settings, bool check_storage_policy) const
+{
+    /// As the constructor: the table must stay on its shared disk after ALTER MODIFY SETTING.
+    setSharedMergeTreeDisk(settings, getContext());
+    /// The default disk is read from the config again here: it may be another one than when the ALTER was validated. A disk that
+    /// is not in the list of changes (RESET SETTING) does not go through checkNewStoragePolicy() in changeSettings.
+    if (check_storage_policy)
+        checkNewStoragePolicy(getStoragePolicyOfSettings(settings, getContext()));
 }
 
 std::pair<size_t, size_t> StorageSharedMergeTree::getMaxPartsCountAndSizeForPartition() const

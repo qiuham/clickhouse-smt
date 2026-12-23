@@ -202,7 +202,9 @@ void SharedMergeTreeMergeMutateTask::prepare()
     /// As rmt_merge_task_sleep_in_prepare in MergeFromLogEntryTask.
     fiu_do_on(FailPoints::smt_merge_task_sleep_in_prepare, { sleepForMilliseconds(3000); });
 
-    if (storage.merger_mutator.merges_blocker.isCancelled())
+    /// `table_readonly` may have been set since the merge was taken from the queue. Not checked at the commit: a running merge
+    /// is finished, as in StorageMergeTree.
+    if (storage.merger_mutator.merges_blocker.isCancelled() || storage.isReadonlyBySetting())
         throw Exception(ErrorCodes::ABORTED, "Cancelled merging parts");
 
     auto metadata_handle = storage.getInMemoryMetadataPtr(storage.getContext(), false);

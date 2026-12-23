@@ -77,10 +77,6 @@ public:
     ActionBlocker & getBlocker() { return update_blocker; }
     /// The number of the last round of the first stage that has started.
     UInt64 getLastRound() const { return rounds_started.load(); }
-    /// SYSTEM STOP FETCHES (ActionLocks::PartsFetch, design 2.5): only the loads of new parts stop - the background loads
-    /// and the on-demand load of a distributed read. The view update, the removals, the switches of partitions whose parts
-    /// are all loaded, sessions and cleanup go on. A synchronous catch-up asked for explicitly (activation, SYSTEM SYNC
-    /// REPLICA, select_sequential_consistency) still loads.
     /// The completion signal of the first stage: the mzxid of `{table}/virtual_parts` read at the start of the latest round
     /// that read every partition consistently. A view is at least as new as a moment M once this is >= the mzxid read at M.
     int64_t getCompleteViewZxid() const { return complete_view_zxid.load(); }

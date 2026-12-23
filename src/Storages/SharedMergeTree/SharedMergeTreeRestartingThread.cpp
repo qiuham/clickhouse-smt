@@ -114,6 +114,16 @@ void SharedMergeTreeRestartingThread::run()
         {
             consecutive_check_failures = 0;
             task->scheduleAfter(check_period_ms);
+            /// Logs a storage policy that a reload of the config made unusable, also for a table nobody uses. Only a log: an
+            /// exception of it must not restart the replica.
+            try
+            {
+                storage.getStoragePolicy();
+            }
+            catch (...)
+            {
+                tryLogCurrentException(log, "Cannot check the storage policy of the table");
+            }
         }
         else if (result == SharedMergeTreeStartupResult::WaitDatabaseStartup)
         {

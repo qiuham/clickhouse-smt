@@ -2231,6 +2231,13 @@ private:
     /// Returns default settings for storage with possible changes from global config.
     virtual std::unique_ptr<MergeTreeSettings> getDefaultSettings() const = 0;
 
+    /// Two hooks of SharedMergeTree, nothing for the other engines. Called when the settings of an ALTER are complete (the
+    /// defaults with all the changes of the table applied). `check_storage_policy`: they are about to be used, their storage
+    /// policy must suit the table; false for the validation that every ALTER goes through, also one that changes no settings.
+    virtual void completeSettings(MergeTreeSettings & /*settings*/, bool /*check_storage_policy*/) const {}
+    /// Called by changeSettings with the very policy it is going to use, before it creates a directory on a new disk.
+    virtual void checkNewStoragePolicy(const StoragePolicyPtr & /*new_storage_policy*/) const {}
+
     LoadPartResult loadDataPart(
         const MergeTreePartInfo & part_info,
         const String & part_name,

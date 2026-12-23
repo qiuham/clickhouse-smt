@@ -186,6 +186,9 @@ namespace ErrorCodes
     extern const int LOGICAL_ERROR;
     extern const int BAD_ARGUMENTS;
     extern const int CANNOT_KILL;
+#if CLICKHOUSE_CLOUD
+    extern const int NOT_IMPLEMENTED;
+#endif
     extern const int TIMEOUT_EXCEEDED;
     extern const int TABLE_WAS_NOT_DROPPED;
     extern const int ABORTED;
@@ -2396,6 +2399,12 @@ MergeTreeData & getMergeTreeWithManualSelector(const StoragePtr & table, const S
         throw Exception(ErrorCodes::BAD_ARGUMENTS,
             "Command {} is supported only for MergeTree-family tables, but got: {}",
             action, table->getName());
+
+#if CLICKHOUSE_CLOUD
+    /// The merges of SharedMergeTree are selected by one replica for all of them: parts queued on this server are not seen there.
+    if (merge_tree->isSharedStorage())
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Command {} is not supported for {}", action, merge_tree->getName());
+#endif
 
     const auto algorithm = (*merge_tree->getSettings())[MergeTreeSetting::merge_selector_algorithm].value;
     if (algorithm != MergeSelectorAlgorithm::MANUAL)

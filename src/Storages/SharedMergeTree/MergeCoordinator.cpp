@@ -127,7 +127,7 @@ void MergeCoordinator::runElection()
     try
     {
         std::lock_guard lock(election_mutex);
-        if (!storage.isCoordinatedMergesTasksActivated() || storage.is_readonly)
+        if (!storage.isCoordinatedMergesTasksActivated() || storage.is_readonly || storage.isReadonlyBySetting())
         {
             /// The settings may change at any time (ALTER MODIFY SETTING): this task stays and follows them.
             resign();
