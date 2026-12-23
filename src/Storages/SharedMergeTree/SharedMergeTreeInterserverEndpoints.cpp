@@ -179,7 +179,7 @@ std::vector<OutdatedPartAnswer> SharedMergeTreeOutdatedPartsEndpoint::ask(
 
 namespace
 {
-constexpr auto MERGE_ASSIGNMENT_PROTOCOL_VERSION = "1";
+constexpr auto MERGE_ASSIGNMENT_PROTOCOL_VERSION = "2";
 
 void writeNames(const Strings & names, WriteBuffer & out)
 {
@@ -213,6 +213,9 @@ void SharedMergeTreeMergeCoordinatorEndpoint::writeRequest(const MergeAssignment
     writeNames(request.claimed, out);
     out << "failed: ";
     writeNames(request.failed, out);
+    out << "postponed: " << request.postponed.size() << "\n";
+    for (const auto & postponed : request.postponed)
+        out << escape << postponed.result_name << "\t" << postponed.remaining_ms << "\n";
 }
 
 MergeAssignmentRequest SharedMergeTreeMergeCoordinatorEndpoint::readRequest(ReadBuffer & in)
@@ -230,6 +233,13 @@ MergeAssignmentRequest SharedMergeTreeMergeCoordinatorEndpoint::readRequest(Read
     request.claimed = readNames(in);
     in >> "failed: ";
     request.failed = readNames(in);
+    size_t postponed_count = 0;
+    in >> "postponed: " >> postponed_count >> "\n";
+    if (postponed_count > MAX_ENDPOINT_ITEMS)
+        throw Exception(ErrorCodes::INCORRECT_DATA, "Too many postponed merges in the merge assignment request: {}", postponed_count);
+    request.postponed.resize(postponed_count);
+    for (auto & postponed : request.postponed)
+        in >> escape >> postponed.result_name >> "\t" >> postponed.remaining_ms >> "\n";
     return request;
 }
 

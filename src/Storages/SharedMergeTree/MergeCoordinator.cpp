@@ -62,6 +62,10 @@ namespace
 
 constexpr auto ELECTION_PREFIX = "leader-";
 
+/// G09: the upper bound of a worker re-ready time the coordinator remembers (one day). The local registry of the worker uses
+/// the full window; only this re-probe time is capped, so a restarted coordinator does not hold a merge back forever [推断].
+constexpr UInt64 POSTPONE_MS_CAP = 86400000;
+
 /// A worker that did not ask for twice its regular period, or an assignment sent and not answered for that long, is given up
 /// [推断].
 std::chrono::milliseconds workerTimeout(const MergeTreeSettings & settings)
@@ -177,6 +181,8 @@ void MergeCoordinator::runElection()
                         std::unique_lock state_lock(state_mutex);
                         prepared.clear();
                         assigned.clear();
+                        deferred.clear();
+                        refusals.clear();
                         workers.clear();
                         last_fetch.reset();
                         pending_fetch.reset();
@@ -210,6 +216,8 @@ void MergeCoordinator::resign()
         std::unique_lock lock(state_mutex);
         prepared.clear();
         assigned.clear();
+        deferred.clear();
+        refusals.clear();
         workers.clear();
         active_replicas.clear();
         intentions = 0;
@@ -297,9 +305,17 @@ void MergeCoordinator::runCoordinator()
             }
             if (fresh && !(*settings)[MergeTreeSetting::shared_merge_tree_disable_merges_and_mutations_assignment])
             {
-                ProfileEventTimeIncrement<Microseconds> select_elapsed(ProfileEvents::CoordinatedMergesMergeCoordinatorSelectMergesMicroseconds);
-                progress = selectMerges() > 0;
                 /// Only the strategy assigns; `activate` alone collects (setting text).
+                if ((*settings)[MergeTreeSetting::shared_merge_tree_enable_coordinated_merges])
+                {
+                    /// G09: place the deferred merges before selecting new ones — selecting first would fill `prepared` up to
+                    /// the target and leave no capacity for the deferred ones (with target = 1 they would starve). The
+                    /// placement is bounded by `capacity = target - have`, so it never exceeds the target.
+                    auto lock = lockExclusively();
+                    progress = distribute(/*only_deferred=*/ true) > 0 || progress;
+                }
+                ProfileEventTimeIncrement<Microseconds> select_elapsed(ProfileEvents::CoordinatedMergesMergeCoordinatorSelectMergesMicroseconds);
+                progress = selectMerges() > 0 || progress;
                 if ((*settings)[MergeTreeSetting::shared_merge_tree_enable_coordinated_merges])
                 {
                     auto lock = lockExclusively();
@@ -393,7 +409,16 @@ bool MergeCoordinator::finishFetch()
         auto it = active_replicas.find(worker.first);
         return it == active_replicas.end() || it->second != worker.second.generation;
     });
-    std::erase_if(assigned, [&](const auto & entry) { return !workers.contains(entry.second.worker); });
+    std::erase_if(assigned, [&](const auto & entry)
+    {
+        if (!workers.contains(entry.second.worker))
+        {
+            /// G09: a merge whose worker is gone/restarted drops its refusal records too.
+            refusals.erase(entry.first);
+            return true;
+        }
+        return false;
+    });
     return true;
 }
 
@@ -462,11 +487,14 @@ void MergeCoordinator::filter()
     const auto timeout = workerTimeout(*settings);
     const auto now = Clock::now();
 
-    /// Checked outside the lock (it reads the parts of the table): the prepared merges and the assignments not sent yet.
+    /// Checked outside the lock (it reads the parts of the table): the prepared merges, the deferred ones and the assignments
+    /// not sent yet.
     std::vector<MergeAssignment> candidates;
     {
         auto lock = lockForShare();
         for (const auto & entry : prepared)
+            candidates.push_back(entry.merge);
+        for (const auto & entry : deferred)
             candidates.push_back(entry.merge);
         for (const auto & [_, entry] : assigned)
             if (!entry.sent)
@@ -478,26 +506,52 @@ void MergeCoordinator::filter()
             unusable.insert(merge.result_name);
 
     auto lock = lockExclusively();
-    std::erase_if(prepared, [&](const Prepared & entry) { return unusable.contains(entry.merge.result_name); });
-    std::erase_if(assigned, [&](const auto & entry)
+    std::erase_if(prepared, [&](const Prepared & entry)
     {
-        const auto & assignment = entry.second;
+        if (!unusable.contains(entry.merge.result_name))
+            return false;
+        /// G09: a merge dropped here (impossible now) also drops its refusal records (defensive: a prepared merge has none in
+        /// the normal flow, but the records must not outlive the merge).
+        refusals.erase(entry.merge.result_name);
+        return true;
+    });
+    std::erase_if(deferred, [&](const Deferred & entry)
+    {
+        if (!unusable.contains(entry.merge.result_name))
+            return false;
+        /// G09: a merge that cannot be done any more also drops its per-worker refusal records.
+        refusals.erase(entry.merge.result_name);
+        return true;
+    });
+    std::vector<String> dropped;
+    for (const auto & [name, assignment] : assigned)
+    {
         auto worker = workers.find(assignment.worker);
         if (worker == workers.end())
-            return true;
+            dropped.push_back(name);
         /// Sent and not answered, or never asked for (design step 6 report: the life of an assignment).
-        if (assignment.sent ? now - assignment.since > timeout : now - worker->second.last_seen > timeout)
-            return true;
+        else if (assignment.sent ? now - assignment.since > timeout : now - worker->second.last_seen > timeout)
+            dropped.push_back(name);
         /// Claimed (an intention now) or impossible: the worker reports it; until then it stays counted.
-        return !assignment.sent && unusable.contains(assignment.merge.result_name);
-    });
+        else if (!assignment.sent && unusable.contains(assignment.merge.result_name))
+            dropped.push_back(name);
+    }
+    for (const auto & name : dropped)
+    {
+        /// G09: an assignment given up here (worker gone, timed out, or impossible) also drops its refusal records.
+        assigned.erase(name);
+        refusals.erase(name);
+    }
 }
 
-std::set<String> MergeCoordinator::busySources() const
+std::set<String> MergeCoordinator::busySources(bool include_deferred) const
 {
     std::set<String> busy;
     for (const auto & entry : prepared)
         busy.insert(entry.merge.sources.begin(), entry.merge.sources.end());
+    if (include_deferred)
+        for (const auto & entry : deferred)
+            busy.insert(entry.merge.sources.begin(), entry.merge.sources.end());
     for (const auto & [_, entry] : assigned)
         busy.insert(entry.merge.sources.begin(), entry.merge.sources.end());
     return busy;
@@ -528,7 +582,9 @@ size_t MergeCoordinator::selectMerges()
     {
         auto lock = lockForShare();
         have = prepared.size() + assigned.size();
-        busy = busySources();
+        /// G09: mutations are not postponed, so the deferred merges do not make their sources busy for the mutation selection
+        /// (a merge and a mutation over the same part must not wait for each other's postpone window).
+        busy = busySources(/*include_deferred=*/ false);
     }
     if (have >= target)
         return 0;
@@ -545,7 +601,8 @@ size_t MergeCoordinator::selectMerges()
         if (limit == 0 || next_mutation == mutations.end())
             return;
         auto lock = lockExclusively();
-        auto busy_now = busySources();
+        /// G09: as in selectMerges, the deferred merges do not make their sources busy for the mutations.
+        auto busy_now = busySources(/*include_deferred=*/ false);
         for (; next_mutation != mutations.end() && limit > 0; ++next_mutation)
         {
             if (assigned.contains(next_mutation->result_name)
@@ -553,6 +610,15 @@ size_t MergeCoordinator::selectMerges()
                 continue;
             busy_now.insert(next_mutation->sources.begin(), next_mutation->sources.end());
             prepared.push_back({std::move(*next_mutation)});
+            /// G09: the mutation takes its source, so a deferred merge over the same source must not be sent while the mutation
+            /// runs: drop it (and its refusal records). filter() is the later fallback for the remaining cases.
+            std::erase_if(deferred, [&](const Deferred & d)
+            {
+                if (!std::ranges::any_of(d.merge.sources, [&](const String & name) { return busy_now.contains(name); }))
+                    return false;
+                refusals.erase(d.merge.result_name);
+                return true;
+            });
             ++added_mutations;
             --limit;
         }
@@ -654,7 +720,7 @@ size_t MergeCoordinator::prepareMerges(size_t limit, size_t request_size, size_t
     return added;
 }
 
-size_t MergeCoordinator::distribute()
+size_t MergeCoordinator::distribute(bool only_deferred)
 {
     const auto settings = storage.getSettings();
     const auto algorithm = (*settings)[MergeTreeSetting::shared_merge_tree_merge_coordinator_distribution_algorithm].value;
@@ -668,10 +734,23 @@ size_t MergeCoordinator::distribute()
     for (const auto & [_, entry] : assigned)
         ++loads[entry.worker];
 
-    size_t count = 0;
-    while (!prepared.empty())
+    /// Whether a per-worker refusal still binds the worker for this merge: the generation must match its current one (a
+    /// restarted replica is another instance) and its re-ready time must not have arrived.
+    auto refused_now = [&](const String & merge_name, const String & worker_name, int64_t worker_generation) -> bool
     {
-        /// Only workers that reported recently, accept merges, are active and have room [推断: the formulas below].
+        auto merge_it = refusals.find(merge_name);
+        if (merge_it == refusals.end())
+            return false;
+        auto worker_it = merge_it->second.find(worker_name);
+        if (worker_it == merge_it->second.end())
+            return false;
+        return refusalStillInEffect(worker_it->second.first, worker_generation, worker_it->second.second, now);
+    };
+
+    /// The best worker for one merge now, or nullptr: only workers that reported recently, accept merges, are active, have
+    /// room, and (for the merge) are not still refusing it [推断: the formulas below].
+    auto best_worker = [&](const MergeAssignment & merge) -> const String *
+    {
         const String * best = nullptr;
         double best_score = 0;
         for (const auto & [name, worker] : workers)
@@ -680,6 +759,8 @@ size_t MergeCoordinator::distribute()
                 continue;
             const UInt64 load = loads[name];
             if (load >= worker.capacity)
+                continue;
+            if (refused_now(merge.result_name, name, worker.generation))
                 continue;
             double score = 0;
             if (algorithm == MergeCoordinatorDistributionAlgorithm::SAINTE_LAGUE)
@@ -692,9 +773,58 @@ size_t MergeCoordinator::distribute()
                 best_score = score;
             }
         }
+        return best;
+    };
+
+    size_t count = 0;
+
+    /// G09: the deferred merges are placed before the prepared ones, but only within the free slots: a placement moves them
+    /// back into `assigned` (which is counted in `have`), so it consumes `capacity = target - have` and never bypasses the
+    /// `merges_prepare_count` budget (shared with M10).
+    const size_t target = (*settings)[MergeTreeSetting::shared_merge_tree_merge_coordinator_merges_prepare_count].valueOr(
+        storage.getMaxMergeTasks() * std::max<size_t>(1, active_replicas.size()));
+    const size_t have = prepared.size() + assigned.size();
+    size_t capacity = have >= target ? 0 : target - have;
+
+    /// Pass 1: deferred. Bounded rotation: at most the original queue length, a merge no worker can take moves to the back
+    /// (the relative order is kept) and is retried next round.
+    const size_t pass1 = deferred.size();
+    for (size_t step = 0; step < pass1 && !deferred.empty() && capacity > 0; ++step)
+    {
+        const String * best = best_worker(deferred.front().merge);
         if (!best)
-            break;
-        auto merge = std::move(prepared.front().merge);
+        {
+            deferred.push_back(std::move(deferred.front()));
+            deferred.pop_front();
+            continue;
+        }
+        MergeAssignment merge = std::move(deferred.front().merge);
+        deferred.pop_front();
+        String result_name = merge.result_name;
+        assigned[result_name] = Assigned{.merge = std::move(merge), .worker = *best, .sent = false, .since = now};
+        /// The refusal records are kept: several workers may have refused different sources of the result, and they must not
+        /// be offered it again while their own windows are still in effect.
+        ++loads[*best];
+        ++count;
+        --capacity;
+    }
+
+    if (only_deferred)
+        return count;
+
+    /// Pass 2: prepared (prepared -> assigned does not change `have`, so it does not consume the capacity). Same bounded
+    /// rotation as pass 1.
+    const size_t pass2 = prepared.size();
+    for (size_t step = 0; step < pass2 && !prepared.empty(); ++step)
+    {
+        const String * best = best_worker(prepared.front().merge);
+        if (!best)
+        {
+            prepared.push_back(std::move(prepared.front()));
+            prepared.pop_front();
+            continue;
+        }
+        MergeAssignment merge = std::move(prepared.front().merge);
         prepared.pop_front();
         String result_name = merge.result_name;
         assigned[result_name] = Assigned{.merge = std::move(merge), .worker = *best, .sent = false, .since = now};
@@ -730,7 +860,14 @@ MergeAssignmentResponse MergeCoordinator::handleRequest(const MergeAssignmentReq
             if (request.replica_generation < it->second.generation)
                 return response;
             if (request.replica_generation > it->second.generation)
-                std::erase_if(assigned, [&](const auto & entry) { return entry.second.worker == request.replica; });
+                std::erase_if(assigned, [&](const auto & entry)
+                {
+                    if (entry.second.worker != request.replica)
+                        return false;
+                    /// G09: a merge dropped on the generation change also drops its refusal records.
+                    refusals.erase(entry.first);
+                    return true;
+                });
         }
         if (auto it = active_replicas.find(request.replica); it != active_replicas.end() && request.replica_generation < it->second)
             return response;
@@ -742,11 +879,32 @@ MergeAssignmentResponse MergeCoordinator::handleRequest(const MergeAssignmentReq
         worker.accepts = request.accepts;
         worker.last_seen = Clock::now();
 
-        /// The outcomes of what it got last time: claimed ones are intentions now (counted as running by the worker).
-        for (const auto * names : {&request.claimed, &request.failed})
-            for (const auto & name : *names)
-                if (auto it = assigned.find(name); it != assigned.end() && it->second.worker == request.replica)
-                    assigned.erase(it);
+        /// The outcomes of what it got last time: claimed ones are intentions now (counted as running by the worker). A
+        /// claimed merge also drops its refusal records (G09): it is running now, nobody is still refusing it.
+        for (const auto & name : request.claimed)
+            if (auto it = assigned.find(name); it != assigned.end() && it->second.worker == request.replica)
+            {
+                refusals.erase(name);
+                assigned.erase(it);
+            }
+        for (const auto & name : request.failed)
+            if (auto it = assigned.find(name); it != assigned.end() && it->second.worker == request.replica)
+            {
+                /// G09: a merge given up by the worker no longer needs its refusal records either.
+                refusals.erase(name);
+                assigned.erase(it);
+            }
+        /// G09: what it refused because a source was merged here recently: out of the assigned set into deferred, with a
+        /// per-worker refusal so that it is not sent back to this replica before its postpone window is over. The re-ready
+        /// time is capped (the full window of the worker may be huge); the local registry of the worker decides the real one.
+        for (const auto & [name, remaining_ms] : request.postponed)
+            if (auto it = assigned.find(name); it != assigned.end() && it->second.worker == request.replica)
+            {
+                refusals[name][request.replica] = {request.replica_generation,
+                    Clock::now() + std::chrono::milliseconds(std::min<UInt64>(remaining_ms, POSTPONE_MS_CAP))};
+                deferred.push_back({std::move(it->second.merge)});
+                assigned.erase(it);
+            }
 
         const bool assigning = (*settings)[MergeTreeSetting::shared_merge_tree_enable_coordinated_merges]
             && !(*settings)[MergeTreeSetting::shared_merge_tree_disable_merges_and_mutations_assignment];
@@ -759,6 +917,10 @@ MergeAssignmentResponse MergeCoordinator::handleRequest(const MergeAssignmentReq
                 {
                     if (assigning)
                         prepared.push_front({std::move(it->second.merge)});
+                    else
+                        /// G09: with the assignment disabled the merge is dropped (not returned to prepared), so its refusal
+                        /// records go too. A merge returned to prepared keeps them (another worker may still refuse it).
+                        refusals.erase(it->first);
                     it = assigned.erase(it);
                 }
                 else

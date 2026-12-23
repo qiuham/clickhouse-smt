@@ -76,6 +76,8 @@ public:
     };
     Snapshot get() const;
     std::optional<Partition> get(const String & partition_id) const;
+    /// The stat of the partition node only (G09: the instance check of a postpone record; the records are not copied).
+    std::optional<Coordination::Stat> getPartitionStat(const String & partition_id) const;
     /// The same state without the records.
     struct Stats
     {

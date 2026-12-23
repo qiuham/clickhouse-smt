@@ -89,6 +89,10 @@ public:
     /// Way B, a worker: claims a merge the coordinator assigned (as a merge selected here); false if it cannot be done here
     /// now (merges stopped, assignments disabled, no room, a source not loaded, a conflict in Keeper).
     bool claimAssigned(const MergeAssignment & assignment);
+    /// G09 (design 5.x): whether this replica postpones the (non-mutation) assignment because one of its sources was merged
+    /// here recently. `out_remaining_ms` gets the longest remaining window over the sources (they share one partition). The
+    /// worker refuses the assignment and reports the remaining milliseconds to the coordinator.
+    bool remainingPostponeForAssignment(const MergeAssignment & assignment, UInt64 & out_remaining_ms) const;
 
     /// The part mutations to do now (design 5.7), the same selection for way A and way B: up to `count` local active parts
     /// that are not under an intention or a drop range, with the expected mutation version of SharedMergeTreeMutations, whose

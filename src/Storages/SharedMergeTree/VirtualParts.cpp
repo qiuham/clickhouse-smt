@@ -228,6 +228,15 @@ std::optional<VirtualParts::Partition> VirtualParts::get(const String & partitio
     return it->second;
 }
 
+std::optional<Coordination::Stat> VirtualParts::getPartitionStat(const String & partition_id) const
+{
+    std::lock_guard lock(mutex);
+    auto it = partitions.find(partition_id);
+    if (it == partitions.end())
+        return {};
+    return it->second.stat;
+}
+
 std::optional<size_t> VirtualParts::getNumberOfPartitionsInKeeper() const
 {
     std::lock_guard lock(mutex);

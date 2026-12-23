@@ -54,6 +54,7 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsBool share_nested_offsets;
     extern const MergeTreeSettingsUInt64 finished_mutations_to_keep;
     extern const MergeTreeSettingsString cache_populated_by_fetch_filename_regexp;
+    extern const MergeTreeSettingsUInt64 shared_merge_tree_postpone_next_merge_for_locally_merged_parts_ms;
 }
 
 namespace FailPoints
@@ -292,6 +293,13 @@ void StorageSharedMergeTree::onSettingsChanged()
     cache_warmer.onSettingsChanged();
     /// The broken-part thresholds may have been turned on/off: re-run the check now instead of waiting for the cleanup period.
     part_check_thread.trigger();
+    /// G09: with the postpone window off, the records are dropped (the registry is memory-only, and a window turned on again
+    /// would be measured from now on anyway).
+    if ((*getSettings())[MergeTreeSetting::shared_merge_tree_postpone_next_merge_for_locally_merged_parts_ms] == 0)
+    {
+        std::lock_guard lock(locally_merged_parts_mutex);
+        locally_merged_parts.clear();
+    }
 }
 
 int32_t StorageSharedMergeTree::readMutationsVersion(const zkutil::ZooKeeperPtr & zookeeper, Int64 & max_sequence, Int64 & min_sequence) const

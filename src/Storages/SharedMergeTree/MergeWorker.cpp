@@ -52,6 +52,7 @@ void MergeWorker::stop()
         outcomes_term = 0;
         claimed.clear();
         failed.clear();
+        postponed.clear();
     }
     reported_assigned.set(0);
 }
@@ -100,10 +101,12 @@ void MergeWorker::run()
                 {
                     claimed.clear();
                     failed.clear();
+                    postponed.clear();
                     outcomes_term = leader->term;
                 }
                 request.claimed = claimed;
                 request.failed = failed;
+                request.postponed = postponed;
             }
 
             MergeAssignmentResponse response;
@@ -135,6 +138,10 @@ void MergeWorker::run()
                     {
                         std::erase_if(claimed, [&](const String & name) { return std::ranges::find(request.claimed, name) != request.claimed.end(); });
                         std::erase_if(failed, [&](const String & name) { return std::ranges::find(request.failed, name) != request.failed.end(); });
+                        std::erase_if(postponed, [&](const auto & p)
+                        {
+                            return std::ranges::any_of(request.postponed, [&](const auto & q) { return q.result_name == p.result_name; });
+                        });
                     }
                 }
                 /// The coordinator may have changed while it answered: assignments of another term are dropped, not claimed.
@@ -152,21 +159,33 @@ void MergeWorker::run()
                 }
                 Strings now_claimed;
                 Strings now_failed;
+                std::vector<MergeAssignmentRequest::PostponedAssignment> now_postponed;
                 for (const auto & assignment : response.assignments)
                 {
                     bool ok = false;
                     if (same_term)
                     {
-                        try
+                        UInt64 remaining_ms = 0;
+                        /// G09: an assignment with a source this replica merged recently is refused and reported as postponed
+                        /// (mutations are never postponed). Otherwise it is claimed as usual.
+                        if (!assignment.isMutation() && storage.merge_selecting_task.remainingPostponeForAssignment(assignment, remaining_ms))
+                            now_postponed.push_back({assignment.result_name, remaining_ms});
+                        else
                         {
-                            ok = storage.merge_selecting_task.claimAssigned(assignment);
-                        }
-                        catch (...)
-                        {
-                            tryLogCurrentException(log, "Cannot claim assigned merge " + assignment.result_name);
+                            try
+                            {
+                                ok = storage.merge_selecting_task.claimAssigned(assignment);
+                            }
+                            catch (...)
+                            {
+                                tryLogCurrentException(log, "Cannot claim assigned merge " + assignment.result_name);
+                            }
                         }
                     }
-                    (ok ? now_claimed : now_failed).push_back(assignment.result_name);
+                    if (ok)
+                        now_claimed.push_back(assignment.result_name);
+                    else if (std::ranges::none_of(now_postponed, [&](const auto & p) { return p.result_name == assignment.result_name; }))
+                        now_failed.push_back(assignment.result_name);
                 }
                 if (!same_term && !response.assignments.empty())
                 {
@@ -181,6 +200,7 @@ void MergeWorker::run()
                     {
                         claimed.insert(claimed.end(), now_claimed.begin(), now_claimed.end());
                         failed.insert(failed.end(), now_failed.begin(), now_failed.end());
+                        postponed.insert(postponed.end(), now_postponed.begin(), now_postponed.end());
                     }
                 }
                 reported_assigned.set(static_cast<Int64>(response.assignments.size()));

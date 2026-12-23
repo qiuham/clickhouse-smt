@@ -179,6 +179,8 @@ public:
     void notifyAppliedView() const { applied_view_cv.notify_all(); }
     VirtualParts::Partitions getVirtualParts() const { return virtual_parts.get().partitions; }
     std::optional<VirtualParts::Partition> getVirtualPartition(const String & partition_id) const { return virtual_parts.get(partition_id); }
+    /// G09: the stat of the partition node only (the instance check of a postpone record; the records are not copied).
+    std::optional<Coordination::Stat> getPartitionStat(const String & partition_id) const { return virtual_parts.getPartitionStat(partition_id); }
     /// The number of partitions the last listing had, without the patches (empty before the first listing).
     std::optional<size_t> getNumberOfPartitionsInKeeper() const { return virtual_parts.getNumberOfPartitionsInKeeper(); }
 

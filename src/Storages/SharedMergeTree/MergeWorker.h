@@ -1,12 +1,14 @@
 #pragma once
 
 #include <Common/AggregatedMetrics.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeInterserverEndpoints.h>
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
 #include <Core/Types.h>
 #include <Common/Logger.h>
 
 #include <atomic>
 #include <mutex>
+#include <vector>
 
 
 namespace CurrentMetrics
@@ -49,6 +51,8 @@ private:
     int64_t outcomes_term = 0;
     Strings claimed;
     Strings failed;
+    /// G09: the assignments refused because a source was merged here recently, with the remaining postpone window.
+    std::vector<MergeAssignmentRequest::PostponedAssignment> postponed;
 
     AggregatedMetrics::GlobalSum reported_assigned{CurrentMetrics::CoordinatedMergesWorkerAssignedMerges};
 };

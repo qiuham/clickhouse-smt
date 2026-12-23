@@ -63,6 +63,24 @@ enum class LoadStatus : uint8_t;
 /// known here) is read from the shared disk. The sender and the receiver of the peer fetch both use it.
 bool isPartInMemoryDataFile(const String & relative_path);
 
+/// G09 (design 5.x): the pure decision of the postpone registry — whether a locally merged part is still postponed, and for
+/// how long (in milliseconds), from the raw inputs. Extracted for the gtest; the storage method wraps it with the settings,
+/// the registry and the partition czxid of the view. Time stays in UInt64 milliseconds: a huge `ms` is never turned into a
+/// chrono duration (which could overflow).
+inline std::optional<UInt64> computeRemainingPostponeMs(
+    UInt64 ms, UInt64 rows_threshold, size_t rows, int64_t recorded_partition_czxid, int64_t current_partition_czxid,
+    const std::chrono::steady_clock::time_point & finished, const std::chrono::steady_clock::time_point & now)
+{
+    if (ms == 0 || rows < rows_threshold || recorded_partition_czxid != current_partition_czxid)
+        return std::nullopt;
+    const UInt64 elapsed_ms = now > finished
+        ? static_cast<UInt64>(std::chrono::duration_cast<std::chrono::milliseconds>(now - finished).count())
+        : 0;
+    if (elapsed_ms >= ms)
+        return std::nullopt;
+    return ms - elapsed_ms;
+}
+
 /** SharedMergeTree: all replicas share one copy of the data on a disk of type `s3_with_keeper` (the files of the parts are
   * Keeper nodes of the disk, see MetadataStorageFromKeeper) and one set of parts in Keeper. It is ReplicatedMergeTree without
   * the replication log: a part is published by one Keeper multi that contains both the file nodes of the part (the disk
@@ -338,6 +356,11 @@ public:
     /// `merges_prepare_count = auto`): the size of the merge pool of the server.
     size_t getMaxMergeTasks() const;
     size_t getClaimedAndRunningMerges() const;
+    /// G09 (design 5.x): whether the part `name` of `partition_id` (a result this replica merged recently) is still in its
+    /// postpone window. The instance of the partition must match (its czxid in the current view), so a DROP and re-CREATE of
+    /// the partition does not postpone the new part. Public, const, never throws: the collector and the worker call it (they
+    /// are not friends of the storage). When it is in the window, `out_remaining_ms` gets the time left in milliseconds.
+    bool remainingPostponeForLocallyMergedPart(const String & partition_id, const String & name, UInt64 & out_remaining_ms) const;
     /// Way B (design 5.5): the election, the coordinator and the worker run if `shared_merge_tree_enable_coordinated_merges`
     /// or `shared_merge_tree_activate_coordinated_merges_tasks` (the name is official, casa_del_dolor/dolor.py).
     bool isCoordinatedMergesTasksActivated() const;
@@ -573,6 +596,31 @@ private:
     /// The intentions that an object of this process holds (claimed, taken over, queued or executing).
     mutable std::mutex live_intentions_mutex;
     std::unordered_map<String, size_t> live_intentions;   /// Id -> number of holders.
+
+    /// G09 (design 5.x): the results of the merges this replica finished, to postpone the next merge containing them. Keyed by
+    /// (partition id, part name): a part name is unique only within its partition, so the name alone would cross partitions.
+    struct LocallyMergedPartKey
+    {
+        String partition_id;
+        String name;
+        bool operator<(const LocallyMergedPartKey & other) const
+        {
+            return partition_id != other.partition_id ? partition_id < other.partition_id : name < other.name;
+        }
+    };
+    struct LocallyMergedPart
+    {
+        int64_t partition_czxid = 0;
+        std::chrono::steady_clock::time_point finished;
+        size_t rows = 0;
+    };
+    mutable std::mutex locally_merged_parts_mutex;
+    std::map<LocallyMergedPartKey, LocallyMergedPart> locally_merged_parts;
+    /// Records a merge result (a friend call of the merge task, after a successful commit). Never throws: a failure to note
+    /// must not change the outcome of the merge.
+    void noteLocallyMergedPart(const String & partition_id, const String & name, int64_t partition_czxid, size_t rows) noexcept;
+    /// Best-effort hygiene when a part leaves the active set (the czxid check of the query is the real correctness guard).
+    void forgetLocallyMergedPart(const String & partition_id, const String & name);
 
     void setZooKeeper();
     zkutil::ZooKeeperPtr tryGetZooKeeper() const;

@@ -134,6 +134,8 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsString cache_populated_by_fetch_filename_regexp;
     extern const MergeTreeSettingsMergeSelectorAlgorithm merge_selector_algorithm;
     extern const MergeTreeSettingsDeduplicateMergeProjectionMode deduplicate_merge_projection_mode;
+    extern const MergeTreeSettingsUInt64 shared_merge_tree_postpone_next_merge_for_locally_merged_parts_ms;
+    extern const MergeTreeSettingsUInt64 shared_merge_tree_postpone_next_merge_for_locally_merged_parts_rows_threshold;
 }
 
 namespace ActionLocks
@@ -181,6 +183,10 @@ bool isPartInMemoryDataFile(const String & relative_path)
 
 namespace
 {
+
+/// G09 (design 5.x): the soft limit of the registry of locally merged parts. Hitting it triggers one pass that removes only
+/// the truly expired entries (elapsed >= ms); entries still inside their postpone window are kept even above the limit.
+constexpr size_t LOCAL_MERGED_PARTS_SOFT_LIMIT = 1024;
 
 /// A table without its own storage policy or disk lives on the disk of <shared_merge_tree><disk> (design 5.1). Only for
 /// complete settings: a default disk set earlier would hide a storage policy applied after it.
@@ -2233,6 +2239,8 @@ void StorageSharedMergeTree::forgetPartUnlocked(const DataPartPtr & part, DataPa
 {
     /// An outdated part leaves the memory at once, to make room for another part of the same name. The function is made for the
     /// PreActive parts of a rollback, hence the state. The shared files are not touched.
+    /// G09: a part that leaves the active set here is no longer a valid postpone record (best-effort hygiene).
+    forgetLocallyMergedPart(part->info.getPartitionId(), part->name);
     modifyPartState(part, DataPartState::PreActive, parts_lock);
     removePartsFromWorkingSetImmediatelyAndSetTemporaryState({part}, parts_lock);
 }
@@ -2314,7 +2322,11 @@ void StorageSharedMergeTree::switchSharedParts(
         LOG_DEBUG(log, "{} parts are not in the shared set of parts any more: {}", still_active.size(), fmt::join(getPartsNames(still_active), ", "));
         /// A part that left the active set must not be revived from the metadata cache by a stale hint (step 11).
         for (const auto & part : still_active)
+        {
             invalidateMetadataCache(fs::path(relative_data_path) / part->name, /*recursive=*/ true);
+            /// G09: a part that left the active set is no longer a valid postpone record (best-effort hygiene).
+            forgetLocallyMergedPart(part->info.getPartitionId(), part->name);
+        }
     }
     }   /// The parts lock is released before the warmer enqueue below.
 
@@ -2455,6 +2467,67 @@ size_t StorageSharedMergeTree::getClaimedAndRunningMerges() const
 bool StorageSharedMergeTree::canClaimMoreMerges() const
 {
     return getClaimedAndRunningMerges() < getMaxMergeTasks();
+}
+
+bool StorageSharedMergeTree::remainingPostponeForLocallyMergedPart(const String & partition_id, const String & name, UInt64 & out_remaining_ms) const
+{
+    const UInt64 ms = (*getSettings())[MergeTreeSetting::shared_merge_tree_postpone_next_merge_for_locally_merged_parts_ms];
+    if (ms == 0)
+        return false;
+    const UInt64 threshold = (*getSettings())[MergeTreeSetting::shared_merge_tree_postpone_next_merge_for_locally_merged_parts_rows_threshold];
+    LocallyMergedPart entry;
+    {
+        std::lock_guard lock(locally_merged_parts_mutex);
+        auto it = locally_merged_parts.find(LocallyMergedPartKey{partition_id, name});
+        if (it == locally_merged_parts.end())
+            return false;
+        entry = it->second;
+    }
+    /// The narrow partition czxid query instead of a per-part deep copy of the virtual partition.
+    auto stat = parts_updater.getPartitionStat(partition_id);
+    if (!stat)
+        return false;
+    const auto remaining = computeRemainingPostponeMs(
+        ms, threshold, entry.rows, entry.partition_czxid, stat->czxid, entry.finished, std::chrono::steady_clock::now());
+    if (!remaining)
+        return false;
+    out_remaining_ms = *remaining;
+    return true;
+}
+
+void StorageSharedMergeTree::noteLocallyMergedPart(const String & partition_id, const String & name, int64_t partition_czxid, size_t rows) noexcept
+{
+    try
+    {
+        const UInt64 ms = (*getSettings())[MergeTreeSetting::shared_merge_tree_postpone_next_merge_for_locally_merged_parts_ms];
+        if (ms == 0)
+            return;   /// Disabled: nothing to record.
+        std::lock_guard lock(locally_merged_parts_mutex);
+        locally_merged_parts[LocallyMergedPartKey{partition_id, name}] = LocallyMergedPart{partition_czxid, std::chrono::steady_clock::now(), rows};
+        /// Soft limit: one pass that removes only the entries that are already expired. Entries still inside their window
+        /// are kept even above the limit: they are valid postpone records, never dropped early for the cap.
+        if (locally_merged_parts.size() > LOCAL_MERGED_PARTS_SOFT_LIMIT)
+        {
+            const auto now = std::chrono::steady_clock::now();
+            std::erase_if(locally_merged_parts, [&](const auto & entry)
+            {
+                const UInt64 elapsed_ms = now > entry.second.finished
+                    ? static_cast<UInt64>(std::chrono::duration_cast<std::chrono::milliseconds>(now - entry.second.finished).count())
+                    : 0;
+                return elapsed_ms >= ms;
+            });
+        }
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, "Cannot note a locally merged part");
+    }
+}
+
+void StorageSharedMergeTree::forgetLocallyMergedPart(const String & partition_id, const String & name)
+{
+    std::lock_guard lock(locally_merged_parts_mutex);
+    locally_merged_parts.erase(LocallyMergedPartKey{partition_id, name});
 }
 
 bool StorageSharedMergeTree::isCoordinatedMergesTasksActivated() const

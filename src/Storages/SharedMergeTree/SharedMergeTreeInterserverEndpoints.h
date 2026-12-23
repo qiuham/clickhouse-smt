@@ -97,6 +97,14 @@ struct MergeAssignmentRequest
     bool accepts = false;     /// False while merges are stopped here or assignments are disabled.
     Strings claimed;          /// Results of the assignments of the previous answer.
     Strings failed;
+    /// G09 (design 5.x): the assignments this replica refused because a source was merged here recently; `remaining_ms` is
+    /// how long the replica postpones the merge (the coordinator records it per worker).
+    struct PostponedAssignment
+    {
+        String result_name;
+        UInt64 remaining_ms = 0;
+    };
+    std::vector<PostponedAssignment> postponed;
 };
 
 struct MergeAssignmentResponse

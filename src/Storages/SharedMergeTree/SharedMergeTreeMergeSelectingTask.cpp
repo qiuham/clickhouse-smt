@@ -248,8 +248,8 @@ PartitionIdsHint pickWeightedRandomPartitions(const MergeTreeData::DataPartsVect
 class SharedMergeTreePartsCollector final : public IPartsCollector
 {
 public:
-    SharedMergeTreePartsCollector(const StorageSharedMergeTree & storage_, SharedMergeTreeMergePredicatePtr predicate_)
-        : storage(storage_), predicate(std::move(predicate_)) {}
+    SharedMergeTreePartsCollector(const StorageSharedMergeTree & storage_, SharedMergeTreeMergePredicatePtr predicate_, bool postpone_locally_merged_)
+        : storage(storage_), predicate(std::move(predicate_)), postpone_locally_merged(postpone_locally_merged_) {}
 
 private:
     MergeTreeDataPartsVector collect() const
@@ -259,7 +259,15 @@ private:
 
     auto check() const
     {
-        return [merge_predicate = predicate](const MergeTreeDataPartPtr & part) { return merge_predicate->canUsePart(part); };
+        return [this, merge_predicate = predicate](const MergeTreeDataPartPtr & part) -> std::expected<void, PreformattedMessage>
+        {
+            /// G09: the local way-A selection does not pick a part this replica merged recently (within its postpone window),
+            /// so another replica may fetch it and run the next merge. OPTIMIZE and the coordinator filter are exempt.
+            UInt64 remaining = 0;
+            if (postpone_locally_merged && storage.remainingPostponeForLocallyMergedPart(part->info.getPartitionId(), part->name, remaining))
+                return std::unexpected(PreformattedMessage::create("Part {} was just merged locally and is postponed", part->name));
+            return merge_predicate->canUsePart(part);
+        };
     }
 
 public:
@@ -294,6 +302,9 @@ public:
 private:
     const StorageSharedMergeTree & storage;
     SharedMergeTreeMergePredicatePtr predicate;
+    /// G09: filter the parts this replica merged recently. Off for OPTIMIZE and for the coordinator (way B): the coordinator
+    /// must not filter the whole table by the postpone state of one replica.
+    bool postpone_locally_merged = false;
 };
 
 }
@@ -373,7 +384,8 @@ std::expected<MergeSelectorChoices, SelectMergeFailure> SharedMergeTreeMergeSele
             .explanation = PreformattedMessage::create("No partition has parts to merge")});
 
     auto predicate = std::make_shared<const SharedMergeTreeMergePredicate>(storage, zookeeper, partitions_hint);
-    auto collector = std::make_shared<const SharedMergeTreePartsCollector>(storage, predicate);
+    auto collector = std::make_shared<const SharedMergeTreePartsCollector>(
+        storage, predicate, /*postpone_locally_merged=*/ !for_optimize && !coordinator_filter.has_value());
 
     if (partition_id)
         return storage.merger_mutator.selectAllPartsToMergeWithinPartition(
@@ -647,6 +659,23 @@ size_t SharedMergeTreeMergeSelectingTask::selectAndClaimMutations()
         }
     }
     return claimed;
+}
+
+bool SharedMergeTreeMergeSelectingTask::remainingPostponeForAssignment(const MergeAssignment & assignment, UInt64 & out_remaining_ms) const
+{
+    if (assignment.isMutation())
+        return false;
+    UInt64 max_remaining = 0;
+    for (const auto & source : assignment.sources)
+    {
+        UInt64 remaining = 0;
+        if (storage.remainingPostponeForLocallyMergedPart(assignment.partition_id, source, remaining))
+            max_remaining = std::max(max_remaining, remaining);
+    }
+    if (max_remaining == 0)
+        return false;
+    out_remaining_ms = max_remaining;
+    return true;
 }
 
 bool SharedMergeTreeMergeSelectingTask::claimAssigned(const MergeAssignment & assignment)

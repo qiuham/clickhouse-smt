@@ -594,6 +594,10 @@ void SharedMergeTreeMergeMutateTask::commit()
     claimed->finished = true;
     ProfileEvents::increment(ProfileEvents::SharedMergeTreeMergePartsMovedToOudated, intention.sources.size());
     storage.parts_updater.noteLocalCommit(part->name, intention_state.partition_id, intention_state.partition_czxid);
+    /// G09: a merge result just published here (also a TTL merge, and a takeover that completed here) postpones the next merge
+    /// containing it on this replica. Mutations are not postponed (design 5.x). Never throws.
+    if (!is_mutation)
+        storage.noteLocallyMergedPart(intention_state.partition_id, part->name, intention_state.partition_czxid, part->rows_count);
 
     auto use_shared_part = [&]
     {
