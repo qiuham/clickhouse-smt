@@ -7,13 +7,52 @@
 #include <Common/Logger.h>
 
 #include <expected>
+#include <optional>
 #include <set>
+#include <unordered_set>
 
 
 namespace DB
 {
 
 class StorageSharedMergeTree;
+
+/// G10 (partial implementation, design 2.3): the coarse "can be merged" rule shared by the merge selection
+/// (`pickWeightedRandomPartitions`) and the mutation selection (`selectMutations`). It is NOT the full official definition of
+/// "cannot be merged" (that one is unknown in this baseline): a partition with a single part can still be TTL-merged, so only
+/// a partition with one part and no table TTL is "mutation-only".
+inline bool partitionCanBeMerged(size_t active_regular_parts, bool has_ttl) { return active_regular_parts > 1 || has_ttl; }
+
+/// G10 (partial implementation, design 2.3): whether to reload the merge predicate for the mutation candidates, that is,
+/// whether the ratio of mutation-only candidate partitions is strictly greater than the setting. A zero numerator gives
+/// 0 / denominator = 0, so `threshold = 0` triggers only when the numerator is non-zero; an empty candidate set never
+/// triggers.
+inline bool mutationOnlyRatioExceedsThreshold(size_t mutation_only_candidates, size_t total_candidates, double threshold)
+{
+    if (total_candidates == 0)
+        return false;
+    return static_cast<double>(mutation_only_candidates) / static_cast<double>(total_candidates) > threshold;
+}
+
+/// G10 (partial implementation, design 2.3): the read hint for getCommittingBlocks — std::nullopt below the threshold (read
+/// every partition), otherwise the candidate partitions (getCommittingBlocks then narrows it to the partitions whose locks were
+/// actually read).
+inline std::optional<std::unordered_set<String>> makeMutationCommittingBlocksHint(
+    size_t mutation_only_candidates, size_t total_candidates, double threshold, const std::set<String> & mutation_candidates)
+{
+    if (!mutationOnlyRatioExceedsThreshold(mutation_only_candidates, total_candidates, threshold))
+        return std::nullopt;
+    return std::unordered_set<String>(mutation_candidates.begin(), mutation_candidates.end());
+}
+
+/// G10 (partial implementation, design 2.3): whether a partition is admitted in the second pass after the committing blocks
+/// were read. No hint (the ratio did not trigger) admits everything; a hint admits only the partitions whose locks were
+/// actually read — a partition erased by a failed read, or a new candidate that appeared after the hint was built, is skipped
+/// until the next round.
+inline bool mutationPartitionAdmittedByReadHint(const std::optional<std::unordered_set<String>> & hint, const String & partition_id)
+{
+    return !hint || hint->contains(partition_id);
+}
 
 /** Assignment of merges, design 5.5, way A: every replica selects merges itself and claims them in Keeper.
   *

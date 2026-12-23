@@ -38,6 +38,7 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsUInt64 shared_merge_tree_max_replicas_to_merge_parts_for_each_parts_range;
     extern const MergeTreeSettingsUInt64 shared_merge_tree_range_for_merge_window_size;
     extern const MergeTreeSettingsBool shared_merge_tree_enable_coordinated_merges;
+    extern const MergeTreeSettingsFloat shared_merge_tree_partitions_hint_ratio_to_reload_merge_pred_for_mutations;
 }
 
 namespace FailPoints
@@ -221,7 +222,7 @@ PartitionIdsHint pickWeightedRandomPartitions(const MergeTreeData::DataPartsVect
         ++parts_in_partition[part->info.getPartitionId()];
     std::vector<std::pair<String, size_t>> candidates;
     for (const auto & [partition_id, number] : parts_in_partition)
-        if (number > 1 || has_ttl)
+        if (partitionCanBeMerged(number, has_ttl))
             candidates.emplace_back(partition_id, number);
 
     PartitionIdsHint picked;
@@ -504,10 +505,40 @@ std::vector<MergeAssignment> SharedMergeTreeMergeSelectingTask::selectMutations(
         return storage.getDataPartsVectorForInternalUsage({MergeTreeDataPartState::Active}, {MergeTreeData::DataPartKind::Regular});
     };
 
+    /// G10 (partial implementation, design 2.3): the virtual parts are taken once and the partitions with a covering intention
+    /// or a drop range are precomputed. The per-part check below looks the state up in these maps instead of calling
+    /// partIsAssignedToBackgroundOperation(), which deep-copies the virtual partition once per part. The parts here are Regular
+    /// only, so a drop range always covers them by their own partition (no patch boundary). The deep copy is gone, but the
+    /// `any_of` over the covering records still runs per part: the quadratic cost is reduced, not removed.
+    const auto virtual_parts = storage.parts_updater.getVirtualParts();
+    std::map<String, std::vector<MergeTreePartInfo>> covering_intentions;
+    std::map<String, std::vector<MergeTreePartInfo>> drop_ranges;
+    for (const auto & [partition_id, partition] : virtual_parts)
+        for (const auto & [name, _] : partition.records)
+        {
+            if (MergeMutateIntention::isIntention(name))
+            {
+                auto parsed_part = MergeTreePartInfo::tryParsePartName(name.substr(std::string_view(MergeMutateIntention::PREFIX).size()), storage.format_version);
+                if (parsed_part)
+                    covering_intentions[partition_id].push_back(*parsed_part);
+            }
+            else if (auto info = MergeTreePartInfo::tryParsePartName(name, storage.format_version); info && info->isFakeDropRangePart())
+                drop_ranges[partition_id].push_back(*info);
+        }
+    auto assigned = [&](const MergeTreeData::DataPartPtr & part)
+    {
+        const auto & pid = part->info.getPartitionId();
+        auto i = covering_intentions.find(pid);
+        if (i != covering_intentions.end() && std::ranges::any_of(i->second, [&](const auto & r) { return r.contains(part->info); }))
+            return true;
+        auto d = drop_ranges.find(pid);
+        return d != drop_ranges.end() && std::ranges::any_of(d->second, [&](const auto & r) { return r.contains(part->info); });
+    };
+
     /// In memory only: a part that needs a mutation now. The finished entries are kept for a while, so `hasEntries()` does not
     /// mean there is something to do; it is decided by the parts, not by `is_done` (an old part attached again still needs the
     /// finished mutations). Keeper is not read when nothing does. The expected version is looked up before the background
-    /// operation: the latter copies the virtual records, so it is skipped when there is nothing to do.
+    /// operation state: that state is precomputed above, so nothing here copies the virtual records.
     auto get_expected = [&](const MergeTreeData::DataPartPtr & part) -> std::optional<SharedMergeTreeMutations::Expected>
     {
         if (busy.contains(part->name) || part->getBytesOnDisk() > max_source_bytes)
@@ -516,32 +547,56 @@ std::vector<MergeAssignment> SharedMergeTreeMergeSelectingTask::selectMutations(
         if (!expected)
             return {};
         /// Under an intention (merged or mutated already) or a drop range (being removed).
-        if (storage.partIsAssignedToBackgroundOperation(part))
+        if (assigned(part))
             return {};
         /// The data part of ALTER k runs with the structure of version k exactly (ReplicatedMergeTreeAltersSequence).
         if (expected->alter_version != -1 && expected->alter_version != local_metadata_version)
             return {};
         return expected;
     };
-    /// The pre-filter only decides whether to read Keeper; the first part that needs a mutation stops it. Its batch of parts is
-    /// not kept until the Keeper requests below are done.
+    /// One scan collects the candidate partitions and counts the active parts per partition. Within a partition the scan stops
+    /// at the first part that needs a mutation (its other parts are not checked again); a partition without any such part is
+    /// checked in full. Keeper is not read when no partition is a candidate.
+    std::set<String> mutation_candidates;
+    std::map<String, size_t> active_parts_in_partition;
+    for (const auto & part : get_parts())
     {
-        const auto parts = get_parts();
-        if (std::ranges::none_of(parts, [&](const auto & part) { return get_expected(part).has_value(); }))
-            return result;
+        const auto & pid = part->info.getPartitionId();
+        ++active_parts_in_partition[pid];
+        if (!mutation_candidates.contains(pid) && get_expected(part).has_value())
+            mutation_candidates.insert(pid);
     }
+    if (mutation_candidates.empty())
+        return result;
+
+    /// G10 (partial implementation, design 2.3): reload the merge predicate (read only the committing blocks of the candidate
+    /// partitions) when the ratio of candidate partitions that can only be mutated is strictly greater than the setting. The
+    /// official low-ratio implementation is unknown, so below the threshold the hint stays empty and every partition is read
+    /// (correct, just more reads). The "cannot be merged" rule is the coarse `partitionCanBeMerged`, not the full definition.
+    const bool has_ttl = metadata_handle->hasAnyTTL();
+    size_t mutation_only = 0;
+    for (const auto & partition_id : mutation_candidates)
+        if (!partitionCanBeMerged(active_parts_in_partition[partition_id], has_ttl))
+            ++mutation_only;
 
     /// An in-flight Op::Update below a mutation must finish (and its patch be applied) before the mutation executes,
     /// otherwise the patch would be silently lost (design 5.9, agy M7).
     auto zookeeper = storage.getZooKeeper();
-    std::optional<PartitionIdsHint> all_partitions_hint;
-    auto committing = getCommittingBlocks(zookeeper, storage.zookeeper_path, all_partitions_hint, /*with_data=*/ true);
+    auto hint = makeMutationCommittingBlocksHint(mutation_only, mutation_candidates.size(),
+        static_cast<double>((*storage.getSettings())[MergeTreeSetting::shared_merge_tree_partitions_hint_ratio_to_reload_merge_pred_for_mutations].value),
+        mutation_candidates);
+    /// After the read, `hint` is the set of partitions whose locks were actually read (a partition whose read failed is erased).
     /// Decided again, after the committing blocks were read: the parts are fetched again, so what was committed meanwhile is
-    /// seen (the pre-filter above only decides whether to read Keeper).
+    /// seen (the candidate collection above only decides whether to read Keeper). A partition not in the read hint (a new
+    /// candidate, or one whose read failed) is skipped until the next round; a partition in the hint without a committing block
+    /// is taken as usual.
+    auto committing = getCommittingBlocks(zookeeper, storage.zookeeper_path, hint, /*with_data=*/ true);
     for (const auto & part : get_parts())
     {
         if (result.size() >= count)
             break;
+        if (!mutationPartitionAdmittedByReadHint(hint, part->info.getPartitionId()))
+            continue;
         auto expected = get_expected(part);
         if (!expected)
             continue;
