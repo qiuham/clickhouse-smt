@@ -49,6 +49,11 @@ bool MetadataStorageFromCacheObjectStorage::supportsInlineData() const
     return underlying->supportsInlineData();
 }
 
+size_t MetadataStorageFromCacheObjectStorage::getInlineFileMaxBytes(const std::string & path) const
+{
+    return underlying->getInlineFileMaxBytes(path);
+}
+
 bool MetadataStorageFromCacheObjectStorage::appliesOperationsEagerly() const
 {
     return underlying->appliesOperationsEagerly();

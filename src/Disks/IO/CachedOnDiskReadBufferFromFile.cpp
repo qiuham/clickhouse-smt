@@ -235,7 +235,7 @@ bool CachedOnDiskReadBufferFromFile::nextFileSegmentsBatch()
     if (info.cache_settings.temp_cache_only)
     {
         info.file_segments = cache->getDownloadedContiguousOrEmpty(
-            info.cache_key, file_offset_of_buffer_end, size, origin.user_id);
+            info.cache_key, file_offset_of_buffer_end, size, origin);
 
         /// Throw, not `return false`: an empty batch is LOGICAL_ERROR in initialize()
         /// and silent EOF in the mid-read refills.
@@ -1842,7 +1842,7 @@ size_t CachedOnDiskReadBufferFromFile::readBigAt(
             info.cache_key,
             /* offset */range_begin,
             /* size */n,
-            origin.user_id);
+            origin);
 
         if (current_info.file_segments->empty())
             throwTemporaryDataNotInCache(range_begin, range_begin + n, info.cache_key);

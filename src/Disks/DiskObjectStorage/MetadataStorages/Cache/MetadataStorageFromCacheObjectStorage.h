@@ -27,6 +27,9 @@ public:
 
     bool supportsEmptyFilesWithoutBlobs() const override;
     bool supportsInlineData() const override;
+    /// The table-level inline threshold must survive the cache wrapper, or a wrapped disk would write small
+    /// files inline while the warmer/read path expects them in S3 (G04, phase 2).
+    size_t getInlineFileMaxBytes(const std::string & path) const override;
     bool appliesOperationsEagerly() const override;
     bool areBlobPathsRandom() const override;
     ObjectStorageKeyGeneratorPtr getKeyGenerator() const override;

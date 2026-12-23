@@ -1198,14 +1198,12 @@ try
         download(holder);
     }
 
-    const auto & user_id = user.user_id;
-
     /// The whole downloaded range is larger than the threshold but must still be reported present.
-    EXPECT_FALSE(file_cache.getDownloadedContiguousOrEmpty(key, 0, downloaded_size, user_id)->empty());
+    EXPECT_FALSE(file_cache.getDownloadedContiguousOrEmpty(key, 0, downloaded_size, user)->empty());
     /// A sub-range that also exceeds the threshold is present too.
-    EXPECT_FALSE(file_cache.getDownloadedContiguousOrEmpty(key, 10, downloaded_size - 10, user_id)->empty());
+    EXPECT_FALSE(file_cache.getDownloadedContiguousOrEmpty(key, 10, downloaded_size - 10, user)->empty());
     /// A range past the downloaded data is correctly reported as missing.
-    EXPECT_TRUE(file_cache.getDownloadedContiguousOrEmpty(key, 0, downloaded_size + 1, user_id)->empty());
+    EXPECT_TRUE(file_cache.getDownloadedContiguousOrEmpty(key, 0, downloaded_size + 1, user)->empty());
 }
 catch (...)
 {

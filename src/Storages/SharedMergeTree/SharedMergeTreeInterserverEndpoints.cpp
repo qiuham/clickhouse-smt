@@ -21,6 +21,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdateLeader.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/Keeper/MetadataStorageFromKeeper.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/Keeper/MetadataStorageFromKeeperCache.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/getKeeperMetadataStorage.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/DiskObjectStorageMetadata.h>
 #include <IO/ReadBufferFromFileBase.h>
 #include <filesystem>
@@ -443,10 +444,7 @@ bool partRecordMatches(
 
 MetadataStorageFromKeeper * getKeeperMetadataStorage(const StorageSharedMergeTree & storage)
 {
-    auto disk = storage.getSharedDisk();
-    if (!disk)
-        return nullptr;
-    return dynamic_cast<MetadataStorageFromKeeper *>(disk->getMetadataStorage().get());
+    return DB::getKeeperMetadataStorage(storage.getSharedDisk());
 }
 }
 

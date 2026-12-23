@@ -177,11 +177,21 @@ public:
     /// contiguously with a sufficient downloaded prefix, otherwise an EMPTY holder. Never fills holes,
     /// synthesizes DETACHED placeholders or creates segments. State is deliberately not checked:
     /// a committed Ephemeral segment stays PARTIALLY_DOWNLOADED (DOWNLOADED requires !is_unbound).
+    /// Takes the full origin (the user id AND the segment type of a split cache), as the read path uses it.
     FileSegmentsHolderPtr getDownloadedContiguousOrEmpty(
         const Key & key,
         size_t offset,
         size_t size,
-        const UserID & user_id);
+        const OriginInfo & origin);
+
+    /// The number of already-downloaded bytes in [offset, offset + size), over the existing segments,
+    /// under the same origin. Read-only: creates nothing. Used by the cache warmer to count only the
+    /// bytes its read actually downloaded.
+    size_t getDownloadedSize(
+        const Key & key,
+        size_t offset,
+        size_t size,
+        const OriginInfo & origin);
 
     FileSegmentsHolderPtr set(
         const Key & key,

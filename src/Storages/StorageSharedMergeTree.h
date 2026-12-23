@@ -19,6 +19,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeMergeSelectingTask.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdateLeader.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeCacheWarmer.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeReplicaSet.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMutations.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
@@ -395,6 +396,7 @@ public:
     MergeWorker merge_worker;
     ReduceBlockingPartsTask reduce_blocking_parts_task;
     OutdatedPartsQuorumThread outdated_parts_quorum_thread;
+    SharedMergeTreeCacheWarmer cache_warmer;
     /// The czxid of `is_active` of this replica: its generation, written into the intentions it claims (design 5.5).
     std::atomic<int64_t> replica_generation {0};
 

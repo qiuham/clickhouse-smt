@@ -353,8 +353,9 @@ public:
     mutable std::atomic<bool> is_frozen {false};
 
 #if CLICKHOUSE_CLOUD
-    /// The caches of the part were filled when it was produced.
-    bool is_prewarmed = false;
+    /// The caches of the part were filled when it was produced. Written once by the local sink (it produced the part
+    /// with the data already in the caches) and by the background cache warmer (G04) from its worker threads, hence atomic.
+    mutable std::atomic<bool> is_prewarmed {false};
 #endif
 
     /// If it is a projection part, it can be broken sometimes.

@@ -4,6 +4,7 @@
 #include <Disks/SingleDiskVolume.h>
 #if CLICKHOUSE_CLOUD
 #include <Disks/DiskObjectStorage/MetadataStorages/Keeper/MetadataStorageFromKeeper.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/getKeeperMetadataStorage.h>
 #endif
 #include <IO/PackedFilesReader.h>
 #include <IO/ReadBufferFromFileBase.h>
@@ -317,7 +318,7 @@ MutableDataPartStoragePtr DataPartStorageOnDiskFull::freeze(
     /// disk does not implement that method. A caller that already passed an external transaction owns its commit.
     if (params.external_transaction
         || disk->getDataSourceDescription().metadata_type != MetadataStorageType::Keeper
-        || !dynamic_cast<MetadataStorageFromKeeper *>(disk->getMetadataStorage().get()))
+        || !getKeeperMetadataStorage(disk))
         return DataPartStorageOnDiskBase::freeze(to, dir_path, read_settings, write_settings, std::move(save_metadata_callback), params);
 
     auto transaction = disk->createTransaction();

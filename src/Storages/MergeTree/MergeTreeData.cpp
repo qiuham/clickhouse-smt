@@ -426,6 +426,7 @@ namespace ErrorCodes
     extern const int TOO_LARGE_LIGHTWEIGHT_UPDATES;
     extern const int FAULT_INJECTED;
     extern const int TABLE_IS_PERMANENTLY_READ_ONLY;
+    extern const int CANNOT_COMPILE_REGEXP;
 }
 
 namespace FailPoints
@@ -3999,6 +4000,30 @@ void MergeTreeData::prewarmCaches(ThreadPool & pool, const CachesToPrewarm & cac
 
     runner.waitForAllToFinishAndRethrowFirstError();
     LOG_TRACE(log, "Prewarmed mark and/or primary index caches in {:.3f} seconds", watch.elapsedSeconds());
+}
+
+std::unique_ptr<const re2::RE2> MergeTreeData::compileFilenameRegexpForCachePrewarming(const String & pattern)
+{
+    /// An empty pattern means "every logical data file": the warmer checks for a null version before matching.
+    if (pattern.empty())
+        return nullptr;
+
+    re2::RE2::Options options;
+    /// Never write error messages to stderr; it is ignorant to do it from library code.
+    options.set_log_errors(false);
+
+    auto regexp = std::make_unique<re2::RE2>(pattern, options);
+    if (!regexp->ok())
+        throw Exception(ErrorCodes::CANNOT_COMPILE_REGEXP,
+            "Cannot compile `cache_populated_by_fetch_filename_regexp`: {} (error: {})",
+            pattern, regexp->error());
+
+    return regexp;
+}
+
+void MergeTreeData::setFilenameRegexpForCachePrewarming(const String & pattern)
+{
+    filename_regexp_for_cache_prewarming.set(compileFilenameRegexpForCachePrewarming(pattern));
 }
 
 /// Is the part directory old.

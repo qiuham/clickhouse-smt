@@ -13,6 +13,7 @@
 #include <Parsers/ASTPartition.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/Keeper/MetadataStorageFromKeeper.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/Keeper/MetadataStorageFromKeeperCache.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/getKeeperMetadataStorage.h>
 #include <Storages/MergeTree/Streaming/Cursors/CursorPromoter.h>
 #include <Interpreters/ClusterProxy/executeQuery.h>
 #include <Interpreters/Cluster.h>
@@ -129,6 +130,8 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsBool use_minimalistic_part_header_in_zookeeper;
     extern const MergeTreeSettingsBool shared_merge_tree_enable_keeper_parts_extra_data;
     extern const MergeTreeSettingsUInt64 index_granularity_bytes;
+    extern const MergeTreeSettingsBool cache_populated_by_fetch;
+    extern const MergeTreeSettingsString cache_populated_by_fetch_filename_regexp;
     extern const MergeTreeSettingsMergeSelectorAlgorithm merge_selector_algorithm;
     extern const MergeTreeSettingsDeduplicateMergeProjectionMode deduplicate_merge_projection_mode;
 }
@@ -261,6 +264,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     , merge_worker(*this)
     , reduce_blocking_parts_task(*this)
     , outdated_parts_quorum_thread(*this)
+    , cache_warmer(*this)
     , zookeeper_info(zookeeper_info_)
     , restarting_thread(*this)
 {
@@ -280,6 +284,11 @@ StorageSharedMergeTree::StorageSharedMergeTree(
         valid_storage_policy = std::move(policy);
         shared_disk = std::move(disk);
     }
+
+    /// G04: compile the filename regexp of the initial settings (throws on an invalid pattern, which
+    /// fails CREATE), then compute the warmer state (no pool is created for the default off setting).
+    setFilenameRegexpForCachePrewarming((*getSettings())[MergeTreeSetting::cache_populated_by_fetch_filename_regexp].toString());
+    cache_warmer.start();
 
     const bool attach = LoadingStrictnessLevel::ATTACH <= mode;
 
@@ -477,7 +486,7 @@ void StorageSharedMergeTree::invalidateMetadataCache(const String & path, bool r
         auto disk = getSharedDisk();
         if (!disk)
             return;
-        auto * metadata_storage = dynamic_cast<MetadataStorageFromKeeper *>(disk->getMetadataStorage().get());
+        auto * metadata_storage = getKeeperMetadataStorage(disk);
         if (!metadata_storage)
         {
             disk->getMetadataStorage()->invalidateCache(path);
@@ -497,7 +506,7 @@ void StorageSharedMergeTree::invalidateMetadataCache(const String & path, bool r
 void StorageSharedMergeTree::registerBlobsListTable()
 {
     auto disk = getSharedDisk();
-    auto * metadata_storage = disk ? dynamic_cast<MetadataStorageFromKeeper *>(disk->getMetadataStorage().get()) : nullptr;
+    auto * metadata_storage = getKeeperMetadataStorage(disk);
     if (!metadata_storage)
         return;
     /// The disk calls the getter under the lock that unregisterBlobsListTable() takes (shutdown, destructor).
@@ -519,7 +528,7 @@ void StorageSharedMergeTree::unregisterBlobsListTable()
     try
     {
         auto disk = getSharedDisk();
-        if (auto * metadata_storage = disk ? dynamic_cast<MetadataStorageFromKeeper *>(disk->getMetadataStorage().get()) : nullptr)
+        if (auto * metadata_storage = getKeeperMetadataStorage(disk))
             metadata_storage->unregisterBlobsListTable(blobs_list_registered_path);
     }
     catch (...)
@@ -621,11 +630,18 @@ void StorageSharedMergeTree::checkNewSettings(
         throw Exception(ErrorCodes::BAD_ARGUMENTS,
             "SharedMergeTree table cannot have index granularity (bytes) equals zero");
 
+    /// G04: an invalid regexp fails CREATE and ALTER before anything is committed. The same compilation is
+    /// used to set the member, so the validation and the runtime behavior cannot disagree.
+    if (is_stated("cache_populated_by_fetch_filename_regexp"))
+        (void)MergeTreeData::compileFilenameRegexpForCachePrewarming(
+            new_settings[MergeTreeSetting::cache_populated_by_fetch_filename_regexp].toString());
+
     /// Accepted, as the official tests set them (05317): they change the speed only.
-    for (std::string_view name : {"cache_populated_by_fetch", "cache_populated_by_fetch_filename_regexp",
+    for (std::string_view name : {"compact_parts_max_bytes_to_buffer", "compact_parts_max_granules_to_buffer",
+             "compact_parts_merge_max_bytes_to_prefetch_part",
              "merge_max_bytes_to_prewarm_cache", "merge_total_max_bytes_to_prewarm_cache"})
         if (is_stated(name))
-            LOG_INFO(getLogger("StorageSharedMergeTree"), "The setting `{}` has no effect: the cache warmer is not implemented", name);
+            LOG_INFO(getLogger("StorageSharedMergeTree"), "The setting `{}` has no effect: this feature is not implemented", name);
 }
 
 Coordination::RequestPtr StorageSharedMergeTree::makeCheckStatRequest(
@@ -1274,6 +1290,7 @@ void StorageSharedMergeTree::partialShutdown()
     }
     parts_updater.stop();
     deduplication_hashes_cache.stop();
+    cache_warmer.partialShutdown();
 }
 
 void StorageSharedMergeTree::shutdown(bool)
@@ -1949,10 +1966,7 @@ namespace
 {
 MetadataStorageFromKeeper * getKeeperMetadataForHints(const StorageSharedMergeTree & storage)
 {
-    auto disk = storage.getSharedDisk();
-    if (!disk)
-        return nullptr;
-    return dynamic_cast<MetadataStorageFromKeeper *>(disk->getMetadataStorage().get());
+    return getKeeperMetadataStorage(storage.getSharedDisk());
 }
 
 bool localPartRecordMatches(
@@ -2193,7 +2207,7 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::loadSharedPartObject(c
     std::optional<MetadataStorageFromKeeper::ScopedFileContentOverrides> overrides_guard;
     if (file_content_overrides && !file_content_overrides->empty())
     {
-        if (auto * metadata_storage = dynamic_cast<MetadataStorageFromKeeper *>(disk->getMetadataStorage().get()))
+        if (auto * metadata_storage = getKeeperMetadataStorage(disk))
             overrides_guard.emplace(*metadata_storage, *file_content_overrides);
     }
 
@@ -2226,6 +2240,7 @@ void StorageSharedMergeTree::switchSharedParts(
 {
     /// All at once: a reader sees the partition either before or after the switch.
     MergeTreeData::Transaction transaction(*this, NO_TRANSACTION_RAW);
+    {
     auto parts_lock = lockParts();
     /// The candidates are the objects of `to_add` themselves: on a failure, any of them that is PreActive (also one that
     /// addTempPart() put into the working set before it failed) leaves it again, without allocations and without the
@@ -2299,6 +2314,15 @@ void StorageSharedMergeTree::switchSharedParts(
         for (const auto & part : still_active)
             invalidateMetadataCache(fs::path(relative_data_path) / part->name, /*recursive=*/ true);
     }
+    }   /// The parts lock is released before the warmer enqueue below.
+
+    /// G04: enqueue the parts that just became Active for filesystem-cache prewarming, outside the parts
+    /// lock. Non-blocking and never throwing (the switch already happened; the caller may still hold the
+    /// switch mutex, so the enqueue must not wait on the shared pool). Local parts of an INSERT/merge have
+    /// is_prewarmed set by their sink and are filtered inside enqueue().
+    for (const auto & part : to_add)
+        if (part->getState() == DataPartState::Active && !part->is_prewarmed.load(std::memory_order_relaxed))
+            cache_warmer.enqueue(part);
 }
 
 void StorageSharedMergeTree::startRestoring()

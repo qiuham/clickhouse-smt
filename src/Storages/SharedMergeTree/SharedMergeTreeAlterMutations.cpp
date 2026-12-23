@@ -53,6 +53,7 @@ namespace MergeTreeSetting
 {
     extern const MergeTreeSettingsBool share_nested_offsets;
     extern const MergeTreeSettingsUInt64 finished_mutations_to_keep;
+    extern const MergeTreeSettingsString cache_populated_by_fetch_filename_regexp;
 }
 
 namespace FailPoints
@@ -284,6 +285,11 @@ void StorageSharedMergeTree::onSettingsChanged()
     merge_selecting_task.trigger();
     merge_worker.triggerFast();
     background_operations_assignee.trigger();
+    /// G04: recompile the filename regexp (checked first in checkNewSettings) and recompute the warmer state
+    /// (`cache_populated_by_fetch` may have been turned on/off by this ALTER). This is a settings change, not an
+    /// activation: it must not clear the stopped state of a partialShutdown.
+    setFilenameRegexpForCachePrewarming((*getSettings())[MergeTreeSetting::cache_populated_by_fetch_filename_regexp].toString());
+    cache_warmer.onSettingsChanged();
 }
 
 int32_t StorageSharedMergeTree::readMutationsVersion(const zkutil::ZooKeeperPtr & zookeeper, Int64 & max_sequence, Int64 & min_sequence) const

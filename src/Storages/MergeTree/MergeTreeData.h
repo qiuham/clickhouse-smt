@@ -740,6 +740,16 @@ public:
     /// Prewarm mark cache, index mark cache, and primary index cache for the most recent data parts.
     void prewarmCaches(ThreadPool & pool, const CachesToPrewarm & caches);
 
+    /// The compiled `cache_populated_by_fetch_filename_regexp` (empty: every logical data file). [推断]
+    /// The member is private; the SharedMergeTree cache warmer (G04) reads it through this narrow accessor.
+    MultiVersion<re2::RE2>::Version getFilenameRegexpForCachePrewarming() const { return filename_regexp_for_cache_prewarming.get(); }
+    /// Compiles `cache_populated_by_fetch_filename_regexp` and stores it; throws on an invalid pattern. [推断]
+    void setFilenameRegexpForCachePrewarming(const String & pattern);
+    /// The single source of the compilation (shared by setFilenameRegexpForCachePrewarming and the CREATE/ALTER
+    /// validation of StorageSharedMergeTree::checkNewSettings): nullptr for an empty pattern, throws
+    /// CANNOT_COMPILE_REGEXP on an invalid one. [推断]
+    static std::unique_ptr<const re2::RE2> compileFilenameRegexpForCachePrewarming(const String & pattern);
+
     String getLogName() const { return log.loadName(); }
 
     Int64 getMaxBlockNumber() const;

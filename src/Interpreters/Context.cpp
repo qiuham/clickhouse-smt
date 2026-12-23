@@ -79,6 +79,7 @@
 #include <Interpreters/ExternalLoaderXMLConfigRepository.h>
 #include <Interpreters/TemporaryDataOnDisk.h>
 #include <Interpreters/FileCache/FileCacheFactory.h>
+#include <Interpreters/getCacheWarmerThreadPool.h>
 #include <Interpreters/FileCache/FileCache.h>
 #include <Interpreters/Cache/EncryptionHeaderCache.h>
 #include <Interpreters/Cache/QueryConditionCache.h>
@@ -971,6 +972,10 @@ struct ContextSharedPart : boost::noncopyable
                 tryLogCurrentException(__PRETTY_FUNCTION__);
             }
         }
+
+        /// The SharedMergeTree filesystem-cache warmer pool (G04) is a process-level singleton outside the
+        /// context layout; stop it here, after the tables drained and before the global pools.
+        shutdownCacheWarmerThreadPool();
 
         if (prefetch_threadpool)
         {

@@ -289,6 +289,9 @@ SharedMergeTreeStartupResult SharedMergeTreeRestartingThread::tryStartup()
         storage.registerMetadataCacheHintEndpoint();
         storage.registerDataPartsFetchEndpoint();
         activateReplica();
+        /// G04: re-enable the cache warmer before the parts of this round are loaded/switched, so their
+        /// switch enqueues them (partialShutdown() of the previous session cancelled and drained it).
+        storage.cache_warmer.start();
 
         /// A new session first sees the whole current set of parts, then it accepts writes (design 5.11).
         const bool first_load = !storage.parts_loaded_once;

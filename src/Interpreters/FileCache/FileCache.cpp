@@ -1197,12 +1197,12 @@ FileSegmentsHolderPtr FileCache::getDownloadedContiguousOrEmpty(
     const Key & key,
     size_t offset,
     size_t size,
-    const UserID & user_id)
+    const OriginInfo & origin)
 {
     assertInitialized();
     chassert(size);
 
-    auto locked_key = metadata.lockKeyMetadata(key, CacheMetadata::KeyNotFoundPolicy::RETURN_NULL, OriginInfo(user_id));
+    auto locked_key = metadata.lockKeyMetadata(key, CacheMetadata::KeyNotFoundPolicy::RETURN_NULL, origin);
     if (!locked_key)
         return std::make_unique<FileSegmentsHolder>();
 
@@ -1234,6 +1234,40 @@ FileSegmentsHolderPtr FileCache::getDownloadedContiguousOrEmpty(
     }
 
     return std::make_unique<FileSegmentsHolder>(std::move(file_segments));
+}
+
+size_t FileCache::getDownloadedSize(
+    const Key & key,
+    size_t offset,
+    size_t size,
+    const OriginInfo & origin)
+{
+    assertInitialized();
+    chassert(size);
+
+    auto locked_key = metadata.lockKeyMetadata(key, CacheMetadata::KeyNotFoundPolicy::RETURN_NULL, origin);
+    if (!locked_key)
+        return 0;
+
+    const FileSegment::Range range(offset, offset + size - 1);
+    auto file_segments = getImpl(*locked_key, range, /* file_segments_limit */0, /* ignore_bypass_threshold */true);
+    if (file_segments.empty())
+        return 0;
+
+    size_t downloaded = 0;
+    for (const auto & file_segment : file_segments)
+    {
+        const auto seg = file_segment->range();
+        if (seg.left >= offset + size)
+            break;
+        const size_t seg_begin = std::max<size_t>(seg.left, offset);
+        const size_t seg_end = std::min<size_t>(seg.right + 1, offset + size);
+        /// getCurrentWriteOffset() is the absolute offset the segment is downloaded up to.
+        const size_t downloaded_end = std::min<size_t>(file_segment->getCurrentWriteOffset(), seg_end);
+        if (downloaded_end > seg_begin)
+            downloaded += downloaded_end - seg_begin;
+    }
+    return downloaded;
 }
 
 KeyMetadata::iterator FileCache::addFileSegment(

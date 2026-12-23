@@ -7,6 +7,7 @@
 #include <Disks/DiskCommitTransactionOptions.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/Keeper/MetadataStorageFromKeeper.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/getKeeperMetadataStorage.h>
 #include <Interpreters/Context.h>
 #include <Core/ServerSettings.h>
 #include <Common/CurrentMetrics.h>
@@ -430,8 +431,7 @@ SharedMergeTreePartsRemover::Result SharedMergeTreePartsRemover::removeDirectory
     const Coordination::Requests & checks, const Coordination::Requests & removal)
 {
     auto disk = storage.getSharedDisk();
-    auto metadata = disk->getMetadataStorage();
-    const auto * keeper_metadata = dynamic_cast<const MetadataStorageFromKeeper *>(metadata.get());
+    const auto * keeper_metadata = getKeeperMetadataStorage(disk);
     if (!keeper_metadata)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "The shared disk of a SharedMergeTree table is not a Keeper disk");
     const String dir = fs::path(storage.getRelativeDataPath()) / name;
