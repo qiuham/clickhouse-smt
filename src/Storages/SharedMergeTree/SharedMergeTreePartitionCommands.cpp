@@ -15,6 +15,7 @@
 #include <Disks/DiskCommitTransactionOptions.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/ProcessList.h>
 #include <Parsers/ASTLiteral.h>
 #include <Parsers/ASTPartition.h>
@@ -28,6 +29,7 @@
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Common/logger_useful.h>
 #include <IO/ReadHelpers.h>
+#include <IO/WriteBufferFromString.h>
 #include <base/sleep.h>
 
 #include <algorithm>
@@ -90,6 +92,11 @@ namespace ErrorCodes
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
 
+namespace MergeTreeSetting
+{
+    extern const MergeTreeSettingsBool always_use_copy_instead_of_hardlinks;
+}
+
 namespace
 {
 
@@ -127,6 +134,15 @@ void assertSameSharedDisk(const StorageSharedMergeTree & lhs, const StorageShare
     if (a->getZooKeeperName() != b->getZooKeeperName() || a->getZooKeeperPath() != b->getZooKeeperPath())
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Tables {} and {} are not on the same shared disk",
             lhs.getStorageID().getNameForLogs(), rhs.getStorageID().getNameForLogs());
+}
+
+/// always_use_copy_instead_of_hardlinks = 1 asks for an independent copy of the part. The shared-tree partition commands link
+/// parts whole (design 5.12) and do not copy, so they refuse it instead of silently hardlinking.
+void assertHardlinkCloningAllowed(const StorageSharedMergeTree & table, const String & what)
+{
+    if ((*table.getSettings())[MergeTreeSetting::always_use_copy_instead_of_hardlinks])
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+            "{}: SharedMergeTree does not support always_use_copy_instead_of_hardlinks = 1 for partition cloning", what);
 }
 
 /// A block number lock of the command, as the instance it was created as.
@@ -672,18 +688,30 @@ bool coveredByDropRange(const StorageSharedMergeTree & storage, const zkutil::Zo
     return false;
 }
 
+/// Serializes the system columns to invalidate for a part cloned to `target_info` (a patch part: none). Reuses the official
+/// writeInvalidatedSystemColumns format (writeEscapedString + '\n', IMergeTreeDataPart.cpp:1887-1893).
+String serializeInvalidatedSystemColumns(const MergeTreePartInfo & target_info)
+{
+    const NameSet columns = IMergeTreeDataPart::getSystemColumnsToInvalidate(target_info);
+    if (columns.empty())
+        return {};
+    WriteBufferFromOwnString out;
+    IMergeTreeDataPart::writeInvalidatedSystemColumns(out, columns);
+    return out.str();
+}
+
 void hardlinkTreeImpl(IMetadataStorage & metadata, IMetadataTransaction & transaction, const fs::path & src, const fs::path & dst,
-    const String & skip_file = {})
+    const NameSet & skip_files)
 {
     transaction.createDirectoryRecursive(dst);
     for (const auto & child : metadata.listDirectory(src))
     {
         const fs::path name = fs::path(child).filename();
-        if (!skip_file.empty() && name == skip_file)
+        if (skip_files.contains(name.string()))
             continue;
         const fs::path src_child = src / name;
         if (metadata.existsDirectory(src_child))
-            hardlinkTreeImpl(metadata, transaction, src_child, dst / name);
+            hardlinkTreeImpl(metadata, transaction, src_child, dst / name, {});
         else
             transaction.createHardLink(src_child, dst / name);
     }
@@ -691,16 +719,21 @@ void hardlinkTreeImpl(IMetadataStorage & metadata, IMetadataTransaction & transa
 
 /// Hardlinks the part directory `src` to `dst` (paths on the shared disk) through the transaction, from the metadata of the
 /// shared tree (the part need not be loaded here; the cache of this server is refreshed first, as loadSharedPartObject does).
-/// Packed parts are refused (design 5.12: they are cloned whole).
+/// A Packed part is one `data.packed` file node and is hardlinked whole (design 5.12): its structure version lives in Keeper,
+/// not inside the archive, so nothing inside the archive is rewritten. `skip_files` are not linked; a clone to a new block
+/// number must not keep the source's invalidated_system_columns.txt (its block numbers belong to the source). When `target_info`
+/// is set (a clone to a new block number), _block_number/_block_offset are invalidated in a separate file of the target; a
+/// DETACH passes no `target_info` and keeps the source part's identity, so its invalidated file is hardlinked as it is.
 void hardlinkPart(IMetadataStorage & metadata, IMetadataTransaction & transaction, const fs::path & src, const fs::path & dst,
-    const String & skip_file = {})
+    const NameSet & skip_files, const std::optional<MergeTreePartInfo> & target_info = std::nullopt)
 {
     metadata.updateCache({src.string()}, /*recursive=*/ true, /*enforce_fresh=*/ false, nullptr);
     if (!metadata.existsDirectory(src) || metadata.isDirectoryEmpty(src))
         throw Exception(ErrorCodes::NO_SUCH_DATA_PART, "The directory of part {} is not in the shared tree", src.string());
-    if (metadata.existsFile(src / "data.packed"))
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Packed part {} cannot be hardlinked by files", src.string());
-    hardlinkTreeImpl(metadata, transaction, src, dst, skip_file);
+    hardlinkTreeImpl(metadata, transaction, src, dst, skip_files);
+    if (target_info)
+        if (const String serialized = serializeInvalidatedSystemColumns(*target_info); !serialized.empty())
+            transaction.writeInlineDataToFile(dst / IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME, serialized);
 }
 
 /// DETACH (stateless fix plan item 15): the part is hardlinked into detached/ without a `metadata_version.txt` of the source
@@ -710,7 +743,7 @@ void hardlinkPart(IMetadataStorage & metadata, IMetadataTransaction & transactio
 void detachPart(IMetadataStorage & metadata, IMetadataTransaction & transaction, const fs::path & src, const fs::path & dst,
     const String & record)
 {
-    hardlinkPart(metadata, transaction, src, dst, IMergeTreeDataPart::METADATA_VERSION_FILE_NAME);
+    hardlinkPart(metadata, transaction, src, dst, {IMergeTreeDataPart::METADATA_VERSION_FILE_NAME});
     const Int32 metadata_version = StorageSharedMergeTree::PartRecord::parse(record).metadata_version;
     transaction.writeInlineDataToFile(dst / IMergeTreeDataPart::METADATA_VERSION_FILE_NAME, toString(metadata_version));
 }
@@ -924,6 +957,15 @@ std::optional<PartitionCommandResultInfo> StorageSharedMergeTree::attachSharedPa
             transaction->moveDirectory(source_dir, fs::path(shared_path) / target.name);
             transaction->unlinkFile(fs::path(shared_path) / target.name / IMergeTreeDataPart::METADATA_VERSION_FILE_NAME,
                 /*if_exists=*/ true, /*should_remove_objects=*/ false);
+            /// The moved part may already carry an invalidated_system_columns.txt (it may be a part cloned earlier, shared with
+            /// its source through a link record). Its block numbers belong to the old name: release the (possibly shared)
+            /// reference first, then write the file for the new block number. Writing over a shared record would change the
+            /// source too (rewriteRecord follows the link), so the reference is released with should_remove_objects = true.
+            transaction->unlinkFile(fs::path(shared_path) / target.name / IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME,
+                /*if_exists=*/ true, /*should_remove_objects=*/ true);
+            if (const String serialized = serializeInvalidatedSystemColumns(MergeTreePartInfo::fromPartName(target.name, format_version)); !serialized.empty())
+                transaction->writeInlineDataToFile(
+                    fs::path(shared_path) / target.name / IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME, serialized);
         }
         catch (...)
         {
@@ -1015,6 +1057,47 @@ void StorageSharedMergeTree::checkAlterPartitionIsPossible(
     const PartitionCommands & commands, const StorageMetadataPtr & metadata_snapshot, const Settings & settings, ContextPtr local_context) const
 {
     MergeTreeData::checkAlterPartitionIsPossible(commands, metadata_snapshot, settings, local_context);
+
+    /// always_use_copy_instead_of_hardlinks = 1 is refused for the whole statement before its first command runs: a
+    /// multi-command ALTER must not have an earlier DROP applied before a later clone command is refused. Both tables of a
+    /// cross-table command are checked here (an unresolvable other table is left to the execution entry, which reports the
+    /// missing table); the execution entries keep their per-partition checks as a backstop.
+    for (const auto & command : commands)
+    {
+        switch (command.type)
+        {
+            case PartitionCommand::DROP_PARTITION:
+                if (command.detach)
+                    assertHardlinkCloningAllowed(*this, command.part ? "DETACH PART" : "DETACH PARTITION");
+                break;
+            case PartitionCommand::REPLACE_PARTITION:
+            {
+                const String what = command.replace ? "REPLACE PARTITION" : "ATTACH PARTITION FROM";
+                assertHardlinkCloningAllowed(*this, what);
+                const StorageID source_id = local_context->tryResolveStorageID({command.from_database, command.from_table});
+                if (source_id)
+                    if (const auto source = DatabaseCatalog::instance().tryGetTable(source_id, local_context))
+                        if (const auto shared = castStorage<StorageSharedMergeTree>(source, DeferredTable::Load))
+                            assertHardlinkCloningAllowed(*shared, what);
+                break;
+            }
+            case PartitionCommand::MOVE_PARTITION:
+                if (command.move_destination_type == PartitionCommand::MoveDestinationType::TABLE)
+                {
+                    assertHardlinkCloningAllowed(*this, "MOVE PARTITION");
+                    const StorageID dest_id = local_context->tryResolveStorageID({command.to_database, command.to_table});
+                    if (dest_id)
+                        if (const auto dest = DatabaseCatalog::instance().tryGetTable(dest_id, local_context))
+                            if (const auto shared = castStorage<StorageSharedMergeTree>(dest, DeferredTable::Load))
+                                assertHardlinkCloningAllowed(*shared, "MOVE PARTITION");
+                }
+                break;
+            default:
+                /// ATTACH, DROP DETACHED, FETCH, FREEZE, UNFREEZE and FORGET do not hardlink a part into another table.
+                break;
+        }
+    }
+
     if (!local_context->getZooKeeperMetadataTransaction())
         return;
 
@@ -1081,6 +1164,8 @@ bool StorageSharedMergeTree::dropPartitionById(const String & partition_id, bool
     auto check_interrupted = makeCheckInterrupted(*this);
     auto metadata = getSharedDisk()->getMetadataStorage();
     const String what = fmt::format("{} {}", detach ? "DETACH PARTITION" : "DROP PARTITION", partition_id);
+    if (detach)
+        assertHardlinkCloningAllowed(*this, what);
     const String shared_path = getSharedPathOnDisk();
     const auto steps = getCommittedSteps(query_context);
     const size_t step = steps->prepare(what);
@@ -1267,6 +1352,8 @@ void StorageSharedMergeTree::dropPart(const String & part_name, bool detach, Con
     const fs::path partition_path = fs::path(zookeeper_path) / "parts" / partition_id;
     auto metadata = getSharedDisk()->getMetadataStorage();
     const String what = fmt::format("{} {}", detach ? "DETACH PART" : "DROP PART", part_name);
+    if (detach)
+        assertHardlinkCloningAllowed(*this, what);
     const String shared_path = getSharedPathOnDisk();
     const auto steps = getCommittedSteps(query_context);
     const size_t step = steps->prepare(what);
@@ -1605,6 +1692,8 @@ bool StorageSharedMergeTree::replacePartitionFromById(
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::replacePartitionFrom");
     const String what = fmt::format("{} {}", replace ? "REPLACE PARTITION" : "ATTACH PARTITION FROM", partition_id);
+    assertHardlinkCloningAllowed(*this, what);
+    assertHardlinkCloningAllowed(source, what);
     const auto steps = getCommittedSteps(query_context);
     const size_t step = steps->prepare(what);
     auto metadata = getSharedDisk()->getMetadataStorage();
@@ -1696,7 +1785,9 @@ bool StorageSharedMergeTree::replacePartitionFromById(
                 fs::path(source.zookeeper_path) / "parts" / partition_id / source_part.name, source_part.stat.version, source_part.stat.czxid));
             const auto level = getLevelForAdoptedPart(source, MergeTreePartInfo::fromPartName(source_part.name, format_version).level);
             auto target = allocateNewPart(*this, partition_id, level, zookeeper);
-            hardlinkPart(*metadata, *transaction, fs::path(source_shared_path) / source_part.name, fs::path(shared_path) / target.name);
+            hardlinkPart(*metadata, *transaction, fs::path(source_shared_path) / source_part.name, fs::path(shared_path) / target.name,
+                {IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME},
+                MergeTreePartInfo::fromPartName(target.name, format_version));
             /// The new part is a part of this table: its structure version is the one of this table (as RMT writes
             /// `metadata_version_to_write` of the destination when it clones).
             PartRecord record;
@@ -1739,9 +1830,16 @@ bool StorageSharedMergeTree::replacePartitionFromById(
         }
         const bool source_partition_appeared = missing_partition_ops && failed_op
             && *failed_op >= missing_partition_ops->first && *failed_op < missing_partition_ops->second;
-        if (code == Coordination::Error::ZBADVERSION || code == Coordination::Error::ZNONODE || source_partition_appeared)
+        /// ZNODEEXISTS is retried only for a lost create race of the disk (a refcount node; commitCommand leaves `failed_op`
+        /// unset then). A table request already existing is `source_partition_appeared` (the check-not-exists of the source
+        /// partition), or ZBADVERSION/ZNONODE; a create of a range or part record cannot collide on a fresh read.
+        if (code == Coordination::Error::ZBADVERSION || code == Coordination::Error::ZNONODE || source_partition_appeared
+            || (code == Coordination::Error::ZNODEEXISTS && !failed_op))
         {
-            countRetry();   /// Another partition command, or a source changed: read again (the locks go with their holders).
+            /// Another partition command, a source changed, or a lost create race (a refcount node of the disk): the multi
+            /// applied nothing, so the loop reads again with fresh block numbers and a fresh transaction (the locks go with
+            /// their holders).
+            countRetry();
             continue;
         }
         throw zkutil::KeeperException::fromPath(code, fs::path(zookeeper_path) / "alter_partition_version");
@@ -1755,6 +1853,8 @@ void StorageSharedMergeTree::movePartitionToTable(const StoragePtr & dest_table,
     auto dest = castStorage<StorageSharedMergeTree>(dest_table, DeferredTable::Load);
     if (!dest)
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The destination table of MOVE PARTITION is not a SharedMergeTree table");
+    assertHardlinkCloningAllowed(*this, "MOVE PARTITION");
+    assertHardlinkCloningAllowed(*dest, "MOVE PARTITION");
 
     /// As RMT (StorageReplicatedMergeTree::movePartitionToTable): both tables locked for share, the structures compatible.
     const auto & settings = query_context->getSettingsRef();
@@ -1840,7 +1940,9 @@ void StorageSharedMergeTree::movePartitionToTable(const StoragePtr & dest_table,
                 fs::path(zookeeper_path) / "parts" / partition_id / source_part.name, source_part.stat.version, source_part.stat.czxid));
             const auto level = dest->getLevelForAdoptedPart(*this, MergeTreePartInfo::fromPartName(source_part.name, format_version).level);
             auto target = allocateNewPart(*dest, partition_id, level, zookeeper);
-            hardlinkPart(*metadata, *transaction, fs::path(shared_path) / source_part.name, fs::path(dest_shared_path) / target.name);
+            hardlinkPart(*metadata, *transaction, fs::path(shared_path) / source_part.name, fs::path(dest_shared_path) / target.name,
+                {IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME},
+                MergeTreePartInfo::fromPartName(target.name, dest->format_version));
             PartRecord record;
             record.metadata_version = structures.target->getMetadataVersion();
             const String record_path = fs::path(dest->zookeeper_path) / "parts" / partition_id / target.name;
@@ -1856,12 +1958,13 @@ void StorageSharedMergeTree::movePartitionToTable(const StoragePtr & dest_table,
         addDatabaseDDL(*this, zookeeper, database_ddl.get(), check, ops);
 
         FailPointInjection::pauseFailPoint(FailPoints::smt_clone_partition_pause_before_commit);
+        std::optional<size_t> failed_op;
         auto code = commitCommand(*this, what, transaction, ops, check, [&]
         {
             range.lock->assumeUnlocked();
             for (auto & target : targets)
                 target.lock->assumeUnlocked();
-        });
+        }, &failed_op);
         if (code == Coordination::Error::ZOK)
         {
             steps->setCommitted(step);
@@ -1897,8 +2000,13 @@ void StorageSharedMergeTree::movePartitionToTable(const StoragePtr & dest_table,
             });
             return;
         }
-        if (code == Coordination::Error::ZBADVERSION || code == Coordination::Error::ZNONODE)
+        /// ZNODEEXISTS is retried only for a lost create race of the disk (a refcount node; commitCommand leaves `failed_op`
+        /// unset then). A create of a range or part record cannot collide on a fresh read.
+        if (code == Coordination::Error::ZBADVERSION || code == Coordination::Error::ZNONODE
+            || (code == Coordination::Error::ZNODEEXISTS && !failed_op))
         {
+            /// Another partition command, or a lost create race (a refcount node of the disk): the multi applied nothing, so
+            /// the loop reads again with fresh block numbers and a fresh transaction.
             countRetry();
             continue;
         }

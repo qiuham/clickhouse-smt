@@ -2331,7 +2331,7 @@ void MetadataStorageFromKeeperTransaction::resolveRefcounts()
             to_read.push_back(std::move(path));
     if (!to_read.empty())
     {
-        if (!zookeeper)
+        if (!zookeeper || zookeeper->expired())
             zookeeper = storage.getZooKeeper();
         const size_t read_batch = KeeperBlobManager::multiReadBatch(*zookeeper, to_read.size(), to_read.front().size() + 16);
         for (size_t begin = 0; begin < to_read.size(); begin += read_batch)
@@ -2609,6 +2609,7 @@ void MetadataStorageFromKeeperTransaction::replayOperations()
     refcount_objects.clear();
     written_objects.clear();
     blobs_list_events = {};
+    blobs_finalized = false;
     zookeeper.reset();
     replaying = true;
     try
@@ -2629,8 +2630,16 @@ MetadataStorageFromKeeperTransaction::CommitResult MetadataStorageFromKeeperTran
 {
     auto component_guard = Coordination::setCurrentComponent("MetadataStorageFromKeeperTransaction::commit");
 
-    /// Everything that can fail before the multi is sent.
-    finalizeBlobsLists();
+    /// Everything that can fail before the multi is sent. The refcount folding runs once per prepared transaction: a resend of
+    /// the same transaction (a partition command retried after a lost answer or a memo bucket change) reuses the staged counter
+    /// values, so folding the owner changes again would count the owners twice (and leak the objects forever).
+    if (!blobs_finalized)
+    {
+        finalizeBlobsLists();
+        /// Marked before resolveRefcounts(): the folding of the owner changes is done once; resolveRefcounts() reads all
+        /// counters first and clears the changes after, so a resend after its failure does not fold again.
+        blobs_finalized = true;
+    }
     resolveRefcounts();
     CommitResult result;
     result.requests = buildRequests(result.first_enqueue);

@@ -460,6 +460,12 @@ private:
     std::map<String, Int64> refcount_changes;
     /// createMetadataFile() got objects: the disk transaction wrote them.
     bool has_new_objects = false;
+    /// finalizeBlobsLists() ran for this prepared transaction (the guard is set before resolveRefcounts(), so it does not say
+    /// whether the refcounts were resolved). A resend of the same transaction (a partition command retried after a lost answer
+    /// or a memo bucket change) must not fold the owner changes again: the counters are already staged to their final values,
+    /// and folding again would count the owners twice. replayOperations() resets it, as it rebuilds the staged state from the
+    /// current Keeper state.
+    bool blobs_finalized = false;
 
     /// Objects that came new into `blobs.list` files in this transaction (written by the disk transaction or copied).
     std::map<String, StoredObject> new_blobs_list_objects;
