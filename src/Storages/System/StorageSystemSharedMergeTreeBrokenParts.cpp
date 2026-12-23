@@ -180,7 +180,7 @@ void StorageSystemSharedMergeTreeBrokenParts::fillData(MutableColumns & res_colu
                 continue;
             }
             if (failure.kind == LoadFailure::Kind::Missing && failure.missing_since
-                && failure.missing_since->elapsedSeconds() >= window.count())
+                && failure.missing_since->elapsedSeconds() >= static_cast<double>(window.count()))
             {
                 insert_row(partition_id, name, "suspected", "missing", failure.record_czxid, std::nullopt,
                     fmt::format("missing for {} s", failure.missing_since->elapsedSeconds()));
