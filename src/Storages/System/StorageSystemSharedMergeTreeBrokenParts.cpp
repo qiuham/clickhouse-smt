@@ -26,13 +26,13 @@
 #include <string_view>
 
 
+namespace DB
+{
+
 namespace FailPoints
 {
     extern const char smt_part_check_short_lost_window[];
 }
-
-namespace DB
-{
 
 namespace
 {

@@ -36,13 +36,13 @@ namespace CurrentMetrics
     extern const Metric CacheWarmerBytesInProgress;
 }
 
+namespace DB
+{
+
 namespace FailPoints
 {
     extern const char cache_warmer_stall[];
 }
-
-namespace DB
-{
 
 namespace MergeTreeSetting
 {
