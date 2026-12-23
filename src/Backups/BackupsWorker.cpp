@@ -85,6 +85,7 @@ namespace ErrorCodes
     extern const int ACCESS_DENIED;
     extern const int BAD_ARGUMENTS;
     extern const int LOGICAL_ERROR;
+    extern const int NOT_IMPLEMENTED;
     extern const int QUERY_WAS_CANCELLED;
     extern const int QUERY_WAS_CANCELLED_BY_CLIENT;
     extern const int WRONG_BACKUP_SETTINGS;
@@ -427,6 +428,15 @@ struct BackupsWorker::BackupStarter
     {
         backup_settings = BackupSettings::fromBackupQuery(*backup_query);
         backup_context->makeQueryContext();
+
+        /// SharedMergeTree does not implement lightweight snapshots: nothing takes the locks that keep the parts of a
+        /// snapshot alive, and the unlock functions throw. Reject the request before any work is done, so that no
+        /// committed marker is written for a snapshot that protects nothing.
+        if (backup_settings.experimental_lightweight_snapshot)
+            throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+                "Lightweight snapshots (`experimental_lightweight_snapshot`) are not supported in this build");
+        if (backup_query->base_snapshot_name)
+            throw Exception(ErrorCodes::NOT_IMPLEMENTED, "BACKUP FROM SNAPSHOT is not supported in this build");
 
         /// `BACKUP ... ASYNC` works after the request has ended.
         backup_context->resetClientRequestCallbacks();
