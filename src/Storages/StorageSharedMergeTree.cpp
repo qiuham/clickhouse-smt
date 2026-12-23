@@ -109,6 +109,7 @@ namespace FailPoints
 namespace ServerSetting
 {
     extern const ServerSettingsUInt64 max_zookeeper_pooled_connections;
+    extern const ServerSettingsUInt64 snapshot_cleaner_period;
 }
 
 namespace MergeTreeSetting
@@ -136,6 +137,7 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsDeduplicateMergeProjectionMode deduplicate_merge_projection_mode;
     extern const MergeTreeSettingsUInt64 shared_merge_tree_postpone_next_merge_for_locally_merged_parts_ms;
     extern const MergeTreeSettingsUInt64 shared_merge_tree_postpone_next_merge_for_locally_merged_parts_rows_threshold;
+    extern const MergeTreeSettingsMilliseconds shared_merge_tree_update_replica_flags_delay_ms;
 }
 
 namespace ActionLocks
@@ -152,6 +154,7 @@ namespace ErrorCodes
     extern const int BAD_ARGUMENTS;
     extern const int BAD_TTL_EXPRESSION;
     extern const int CANNOT_ASSIGN_OPTIMIZE;
+    extern const int CORRUPTED_DATA;
     extern const int FILE_DOESNT_EXIST;
     extern const int INCOMPATIBLE_COLUMNS;
     extern const int LOGICAL_ERROR;
@@ -278,6 +281,13 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::StorageSharedMergeTree");
     date_column_name_for_initialization = date_column_name;
 
+    /// G11: the periodic reconciliation of the replica flags advertisement. Deactivated until the first activation (and after
+    /// every partialShutdown), as SharedMergeTreeReplicaSet's refresh task is.
+    replica_flags_task = getContext()->getSchedulePool()->createTask(
+        getStorageID(), getStorageID().getFullTableName() + " (SharedMergeTreeReplicaFlags)",
+        [this] { runReplicaFlagsReconciliation(); });
+    replica_flags_task->deactivate();
+
     /// Only the default Keeper (02442, 02735), only Atomic-like databases with table UUIDs (01320).
     if (zookeeper_info.zookeeper_name != zkutil::DEFAULT_ZOOKEEPER_NAME)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "SharedMergeTree works only with the default Keeper, not with '{}'", zookeeper_info.zookeeper_name);
@@ -358,6 +368,10 @@ StorageSharedMergeTree::~StorageSharedMergeTree()
     /// idempotent). The interserver endpoints must not stay registered pointing at this storage if shutdown threw before it
     /// removed them (idempotent: the second call sees them gone). Nothing may throw in a destructor.
     background_operations_assignee.finish();
+    /// G11: the reconciliation task must be stopped explicitly (idempotent) before the members it touches are destroyed, even
+    /// if shutdown() above threw before partialShutdown() ran: a late task must not run against a half-destroyed storage.
+    if (replica_flags_task)
+        replica_flags_task->deactivate();
     try
     {
         unregisterAllInterserverEndpoints();
@@ -674,6 +688,170 @@ void StorageSharedMergeTree::throwStructureTooOld(Int32 metadata_version, const 
     throw Exception(ErrorCodes::ABORTED,
         "The structure of the table changed during the insert, and the changes since its version {} are not kept any more (version {}); "
         "this part was not committed. You can retry this error", metadata_version, history.closed);
+}
+
+bool StorageSharedMergeTree::snapshotCleanerEnabled() const
+{
+    return getContext()->getServerSettings()[ServerSetting::snapshot_cleaner_period].value != 0;
+}
+
+void StorageSharedMergeTree::clearReplicaFlagsAdvertisement()
+{
+    /// Only this session's advertisement of this replica's current generation may be removed: an old session must not delete
+    /// the advertisement of a newer generation, and a lost session has already lost its ephemeral node (no-op). Never takes a
+    /// new session here — a removal must run with the session that owns the node, and a failure converges later (the idempotent
+    /// delete of the next activateReplica, or the death of the session).
+    auto zookeeper = tryGetZooKeeper();
+    if (!zookeeper || zookeeper->expired())
+        return;
+
+    const String is_active_path = fs::path(replica_path) / "is_active";
+    const String advertisement_path = fs::path(replica_path) / "flags" / REPLICA_FLAG_SNAPSHOT_CLEANER;
+
+    try
+    {
+        String value;
+        Coordination::Stat ad_stat;
+        if (!zookeeper->tryGet(advertisement_path, value, &ad_stat))
+            return;
+
+        /// A node of another owner (an ephemeral of a still-live replica, or a persistent leftover) is left alone: removing it
+        /// would race that session, and it is not ours to judge. Ownership is decided by the owner, not by the value: a node of
+        /// ours with a different value (a malformed residue) is still removed, so a half-cleared residue never blocks a later
+        /// re-activation (whose Create would fail with ZNODEEXISTS) forever.
+        if (ad_stat.ephemeralOwner != zookeeper->getClientID())
+            return;
+
+        Coordination::Requests ops;
+        ops.emplace_back(makeCheckStatRequest(is_active_path, -1, replica_generation, zookeeper->getClientID()));
+        ops.emplace_back(makeCheckStatRequest(advertisement_path, ad_stat.version, ad_stat.czxid, zookeeper->getClientID()));
+        ops.emplace_back(zkutil::makeRemoveRequest(advertisement_path, ad_stat.version));
+        zookeeper->multi(ops);
+    }
+    catch (const Coordination::Exception & e)
+    {
+        /// Gone, or the instance / owner changed under us (a newer activation, a session fence): nothing of ours is left.
+        if (e.code != Coordination::Error::ZNONODE && e.code != Coordination::Error::ZBADVERSION)
+            tryLogCurrentException(log, "Cannot remove the replica flags advertisement");
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, "Cannot remove the replica flags advertisement");
+    }
+}
+
+void StorageSharedMergeTree::startReplicaFlagsReconciliation()
+{
+    replica_flags_started = true;
+    if ((*getSettings())[MergeTreeSetting::shared_merge_tree_update_replica_flags_delay_ms].totalMilliseconds() > 0)
+        replica_flags_task->activateAndSchedule();
+    else
+        replica_flags_task->deactivate();
+}
+
+bool StorageSharedMergeTree::replicaFlagsReconciliationRunnable() const
+{
+    return replica_flags_started && !flags_advertisement_blocked && !is_readonly
+        && !shutdown_prepared_called && !shutdown_called;
+}
+
+void StorageSharedMergeTree::wakeReplicaFlagsReconciliation()
+{
+    /// A wake from onSettingsChanged() only while the task is running and the table is fully up; it must not race
+    /// partialShutdown()/shutdown() (which stop the task and block the advertisement) into creating one late.
+    if (replicaFlagsReconciliationRunnable())
+        replica_flags_task->activateAndSchedule();
+}
+
+void StorageSharedMergeTree::stopReplicaFlagsReconciliation()
+{
+    replica_flags_started = false;
+    flags_advertisement_blocked = true;
+    replica_flags_task->deactivate();
+}
+
+void StorageSharedMergeTree::scheduleReplicaFlagsReconciliation()
+{
+    const Int64 delay_ms = (*getSettings())[MergeTreeSetting::shared_merge_tree_update_replica_flags_delay_ms].totalMilliseconds();
+    /// Only re-arm while the task is still supposed to run: a callback that was already in flight when
+    /// partialShutdown()/shutdown() deactivated the task must not schedule itself again (it would run against a readonly or
+    /// half-destroyed storage).
+    if (delay_ms > 0 && replicaFlagsReconciliationRunnable())
+        replica_flags_task->scheduleAfter(static_cast<UInt64>(delay_ms));
+}
+
+void StorageSharedMergeTree::runReplicaFlagsReconciliation()
+{
+    /// A queued callback may run after partialShutdown()/shutdown() stopped the task (deactivate() waits for it): check the
+    /// whole lifecycle, not only is_readonly, so a stopped task does no work at all.
+    if (!replicaFlagsReconciliationRunnable())
+        return;
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeReplicaFlags");
+    SCOPE_EXIT({ scheduleReplicaFlagsReconciliation(); });
+    try
+    {
+        auto zookeeper = getZooKeeper();
+        const String advertisement_path = fs::path(replica_path) / "flags" / REPLICA_FLAG_SNAPSHOT_CLEANER;
+
+        /// One read of the advertisement gives its existence, value and owner. tryGet returns false only for ZNONODE (the node
+        /// is not there); a transient error (connection / session / permission) throws and ends this round without claiming
+        /// "not advertised" — a Create on that basis could make a second node.
+        String value;
+        Coordination::Stat ad_stat;
+        const bool node_exists = zookeeper->tryGet(advertisement_path, value, &ad_stat);
+
+        const bool expected = snapshotCleanerEnabled();
+        const auto action = computeReplicaFlagsAdvertisementAction(
+            expected, node_exists, value, ad_stat.ephemeralOwner,
+            zookeeper->getClientID(), restarting_thread.getActiveNodeIdentifier());
+
+        if (action == ReplicaFlagsAdvertisementAction::None)
+            return;
+
+        if (action == ReplicaFlagsAdvertisementAction::Skip)
+        {
+            /// A node of another owner is in the way: neither remove it nor Create over it (that would fail with ZNODEEXISTS).
+            /// Only when this session actually wants the advertisement is the block worth reporting, and only once per
+            /// activation, not every round. With the cleaner off, a foreign node is simply left alone, silently.
+            if (expected && !foreign_advertisement_warned.exchange(true))
+                LOG_WARNING(log, "The replica flags advertisement {} exists but is not owned by this session; leaving it alone", advertisement_path);
+            return;
+        }
+
+        /// The shutdown window: partialShutdown() blocked the advertisement; a late wake must not create one (Create and
+        /// Replace both create).
+        if ((action == ReplicaFlagsAdvertisementAction::Create || action == ReplicaFlagsAdvertisementAction::Replace)
+            && flags_advertisement_blocked)
+            return;
+
+        /// Every write is guarded by the current `is_active` instance and owner, so an old session or an old generation cannot
+        /// late-create or late-remove the advertisement of the current one.
+        Coordination::Requests ops;
+        ops.emplace_back(makeCheckStatRequest(fs::path(replica_path) / "is_active", -1, replica_generation, zookeeper->getClientID()));
+        if (action == ReplicaFlagsAdvertisementAction::Create)
+        {
+            ops.emplace_back(zkutil::makeCreateRequest(advertisement_path, restarting_thread.getActiveNodeIdentifier(), zkutil::CreateMode::Ephemeral));
+        }
+        else if (action == ReplicaFlagsAdvertisementAction::Remove)
+        {
+            ops.emplace_back(makeCheckStatRequest(advertisement_path, ad_stat.version, ad_stat.czxid, zookeeper->getClientID()));
+            ops.emplace_back(zkutil::makeRemoveRequest(advertisement_path, ad_stat.version));
+        }
+        else   /// Replace: ours but with a stale value — remove and re-create atomically.
+        {
+            ops.emplace_back(makeCheckStatRequest(advertisement_path, ad_stat.version, ad_stat.czxid, zookeeper->getClientID()));
+            ops.emplace_back(zkutil::makeRemoveRequest(advertisement_path, ad_stat.version));
+            ops.emplace_back(zkutil::makeCreateRequest(advertisement_path, restarting_thread.getActiveNodeIdentifier(), zkutil::CreateMode::Ephemeral));
+        }
+        /// The lifecycle may have changed while the Keeper answers were awaited: never write after the task was stopped.
+        if (!replicaFlagsReconciliationRunnable())
+            return;
+        zookeeper->multi(ops);
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, "Cannot reconcile the replica flags advertisement");
+    }
 }
 
 String StorageSharedMergeTree::createTableAndReplicaIfNotExist(const StorageMetadataPtr & metadata_snapshot)
@@ -999,16 +1177,91 @@ bool StorageSharedMergeTree::dropReplica(const zkutil::ZooKeeperPtr & zookeeper,
         return false;
     }
 
-    /// The order of StorageReplicatedMergeTree::dropReplica (R:1588-1632): the nodes of the replica first (one multi here, it
-    /// has only leaves; the replica must not be active, design 7.1); while the replica node exists, no replica of the same
-    /// name can be registered, so a retry of this step only removes what is left of this replica.
-    Strings children = zookeeper->getChildren(replica_path);
-    Coordination::Requests replica_ops;
-    replica_ops.emplace_back(zkutil::makeCheckRequest(fs::path(replica_path) / "is_active", -1, /*not_exists=*/ true));
-    for (const auto & child : children)
-        if (child != "is_active")
+    /// The order of StorageReplicatedMergeTree::dropReplica (R:1588-1632): the nodes of the replica first (one multi here; the
+    /// replica must not be active, design 7.1); while the replica node exists, no replica of the same name can be registered,
+    /// so a retry of this step only removes what is left of this replica. The `flags` node is a directory of replica flags
+    /// (design 3.x), not a leaf: its known advertisement is removed first (by the instance it actually reads), and an unknown
+    /// child refuses the whole DROP before any replica metadata is removed — a half-removed replica would block the re-creation
+    /// of the same name and the cleanup of the last replica. The listing and the multi are retried a bounded number of times
+    /// because a concurrent removal (of a child, or of the `flags` parent) makes the multi fail with ZNONODE/ZBADVERSION; the
+    /// fresh listing on the retry does not re-delete what is already gone, and the whole multi stays atomic (no half-removal).
+    constexpr size_t MAX_DROP_MULTI_RETRIES = 3;
+    for (size_t attempt = 0; attempt < MAX_DROP_MULTI_RETRIES; ++attempt)
+    {
+        Strings children;
+        try
+        {
+            children = zookeeper->getChildren(replica_path);
+        }
+        catch (const Coordination::Exception & e)
+        {
+            if (e.code == Coordination::Error::ZNONODE)
+                return false;   /// The replica vanished concurrently: nothing is left to remove.
+            throw;
+        }
+
+        /// The `flags` children decide what to refuse and what to remove; a read failure must abort before any removal op is
+        /// built, and ZNONODE (the flags parent vanished concurrently) means "no flags": remove(flags) is then not added.
+        String flags_path = fs::path(replica_path) / "flags";
+        Strings flags_children;
+        const auto flags_code = zookeeper->tryGetChildren(flags_path, flags_children);
+        if (flags_code == Coordination::Error::ZNONODE)
+            flags_children.clear();
+        else if (flags_code != Coordination::Error::ZOK)
+            throw zkutil::KeeperException::fromPath(flags_code, flags_path);
+
+        if (auto unknown = replicaFlagsUnknownChild(flags_children))
+            throw Exception(ErrorCodes::CORRUPTED_DATA,
+                "Replica {} has an unrecognized child '{}/flags/{}'; refusing to drop the table",
+                replica_path, replica_path, *unknown);
+
+        Coordination::Requests replica_ops;
+        replica_ops.emplace_back(zkutil::makeCheckRequest(fs::path(replica_path) / "is_active", -1, /*not_exists=*/ true));
+        for (const auto & child : children)
+        {
+            if (child == "is_active")
+                continue;
+            if (child == "flags")
+            {
+                /// Only when `flags` actually exists (it was listed and read).
+                if (flags_code == Coordination::Error::ZOK)
+                {
+                    /// Only when the advertisement is actually advertised now: an unconditional check+remove would fail a normal
+                    /// DROP with ZNONODE (partialShutdown released the advertisement, leaving `flags` empty).
+                    if (replicaFlagsAdvertisesSnapshotCleaner(flags_children))
+                    {
+                        Coordination::Stat ad_stat;
+                        if (zookeeper->exists(fs::path(flags_path) / REPLICA_FLAG_SNAPSHOT_CLEANER, &ad_stat))
+                        {
+                            replica_ops.emplace_back(makeCheckStatRequest(
+                                fs::path(flags_path) / REPLICA_FLAG_SNAPSHOT_CLEANER,
+                                ad_stat.version, ad_stat.czxid, ad_stat.ephemeralOwner));
+                            replica_ops.emplace_back(zkutil::makeRemoveRequest(
+                                fs::path(flags_path) / REPLICA_FLAG_SNAPSHOT_CLEANER, ad_stat.version));
+                        }
+                    }
+                    replica_ops.emplace_back(zkutil::makeRemoveRequest(flags_path, -1));
+                }
+                continue;
+            }
             replica_ops.emplace_back(zkutil::makeRemoveRequest(fs::path(replica_path) / child, -1));
-    zookeeper->multi(replica_ops);
+        }
+
+        try
+        {
+            zookeeper->multi(replica_ops);
+            break;
+        }
+        catch (const Coordination::Exception & e)
+        {
+            /// A concurrent change (a child or the flags parent removed, the advertisement replaced) invalidated the listing;
+            /// re-read and rebuild once more, applying the unknown-child refusal and the is_active check to the fresh listing.
+            if ((e.code == Coordination::Error::ZNONODE || e.code == Coordination::Error::ZBADVERSION)
+                && attempt + 1 < MAX_DROP_MULTI_RETRIES)
+                continue;
+            throw;
+        }
+    }
 
     /// As R:1627-1628: no retries after this point, they could remove the metadata of a new replica or table.
     has_metadata_in_zookeeper = false;
@@ -1273,6 +1526,11 @@ void StorageSharedMergeTree::partialShutdown()
     }
     partial_shutdown_event.set();
     parts_updater.notifyAppliedView();
+    /// G11: release the replica flags advertisement in this order — stop the reconciliation first (it also blocks creation, so
+    /// no late wake re-creates it), remove the advertisement while `is_active` (which the check needs) is still here, and only
+    /// then let `is_active` go. With the session already lost the removal is a no-op.
+    stopReplicaFlagsReconciliation();
+    clearReplicaFlagsAdvertisement();
     replica_is_active_node = nullptr;
     parts_update_leader.stop();
     replica_set.stop();

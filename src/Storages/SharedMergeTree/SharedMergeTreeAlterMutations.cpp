@@ -55,6 +55,7 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsUInt64 finished_mutations_to_keep;
     extern const MergeTreeSettingsString cache_populated_by_fetch_filename_regexp;
     extern const MergeTreeSettingsUInt64 shared_merge_tree_postpone_next_merge_for_locally_merged_parts_ms;
+    extern const MergeTreeSettingsMilliseconds shared_merge_tree_update_replica_flags_delay_ms;
 }
 
 namespace FailPoints
@@ -300,6 +301,15 @@ void StorageSharedMergeTree::onSettingsChanged()
         std::lock_guard lock(locally_merged_parts_mutex);
         locally_merged_parts.clear();
     }
+    /// G11: the reconciliation task follows `shared_merge_tree_update_replica_flags_delay_ms` — turned on it is woken now (the
+    /// snapshot_cleaner_period change it reconciles against is picked up on its next tick), turned off it is paused (no periodic
+    /// reconciliation; the one-shot of the next activation still creates the advertisement). This is a settings change, not a
+    /// shutdown: `replica_flags_started` stays true and `flags_advertisement_blocked` is not set, so a later 0 -> non-zero
+    /// wakes the task again.
+    if ((*getSettings())[MergeTreeSetting::shared_merge_tree_update_replica_flags_delay_ms].totalMilliseconds() > 0)
+        wakeReplicaFlagsReconciliation();
+    else
+        replica_flags_task->deactivate();
 }
 
 int32_t StorageSharedMergeTree::readMutationsVersion(const zkutil::ZooKeeperPtr & zookeeper, Int64 & max_sequence, Int64 & min_sequence) const

@@ -246,6 +246,12 @@ SharedMergeTreeStartupResult SharedMergeTreeRestartingThread::runImpl(bool user_
     storage.reduce_blocking_parts_task.start();
     storage.outdated_parts_quorum_thread.start();
     storage.part_check_thread.start();
+    /// G11: a fully successful activation re-opens the shutdown window (blocked = false) and resets the once-per-activation
+    /// foreign-node warning; the periodic reconciliation of the replica flags advertisement then starts (a no-op with
+    /// delay_ms = 0). The window is not re-opened by activateReplica() alone — a later step of tryStartup() may still fail.
+    storage.flags_advertisement_blocked = false;
+    storage.foreign_advertisement_warned = false;
+    storage.startReplicaFlagsReconciliation();
 
     LOG_DEBUG(log, "Table started successfully");
     return SharedMergeTreeStartupResult::Started;
@@ -315,6 +321,10 @@ SharedMergeTreeStartupResult SharedMergeTreeRestartingThread::tryStartup()
     }
     catch (...)
     {
+        /// G11: the activation multi already succeeded and declared the advertisement; a later startup step failed. Remove it
+        /// now, while `is_active` (which the removal checks) is still here — then let `is_active` go. The next activation
+        /// re-declares the advertisement.
+        storage.clearReplicaFlagsAdvertisement();
         storage.replica_is_active_node = nullptr;
 
         try
@@ -355,6 +365,43 @@ void SharedMergeTreeRestartingThread::activateReplica()
     String is_active_path = fs::path(storage.replica_path) / "is_active";
     zookeeper->deleteEphemeralNodeIfContentMatches(is_active_path, active_node_identifier);
 
+    /// G11: a replica registered by an older version may have no `flags` node. Ensure it before anything is created under it
+    /// (the advertisement in the multi below); it is also what the reconciliation and dropReplica list.
+    const String flags_path = fs::path(storage.replica_path) / "flags";
+    if (const auto code = zookeeper->tryCreate(flags_path, "", zkutil::CreateMode::Persistent);
+        code != Coordination::Error::ZOK && code != Coordination::Error::ZNODEEXISTS)
+        throw Coordination::Exception::fromPath(code, flags_path);
+
+    /// G11: remove a leftover advertisement of this server before re-declaring it. Two cases are safe to remove:
+    ///   * the same session (owner == our client id), whatever the value (a lost multi answer may have left a malformed one);
+    ///   * a previous session of this server (owner != 0 — so not persistent — and value == our identifier, so not another
+    ///     server): a fast restart leaves it behind until the old session times out, and it would block the Create below.
+    /// A persistent node (owner 0) or a node of another server (a different value) is left alone — the Create below then fails
+    /// with a clear error naming the path. The removal checks the instance actually read (version, czxid, owner).
+    const String advertisement_path = fs::path(flags_path) / REPLICA_FLAG_SNAPSHOT_CLEANER;
+    {
+        String ad_value;
+        Coordination::Stat ad_stat;
+        const bool ad_exists = zookeeper->tryGet(advertisement_path, ad_value, &ad_stat);
+        const bool same_session = ad_exists && ad_stat.ephemeralOwner == zookeeper->getClientID();
+        const bool previous_session = ad_exists && !same_session && ad_stat.ephemeralOwner != 0 && ad_value == active_node_identifier;
+        if (same_session || previous_session)
+        {
+            try
+            {
+                zookeeper->multi({
+                    StorageSharedMergeTree::makeCheckStatRequest(advertisement_path, ad_stat.version, ad_stat.czxid, ad_stat.ephemeralOwner),
+                    zkutil::makeRemoveRequest(advertisement_path, ad_stat.version)});
+            }
+            catch (const Coordination::Exception & e)
+            {
+                /// Gone, or a different instance now: nothing of ours is left; the Create below re-declares it.
+                if (e.code != Coordination::Error::ZNONODE && e.code != Coordination::Error::ZBADVERSION)
+                    throw;
+            }
+        }
+    }
+
     /// One multi: the replica is active, its address, and a new version of the replica set (`Set replicas`), which the
     /// readers of the replica set compare (gtest_coordination.cpp, "Set({table}/replicas, "") in activateReplica").
     Coordination::Requests ops;
@@ -362,6 +409,10 @@ void SharedMergeTreeRestartingThread::activateReplica()
     ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(storage.zookeeper_path, -1, storage.table_czxid));
     ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(storage.replica_path, -1, storage.replica_czxid));
     ops.emplace_back(zkutil::makeCreateRequest(is_active_path, active_node_identifier, zkutil::CreateMode::Ephemeral));
+    /// The advertisement is only declared while the cleaner is enabled (the single source of truth, design 3.x); the periodic
+    /// reconciliation converges a later change of the period.
+    if (storage.snapshotCleanerEnabled())
+        ops.emplace_back(zkutil::makeCreateRequest(advertisement_path, active_node_identifier, zkutil::CreateMode::Ephemeral));
     ops.emplace_back(zkutil::makeSetRequest(fs::path(storage.replica_path) / "host", address.toString(), -1));
     ops.emplace_back(zkutil::makeSetRequest(fs::path(storage.zookeeper_path) / "replicas", "", -1));
 
@@ -379,17 +430,26 @@ void SharedMergeTreeRestartingThread::activateReplica()
             boost::replace_all(existing_replica_host, "\n", ", ");
 
         if (e.code == Coordination::Error::ZNODEEXISTS)
+        {
+            /// The conflict is either `is_active` (another replica is active) or the flags advertisement (a foreign node that
+            /// this session must not remove). The multi names the actual failed op, so no extra read is needed.
+            String conflict_path = is_active_path;
+            if (const auto * multi_e = dynamic_cast<const zkutil::KeeperMultiException *>(&e))
+                conflict_path = multi_e->getPathForFirstFailedOp();
             throw Exception(ErrorCodes::REPLICA_IS_ALREADY_ACTIVE,
                 "Replica {} appears to be already active ({}). If you're sure it's not, "
-                "try again in a minute or remove znode {}/is_active manually",
-                storage.replica_path, existing_replica_host, storage.replica_path);
+                "try again in a minute or remove znode {} manually",
+                storage.replica_path, existing_replica_host, conflict_path);
+        }
 
         throw;
     }
 
     storage.replica_is_active_node = zkutil::EphemeralNodeHolder::existing(is_active_path, *zookeeper);
 
-    /// The replica generation is the czxid of `is_active`: intentions carry it, and takeover compares it (design 5.5).
+    /// The replica generation is the czxid of `is_active`: intentions carry it, and takeover compares it (design 5.5). The node
+    /// was created by the multi just above; a miss here (a session loss racing the multi) fails the activation, and the next
+    /// activation reads the generation fresh — a stale replica_generation is never consumed for a new session.
     Coordination::Stat is_active_stat;
     if (!zookeeper->exists(is_active_path, &is_active_stat))
         throw Coordination::Exception::fromPath(Coordination::Error::ZNONODE, is_active_path);

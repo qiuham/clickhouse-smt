@@ -43,6 +43,11 @@ public:
     /// readonly -> partialShutdown -> re-activate cycle for this table.
     void noteSessionLost();
 
+    /// G11 (design 3.x): the value written into `is_active` and into the replica flags advertisement (the same session-wide
+    /// identifier). The reconciliation task of the storage writes the advertisement with this value, so the advertisement and
+    /// `is_active` always carry the same content.
+    const String & getActiveNodeIdentifier() const { return active_node_identifier; }
+
 private:
     /// Returns whether the replica is active. `user_restart`: SYSTEM RESTART REPLICA made the table readonly itself (the
     /// activation is logged at the Debug level, as the activation of a new RMT instance).

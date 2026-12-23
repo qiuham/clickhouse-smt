@@ -29,9 +29,11 @@
 #include <Parsers/SyncReplicaMode.h>
 #include <Common/CurrentMetrics.h>
 #include <Common/EventNotifier.h>
+#include <Core/BackgroundSchedulePoolTaskHolder.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 
+#include <algorithm>
 #include <chrono>
 #include <deque>
 #include <expected>
@@ -40,6 +42,7 @@
 #include <map>
 #include <set>
 #include <shared_mutex>
+#include <string_view>
 
 
 namespace CurrentMetrics
@@ -79,6 +82,56 @@ inline std::optional<UInt64> computeRemainingPostponeMs(
     if (elapsed_ms >= ms)
         return std::nullopt;
     return ms - elapsed_ms;
+}
+
+/// G11 (design 3.x): the name of the replica flag a running snapshot cleaner advertises. Its existence as an ephemeral child
+/// `replicas/<r>/flags/snapshot_cleaner_enabled` is the advertisement (the value is the replica's `active_node_identifier`,
+/// the same value as `is_active`), mirroring ReplicatedMergeTree's `flags/force_restore_data` child-node layout. The `flags`
+/// node itself is only ever created empty; its text value is never written.
+constexpr std::string_view REPLICA_FLAG_SNAPSHOT_CLEANER = "snapshot_cleaner_enabled";
+
+/// G11: what the periodic reconciliation of the `flags` subtree must do for this replica.
+enum class ReplicaFlagsAdvertisementAction : uint8_t
+{
+    None,      /// The advertisement already matches the source of truth.
+    Create,    /// The cleaner is enabled and there is no advertisement.
+    Remove,    /// The cleaner is disabled (or the node is ours but stale) and the node is ours to remove.
+    Replace,   /// The cleaner is enabled, the node is ours, but its value is not ours: remove and re-create it.
+    Skip,      /// The node exists but is not owned by this session (another ephemeral, or a persistent leftover): leave it alone.
+};
+
+/// G11: the pure decision of the replica flags advertisement, extracted for the gtest. `expected` is the single source of
+/// truth (the server-level `snapshot_cleaner_period != 0`); `node_exists`/`node_value`/`node_owner` are what the own
+/// `flags/snapshot_cleaner_enabled` node actually is now; `client_id` is this session and `identifier` the value this session
+/// writes. A node is only counted as a valid advertisement of ours when both its owner and its value are ours; a node of
+/// another owner is never touched (neither removed nor created over).
+inline ReplicaFlagsAdvertisementAction computeReplicaFlagsAdvertisementAction(
+    bool expected, bool node_exists, std::string_view node_value, int64_t node_owner, int64_t client_id, std::string_view identifier)
+{
+    if (!node_exists)
+        return expected ? ReplicaFlagsAdvertisementAction::Create : ReplicaFlagsAdvertisementAction::None;
+    if (node_owner != client_id)
+        return ReplicaFlagsAdvertisementAction::Skip;
+    if (node_value != identifier)
+        return expected ? ReplicaFlagsAdvertisementAction::Replace : ReplicaFlagsAdvertisementAction::Remove;
+    return expected ? ReplicaFlagsAdvertisementAction::None : ReplicaFlagsAdvertisementAction::Remove;
+}
+
+/// G11: whether the own `flags` subtree advertises the snapshot cleaner now.
+inline bool replicaFlagsAdvertisesSnapshotCleaner(const Strings & flags_children)
+{
+    return std::find(flags_children.begin(), flags_children.end(), String(REPLICA_FLAG_SNAPSHOT_CLEANER)) != flags_children.end();
+}
+
+/// G11: the first child of `flags` that is not a known replica flag; nullopt when every child is known. `dropReplica` refuses to
+/// remove the replica (and thus the table) when this is engaged: removing only what it knows would leave a half-removed replica,
+/// which would block the re-creation of the same name and the cleanup of the last replica.
+inline std::optional<String> replicaFlagsUnknownChild(const Strings & flags_children)
+{
+    for (const auto & child : flags_children)
+        if (child != REPLICA_FLAG_SNAPSHOT_CLEANER)
+            return child;
+    return std::nullopt;
 }
 
 /** SharedMergeTree: all replicas share one copy of the data on a disk of type `s3_with_keeper` (the files of the parts are
@@ -621,6 +674,37 @@ private:
     void noteLocallyMergedPart(const String & partition_id, const String & name, int64_t partition_czxid, size_t rows) noexcept;
     /// Best-effort hygiene when a part leaves the active set (the czxid check of the query is the real correctness guard).
     void forgetLocallyMergedPart(const String & partition_id, const String & name);
+
+    /// G11 (design 3.x): the single source of truth of the replica flags advertisement — the server-level snapshot cleaner
+    /// period. The advertisement and the SnapshotCleanerThread read this same effective setting, so they cannot disagree.
+    bool snapshotCleanerEnabled() const;
+    /// The periodic reconciliation of the advertisement (every `shared_merge_tree_update_replica_flags_delay_ms`).
+    BackgroundSchedulePoolTaskHolder replica_flags_task;
+    /// Whether the reconciliation task is currently running (start() set it, stop() cleared it). `wake()` consults it so a
+    /// late onSettingsChanged() cannot race partialShutdown()/shutdown() into re-arming a stopped task. No lock is taken by
+    /// runReplicaFlagsReconciliation() (avoid lock-order inversion with the schedule pool).
+    std::atomic<bool> replica_flags_started {false};
+    /// Set by stopReplicaFlagsReconciliation() (partialShutdown) and cleared right before the task starts after a successful
+    /// activation: within the shutdown window the task must not create an advertisement.
+    std::atomic<bool> flags_advertisement_blocked {false};
+    /// A foreign `flags/snapshot_cleaner_enabled` node was already reported for this activation (no per-round log storm).
+    std::atomic<bool> foreign_advertisement_warned {false};
+    /// activateAndSchedule() (delay_ms > 0) or deactivate() (delay_ms == 0); called after every successful activation.
+    void startReplicaFlagsReconciliation();
+    /// onSettingsChanged(): the delay was turned on (or off).
+    void wakeReplicaFlagsReconciliation();
+    void stopReplicaFlagsReconciliation();
+    void scheduleReplicaFlagsReconciliation();
+    void runReplicaFlagsReconciliation();
+    /// The lifecycle guard shared by wake() and schedule(): the task may be (re-)armed only while it is started, the table is
+    /// fully up and the shutdown window is not entered. schedule() also consults it, so a callback that was already running when
+    /// partialShutdown()/shutdown() deactivated the task does not re-arm it (readonly / half-destroyed storage).
+    bool replicaFlagsReconciliationRunnable() const;
+    /// Removes the advertisement of this replica's own session, first checking the current `is_active` instance
+    /// (czxid == replica_generation, owner == this session) and then the advertisement owner. Idempotent and best-effort: with
+    /// the session already lost the ephemeral node is gone (no-op), a node of another owner is left alone, and it never takes
+    /// a new session to remove an old advertisement.
+    void clearReplicaFlagsAdvertisement();
 
     void setZooKeeper();
     zkutil::ZooKeeperPtr tryGetZooKeeper() const;
