@@ -1339,10 +1339,7 @@ SharedMergeTreePartsUpdater::Acquired SharedMergeTreePartsUpdater::selectPartFor
     const CatchUpPlan::PartToLoad & part, UInt64 plan_id, bool take, bool respect_backoff)
 {
     ProfileEventTimeIncrement<Microseconds> elapsed(ProfileEvents::SharedMergeTreeSelectPartsForFullFetchMicroseconds);
-    auto acquired = acquire(part, plan_id, take, respect_backoff);
-    if (acquired.state == Acquired::State::Owner)
-        ProfileEvents::increment(ProfileEvents::SharedMergeTreeSelectPartsForFullFetchParts);
-    return acquired;
+    return acquire(part, plan_id, take, respect_backoff);
 }
 
 void SharedMergeTreePartsUpdater::setFetchSource(const String & name, int64_t record_czxid, const char * source)
@@ -1513,7 +1510,10 @@ SharedMergeTreePartsUpdater::CatchUpResult SharedMergeTreePartsUpdater::schedule
             };
             /// Refused: the job (and the guard with it) goes, so the registration goes too; the next run offers it again.
             if (assignee.scheduleFetchTask(std::make_shared<ExecutableLambdaAdapter>(std::move(job), storage.common_assignee_trigger, storage.getStorageID())))
+            {
                 ++result.scheduled_loads;
+                ProfileEvents::increment(ProfileEvents::SharedMergeTreeSelectPartsForFullFetchParts);
+            }
             else
                 executor_full = true;
         }
