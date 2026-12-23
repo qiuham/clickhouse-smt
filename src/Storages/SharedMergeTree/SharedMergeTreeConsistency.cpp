@@ -15,6 +15,8 @@
 #include <Common/threadPoolCallbackRunner.h>
 #include <base/sleep.h>
 
+#include <algorithm>
+
 namespace CurrentMetrics
 {
     extern const Metric SharedMergeTreeThreads;
@@ -29,6 +31,8 @@ namespace
 {
 /// The replicas asked at a time by one query that waits for the others; the threads only wait for the answers.
 constexpr size_t MAX_WAIT_FOR_PARTS_THREADS = 64;
+/// The partitions of one question: less than the endpoint accepts (MAX_ENDPOINT_ITEMS).
+constexpr size_t MAX_WAIT_FOR_PARTS_QUESTIONS = 10000;
 }
 
 namespace Setting
@@ -195,10 +199,14 @@ void StorageSharedMergeTree::waitForReplicasToSeeParts(
     const Int64 inactive_timeout = query_context->getSettingsRef()[Setting::replication_wait_for_inactive_replica_timeout];
     const time_t start = time(nullptr);
 
-    std::vector<WaitForPartsQuestion> questions;
-    questions.reserve(partition_targets.size());
+    /// Without partitions: one question about the whole view.
+    std::vector<std::vector<WaitForPartsQuestion>> questions(1);
     for (const auto & [partition_id, mzxid] : partition_targets)
-        questions.push_back({partition_id, mzxid});
+    {
+        if (questions.back().size() == MAX_WAIT_FOR_PARTS_QUESTIONS)
+            questions.emplace_back();
+        questions.back().push_back({partition_id, mzxid});
+    }
 
     /// The replicas that already answered READY, by (name, host mzxid): a host that changed (the replica restarted) is asked
     /// again (agy M3).
@@ -255,9 +263,12 @@ void StorageSharedMergeTree::waitForReplicasToSeeParts(
         {
             try
             {
-                ready[i] = SharedMergeTreeWaitForPartsEndpoint::ask(
-                    *this, fs::path(zookeeper_path) / "replicas" / targets[i]->name, ReplicatedMergeTreeAddress(targets[i]->host),
-                    target_view_zxid, questions);
+                ready[i] = std::ranges::all_of(questions, [&](const auto & batch)
+                {
+                    return SharedMergeTreeWaitForPartsEndpoint::ask(
+                        *this, fs::path(zookeeper_path) / "replicas" / targets[i]->name, ReplicatedMergeTreeAddress(targets[i]->host),
+                        target_view_zxid, batch);
+                });
             }
             catch (...)
             {

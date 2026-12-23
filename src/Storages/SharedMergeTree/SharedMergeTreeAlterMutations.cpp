@@ -1,6 +1,8 @@
 #include <Storages/StorageSharedMergeTree.h>
 
+#include <Storages/SharedMergeTree/DatabaseDDLOperations.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMutations.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
 #include <Storages/AlterCommands.h>
 #include <Parsers/ASTLiteral.h>
 #include <Parsers/ASTPartition.h>
@@ -20,7 +22,9 @@
 #include <Interpreters/ProcessList.h>
 #include <Core/Settings.h>
 #include <Common/ZooKeeper/KeeperException.h>
+#include <Common/FailPoint.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
+#include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Common/escapeForFileName.h>
 #include <Common/logger_useful.h>
 #include <IO/ReadHelpers.h>
@@ -49,6 +53,13 @@ namespace MergeTreeSetting
 {
     extern const MergeTreeSettingsBool share_nested_offsets;
     extern const MergeTreeSettingsUInt64 finished_mutations_to_keep;
+}
+
+namespace FailPoints
+{
+    extern const char smt_commit_write_zk_fail_before_op[];
+    extern const char smt_commit_write_zk_fail_after_op[];
+    extern const char smt_commit_tweaks_gate_open[];
 }
 
 namespace ErrorCodes
@@ -95,6 +106,97 @@ void rewritePartitionScopesToIds(MutationCommands & commands, const StorageShare
 Int64 sequenceNumber(const String & name)
 {
     return parse<Int64>(name);
+}
+
+String createdEntryName(const Coordination::ResponsePtr & response)
+{
+    const String & created = dynamic_cast<const Coordination::CreateResponse &>(*response).path_created;
+    return created.substr(created.find_last_of('/') + 1);
+}
+
+/// Whether the task of the Replicated database is finished: by the multi of the statement, or by the database itself (an ALTER of
+/// only the settings or the comment has no multi of the table).
+bool isDatabaseTaskCommitted(const ContextPtr & query_context, const std::shared_ptr<DatabaseDDLOperations> & database_ddl)
+{
+    if (database_ddl)
+        return database_ddl->isCommitted();
+    const auto txn = query_context->getZooKeeperMetadataTransaction();
+    return txn && txn->isExecuted();
+}
+
+/// Sends a multi of ALTER or of a mutation together with the task of the Replicated database it is; the memo id decides a lost
+/// answer. ZOK: applied (`responses` are empty if the answer was lost). Another code: refused by a request of `ops`, or not sent
+/// at all (ZBADARGUMENTS). Nothing: not applied, compute it again.
+std::optional<Coordination::Error> commitWithDatabaseDDL(
+    const StorageSharedMergeTree & storage, const String & what, DatabaseDDLOperations & database_ddl, const zkutil::ZooKeeperPtr & zookeeper,
+    Coordination::Requests ops, const Coordination::Requests & definition, Coordination::Responses & responses)
+{
+    database_ddl.addTo(ops, definition);
+    const auto memo = makePublishMemo(storage, zookeeper);
+    const size_t memo_check_idx = ops.size();
+    memo.addRequests(ops, what);
+
+    const auto log = getLogger(storage.getLogName());
+    const auto sender = zookeeper->getArgs();
+    auto keeper = ZooKeeperWithFaultInjection::createInstance(0, 0, zookeeper, "SharedMergeTreeDatabaseDDL", log);
+    fiu_do_on(FailPoints::smt_commit_write_zk_fail_before_op, { keeper->forceFailureBeforeOperation(); });
+    fiu_do_on(FailPoints::smt_commit_write_zk_fail_after_op, { keeper->forceFailureAfterOperation(); });
+    FailPointInjection::pauseFailPoint(FailPoints::smt_commit_tweaks_gate_open);
+
+    auto code = Coordination::Error::ZOPERATIONTIMEOUT;
+    std::exception_ptr error;
+    try
+    {
+        code = keeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
+    }
+    catch (...)
+    {
+        /// Does not prove that nothing was sent.
+        const auto * keeper_error = current_exception_cast<const Coordination::Exception *>();
+        if (!keeper_error || !Coordination::isHardwareError(keeper_error->code))
+            error = std::current_exception();
+        tryLogCurrentException(log, "Failed to commit " + what);
+        responses.clear();
+    }
+
+    if (code == Coordination::Error::ZOK)
+    {
+        database_ddl.setCommitted();
+        return code;
+    }
+    if (code == Coordination::Error::ZBADARGUMENTS)
+        return code;
+    if (Coordination::isUserError(code) && !responses.empty())
+    {
+        const size_t failed_idx = zkutil::getFailedOpIndex(code, responses);
+        if (database_ddl.contains(failed_idx))
+            database_ddl.throwRefused(what, code);
+        if (failed_idx == memo_check_idx)
+        {
+            LOG_INFO(log, "{}: memo bucket {} was closed, choosing a new one", what, memo.bucket_path);
+            return {};
+        }
+        return code;
+    }
+
+    responses.clear();
+    const auto outcome = decideByMemo(storage, memo, &database_ddl, sender);
+    if (outcome == CommitOutcome::Committed)
+    {
+        LOG_INFO(log, "{}: the answer was lost ({}), it is committed", what, code);
+        database_ddl.setCommitted();
+        return Coordination::Error::ZOK;
+    }
+    if (outcome == CommitOutcome::Unknown)
+    {
+        database_ddl.setUnknown();
+        throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
+            "The outcome of {} is unknown (Keeper error {}): it may have been applied; nothing is undone", what, code);
+    }
+    LOG_INFO(log, "{}: the answer was lost ({}), it is not committed", what, code);
+    if (error)
+        std::rethrow_exception(error);   /// Not a lost answer: it would fail again.
+    return {};
 }
 
 }
@@ -254,17 +356,9 @@ void StorageSharedMergeTree::MutationBlockNumbers::release()
         all.reset();
 }
 
-StorageSharedMergeTree::EntryCreateOutcome StorageSharedMergeTree::decideEntryCreated(
-    const String & operation_id, int32_t mutations_version_before, Int64 max_sequence_before) const
+StorageSharedMergeTree::EntryScan StorageSharedMergeTree::scanForEntry(
+    const zkutil::ZooKeeperPtr & zookeeper, const String & operation_id, Int64 max_sequence_before) const
 {
-    /// After the session fence (design 4.3): the entry with our operation id proves it; the version of `mutations` unchanged
-    /// proves "not created" (the multi sets it with that version); not found while no finished prefix can have taken it
-    /// (the smallest entry is at most one above the largest before, or nothing is truncated) also proves "not created"
-    /// (truncation removes only a continuous finished prefix, so a truncated new entry takes every older one with it).
-    auto zookeeper = getZooKeeperAfterFence();
-    Int64 max_sequence = -1;
-    Int64 min_sequence = -1;
-    const int32_t version = readMutationsVersion(zookeeper, max_sequence, min_sequence);
     const fs::path mutations_path = fs::path(zookeeper_path) / "mutations";
     Strings names = zookeeper->getChildren(mutations_path);
     Strings paths;
@@ -276,21 +370,63 @@ StorageSharedMergeTree::EntryCreateOutcome StorageSharedMergeTree::decideEntryCr
         candidates.push_back(name);
         paths.push_back(mutations_path / name);
     }
-    /// The scan only proves "created" (by the operation id); a candidate that cannot be read makes the scan unable to prove
-    /// "not created" by the sequence check below.
     auto values = zookeeper->tryGet(paths);
-    bool scan_unsure = false;
+    EntryScan res;
     for (size_t i = 0; i < candidates.size(); ++i)
     {
-        if (values[i].error == Coordination::Error::ZOK
-            && SharedMergeTreeMutationEntry::parse(values[i].data, candidates[i]).operation_id == operation_id)
-            return {.created = true, .znode_name = candidates[i]};
         if (values[i].error != Coordination::Error::ZOK)
-            scan_unsure = true;
+            res.unsure = true;
+        else if (SharedMergeTreeMutationEntry::parse(values[i].data, candidates[i]).operation_id == operation_id)
+        {
+            res.znode_name = candidates[i];
+            break;
+        }
     }
+    return res;
+}
+
+std::optional<String> StorageSharedMergeTree::findCommittedEntry(const String & operation_id, Int64 max_sequence_before) const
+{
+    constexpr size_t max_attempts = 5;
+    for (size_t attempt = 0; attempt < max_attempts; ++attempt)
+    {
+        if (attempt)
+            sleepForMilliseconds(200);
+        try
+        {
+            auto zookeeper = getZooKeeper();
+            zookeeper->sync(fs::path(zookeeper_path) / "mutations");
+            const auto scan = scanForEntry(zookeeper, operation_id, max_sequence_before);
+            if (scan.znode_name || !scan.unsure)
+                return scan.znode_name;
+        }
+        catch (const Coordination::Exception &)
+        {
+            tryLogCurrentException(log, "Cannot look for the entry of a committed mutation");
+        }
+    }
+    throw Exception(ErrorCodes::ABORTED, "The entry of the mutation (operation id {}) cannot be found: the entries cannot be read", operation_id);
+}
+
+StorageSharedMergeTree::EntryCreateOutcome StorageSharedMergeTree::decideEntryCreated(
+    const String & operation_id, int32_t mutations_version_before, Int64 max_sequence_before) const
+{
+    /// After the session fence (design 4.3): the entry with our operation id proves it; the version of `mutations` unchanged
+    /// proves "not created" (the multi sets it with that version); not found while no finished prefix can have taken it
+    /// (the smallest entry is at most one above the largest before, or nothing is truncated) also proves "not created"
+    /// (truncation removes only a continuous finished prefix, so a truncated new entry takes every older one with it).
+    auto zookeeper = getZooKeeperAfterFence();
+    Int64 max_sequence = -1;
+    Int64 min_sequence = -1;
+    const int32_t version = readMutationsVersion(zookeeper, max_sequence, min_sequence);
+    /// The scan only proves "created" (by the operation id); a candidate that cannot be read makes the scan unable to prove
+    /// "not created" by the sequence check below.
+    const auto scan = scanForEntry(zookeeper, operation_id, max_sequence_before);
+    if (scan.znode_name)
+        return {.created = true, .znode_name = *scan.znode_name};
     if (version == mutations_version_before)
         return {.created = false, .znode_name = {}};   /// The version Set of the create multi did not apply.
-    if (scan_unsure)
+    if (scan.unsure)
         throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
             "The creation of the mutation has an unknown outcome: an entry of it could not be read");
     /// Nothing was found by the operation id, but the version of `mutations` changed since the attempt. The entry may have been
@@ -298,7 +434,7 @@ StorageSharedMergeTree::EntryCreateOutcome StorageSharedMergeTree::decideEntryCr
     /// with it): after scanning all the candidates, the smallest entry still present must be at most one above the largest
     /// before the attempt, otherwise the outcome is unknown. The sequence only grows (the prefix is truncated monotonically),
     /// so this inequality after the scan proves nothing was truncated up to the new entry.
-    Strings names_after = zookeeper->getChildren(mutations_path);
+    Strings names_after = zookeeper->getChildren(fs::path(zookeeper_path) / "mutations");
     Int64 min_after = -1;
     for (const auto & name : names_after)
     {
@@ -313,10 +449,25 @@ StorageSharedMergeTree::EntryCreateOutcome StorageSharedMergeTree::decideEntryCr
 
 void StorageSharedMergeTree::mutate(const MutationCommands & commands, ContextPtr query_context)
 {
+    std::shared_ptr<DatabaseDDLOperations> database_ddl;
+    try
+    {
+        mutateImpl(commands, query_context, database_ddl);
+    }
+    catch (...)
+    {
+        leaveDatabaseTask(query_context, isDatabaseTaskCommitted(query_context, database_ddl));
+    }
+}
+
+void StorageSharedMergeTree::mutateImpl(
+    const MutationCommands & commands, const ContextPtr & query_context, std::shared_ptr<DatabaseDDLOperations> & database_ddl)
+{
     /// As StorageReplicatedMergeTree::mutate (R:8479-8618): the block numbers of the affected partitions are taken, then one
     /// multi checks the version of `mutations` and creates the entry, so a later entry has larger block numbers everywhere.
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::mutate");
     assertNotReadonly();
+    database_ddl = DatabaseDDLOperations::create(query_context, *this);
     delayMutationOrThrowIfNeeded(&partial_shutdown_event, query_context);
 
     SharedMergeTreeMutationEntry entry;
@@ -326,13 +477,14 @@ void StorageSharedMergeTree::mutate(const MutationCommands & commands, ContextPt
     entry.operation_id = toString(UUIDHelpers::generateV4());
 
     const String mutations_path = fs::path(zookeeper_path) / "mutations";
-    String znode_name;
+    /// Empty after a lost answer of a multi that is proven to be applied: looked for by the operation id.
+    std::optional<String> znode_name;
+    Int64 max_sequence = -1;
     while (true)
     {
         if (shutdown_called || partial_shutdown_event.tryWait(0))
             throw Exception(ErrorCodes::ABORTED, "Cannot assign mutation because shutdown called");
         auto zookeeper = getZooKeeper();
-        Int64 max_sequence = -1;
         Int64 min_sequence = -1;
         const int32_t mutations_version = readMutationsVersion(zookeeper, max_sequence, min_sequence);
 
@@ -346,7 +498,14 @@ void StorageSharedMergeTree::mutate(const MutationCommands & commands, ContextPt
         requests.emplace_back(zkutil::makeCreateRequest(fs::path(mutations_path) / "", entry.toString(), zkutil::CreateMode::PersistentSequential));
         Coordination::Responses responses;
         Coordination::Error rc;
-        try
+        if (database_ddl)
+        {
+            const auto res = commitWithDatabaseDDL(*this, "The mutation", *database_ddl, zookeeper, requests, {}, responses);
+            if (!res)
+                continue;   /// The locks go with their holder.
+            rc = *res;
+        }
+        else try
         {
             rc = zookeeper->tryMulti(requests, responses, /*check_session_valid=*/ true);
         }
@@ -361,8 +520,8 @@ void StorageSharedMergeTree::mutate(const MutationCommands & commands, ContextPt
 
         if (rc == Coordination::Error::ZOK)
         {
-            const String & created = dynamic_cast<const Coordination::CreateResponse &>(*responses[1]).path_created;
-            znode_name = created.substr(created.find_last_of('/') + 1);
+            if (!responses.empty())
+                znode_name = createdEntryName(responses[1]);
             break;
         }
         if (rc == Coordination::Error::ZBADVERSION)
@@ -370,7 +529,7 @@ void StorageSharedMergeTree::mutate(const MutationCommands & commands, ContextPt
             LOG_TRACE(log, "Version conflict when trying to create a mutation node, retrying...");
             continue;
         }
-        if (Coordination::isHardwareError(rc))
+        if (!database_ddl && Coordination::isHardwareError(rc))
         {
             auto outcome = decideEntryCreated(entry.operation_id, mutations_version, max_sequence);
             if (outcome.created)
@@ -382,16 +541,25 @@ void StorageSharedMergeTree::mutate(const MutationCommands & commands, ContextPt
         }
         throw Coordination::Exception::fromMessage(rc, "Unable to create a mutation znode");
     }
-    LOG_TRACE(log, "Created mutation with ID {} (data versions: {})", znode_name, entry.getBlockNumbersForLogs());
+    auto wait_until_visible = [&]
+    {
+        if (!znode_name)
+            znode_name = findCommittedEntry(entry.operation_id, max_sequence);
+        LOG_TRACE(log, "Created mutation with ID {} (data versions: {})", znode_name.value_or("(finished already)"), entry.getBlockNumbersForLogs());
 
-    /// The new entry is in the local view before the next query (as RMT pulls the log right away; stateless fix plan item 12).
-    mutations.update(getZooKeeper(), {});
-    merge_selecting_task.trigger();
-    merge_worker.triggerFast();   /// Way B too (as onActionLockRemove; stateless fix plan section 22).
-    parts_updater.trigger();
-    const UInt64 sync = query_context->getSettingsRef()[Setting::mutations_sync];
-    if (sync)
-        mutations.waitForMutation(getZooKeeper(), znode_name, sync, query_context);
+        /// The new entry is in the local view before the next query (as RMT pulls the log right away; stateless fix plan item 12).
+        mutations.update(getZooKeeper(), {});
+        merge_selecting_task.trigger();
+        merge_worker.triggerFast();   /// Way B too (as onActionLockRemove; stateless fix plan section 22).
+        parts_updater.trigger();
+        const UInt64 sync = query_context->getSettingsRef()[Setting::mutations_sync];
+        if (sync && znode_name)
+            mutations.waitForMutation(getZooKeeper(), *znode_name, sync, query_context);
+    };
+    if (database_ddl)
+        finishCommitted("The mutation", query_context, /*database_ddl_committed=*/ true, /*is_restore=*/ false, [] {}, wait_until_visible);
+    else
+        wait_until_visible();
 }
 
 CancellationCode StorageSharedMergeTree::killMutation(const String & mutation_id)
@@ -407,6 +575,21 @@ CancellationCode StorageSharedMergeTree::killMutation(const String & mutation_id
 }
 
 void StorageSharedMergeTree::alter(const AlterCommands & commands, ContextPtr query_context, AlterLockHolder & table_lock_holder)
+{
+    std::shared_ptr<DatabaseDDLOperations> database_ddl;
+    try
+    {
+        alterImpl(commands, query_context, table_lock_holder, database_ddl);
+    }
+    catch (...)
+    {
+        leaveDatabaseTask(query_context, isDatabaseTaskCommitted(query_context, database_ddl));
+    }
+}
+
+void StorageSharedMergeTree::alterImpl(
+    const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder,
+    std::shared_ptr<DatabaseDDLOperations> & database_ddl)
 {
     /// As StorageReplicatedMergeTree::alter (R:6858-7215).
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::alter");
@@ -472,8 +655,12 @@ void StorageSharedMergeTree::alter(const AlterCommands & commands, ContextPtr qu
     /// mutation is done per partition, so the last one being done does not imply the earlier ones are; agy code review 4 M1);
     /// a mutation created while waiting (after the cutoff) is not (the same window as StorageMergeTree).
     std::optional<String> wait_cutoff;
-    /// The operations of the DDL task of a Replicated database, for every attempt.
-    Coordination::Requests database_ops;
+    /// The entry is empty after a lost answer of a multi that is proven to be applied: looked for by its operation id.
+    String mutation_operation_id;
+    Int64 max_sequence = -1;
+    /// The task is committed together with the structure. An ALTER of the settings or the comment together with the structure is never
+    /// a task: a Replicated database refuses it (validateReplicatedDatabaseSegments of InterpreterAlterQuery).
+    database_ddl = DatabaseDDLOperations::create(query_context, *this);
     while (true)
     {
         if (shutdown_called || shutdown_prepared_called || partial_shutdown_event.tryWait(0))
@@ -481,7 +668,6 @@ void StorageSharedMergeTree::alter(const AlterCommands & commands, ContextPtr qu
         auto zookeeper = getZooKeeper();
         /// The version of `mutations` first, then the local list (stateless fix plan item 21): a mutation created after this
         /// read makes the multi below fail (Set or Check of `mutations` with this version), and the wait is decided again.
-        Int64 max_sequence = -1;
         Int64 min_sequence = -1;
         const int32_t mutations_version = readMutationsVersion(zookeeper, max_sequence, min_sequence);
         mutations.update(zookeeper, {});
@@ -589,6 +775,7 @@ void StorageSharedMergeTree::alter(const AlterCommands & commands, ContextPtr qu
         SharedMergeTreeMutationEntry entry;
         std::optional<MutationBlockNumbers> block_numbers;
         size_t mutation_path_idx = 0;
+        mutation_operation_id.clear();
         if (!have_mutation)
             ops.emplace_back(zkutil::makeCheckRequest(fs::path(zookeeper_path) / "mutations", mutations_version));
         else
@@ -599,6 +786,7 @@ void StorageSharedMergeTree::alter(const AlterCommands & commands, ContextPtr qu
             entry.commands = std::move(mutation_commands);
             rewritePartitionScopesToIds(entry.commands, *this, query_context);
             entry.operation_id = toString(UUIDHelpers::generateV4());
+            mutation_operation_id = entry.operation_id;
             /// The whole structure of this version: a replica behind applies exactly it (design 5.7, AltersSequence).
             entry.metadata_str = new_metadata_str;
             entry.columns_str = new_columns_str;
@@ -614,21 +802,27 @@ void StorageSharedMergeTree::alter(const AlterCommands & commands, ContextPtr qu
         /// As R:7140: the DDL task and the definition of the table in a Replicated database are committed by the same multi. The
         /// structure is applied locally without the query context, so the definition is updated here.
         /// Unlike RMT the operations are kept: a multi that was not applied is sent again here (the client copies the requests).
+        Coordination::Requests definition;
         if (const auto txn = query_context->getZooKeeperMetadataTransaction())
         {
-            if (!txn->isExecuted())
-                txn->moveOpsTo(database_ops);
-            ops.insert(ops.end(), database_ops.begin(), database_ops.end());
             const String metadata_zk_path = fs::path(txn->getDatabaseZooKeeperPath()) / "metadata" / escapeForFileName(table_id.table_name);
             auto ast = DatabaseCatalog::instance().getDatabase(table_id.database_name)->getCreateTableQuery(table_id.table_name, query_context);
             applyMetadataChangesToCreateQuery(ast, future_metadata, query_context);
-            ops.emplace_back(zkutil::makeSetRequest(metadata_zk_path, getObjectDefinitionFromCreateQuery(ast), -1));
+            definition.emplace_back(zkutil::makeSetRequest(metadata_zk_path, getObjectDefinitionFromCreateQuery(ast), -1));
         }
 
         Coordination::Responses results;
         Coordination::Error rc;
-        try
+        if (database_ddl)
         {
+            const auto res = commitWithDatabaseDDL(*this, "ALTER", *database_ddl, zookeeper, ops, definition, results);
+            if (!res)
+                continue;   /// The locks go with their holder.
+            rc = *res;
+        }
+        else try
+        {
+            ops.insert(ops.end(), definition.begin(), definition.end());
             rc = zookeeper->tryMulti(ops, results, /*check_session_valid=*/ true);
         }
         catch (const Coordination::Exception & e)
@@ -642,11 +836,8 @@ void StorageSharedMergeTree::alter(const AlterCommands & commands, ContextPtr qu
 
         if (rc == Coordination::Error::ZOK)
         {
-            if (have_mutation)
-            {
-                const String & created = dynamic_cast<const Coordination::CreateResponse &>(*results[mutation_path_idx]).path_created;
-                mutation_znode = created.substr(created.find_last_of('/') + 1);
-            }
+            if (have_mutation && !results.empty())
+                mutation_znode = createdEntryName(results[mutation_path_idx]);
             break;
         }
         if (rc == Coordination::Error::ZBADVERSION)
@@ -658,7 +849,7 @@ void StorageSharedMergeTree::alter(const AlterCommands & commands, ContextPtr qu
                     " Probably too many alters executing concurrently (highly not recommended). You can retry this error");
             continue;   /// The version of `mutations` changed: again.
         }
-        if (Coordination::isHardwareError(rc))
+        if (!database_ddl && Coordination::isHardwareError(rc))
         {
             /// The outcome is unknown (design 5.7): with a mutation, its operation id decides; a pure structure change is
             /// committed if `metadata` is now at the next version with exactly what was written, not committed if the version
@@ -685,25 +876,39 @@ void StorageSharedMergeTree::alter(const AlterCommands & commands, ContextPtr qu
         throw Coordination::Exception::fromMessage(rc, "Alter cannot be assigned because of Zookeeper error");
     }
 
-    /// As R:7208: the alter lock goes before waiting, or the local application (lockForAlter) would wait for this query.
-    table_lock_holder.unlock();
-    LOG_DEBUG(log, "Updated shared metadata nodes in Keeper (version {}). Waiting for replicas to apply changes.", new_metadata_version);
-    parts_updater.trigger();
-
-    const UInt64 alter_sync = query_settings[Setting::alter_sync];
-    auto zookeeper = getZooKeeper();
-    if (alter_sync >= 1)
-        mutations.waitForMetadataVersion(zookeeper, new_metadata_version, query_context);
-    /// The structure wait runs also when a data change follows (agy M2.2): the replicas must apply the structure even when the
-    /// data change has nothing to rewrite (an empty table, or no matching part).
-    if (alter_sync >= 2)
-        waitForReplicasMetadataVersion(new_metadata_version, /*only_active=*/ alter_sync == 3, query_context);
-    if (mutation_znode)
+    auto update_state = [&]
     {
-        merge_selecting_task.trigger();
-        merge_worker.triggerFast();   /// Way B too (stateless fix plan section 22).
+        /// As R:7208: the alter lock goes before waiting, or the local application (lockForAlter) would wait for this query.
+        table_lock_holder.unlock();
+        LOG_DEBUG(log, "Updated shared metadata nodes in Keeper (version {}). Waiting for replicas to apply changes.", new_metadata_version);
+        parts_updater.trigger();
+    };
+    auto wait_until_visible = [&]
+    {
+        const UInt64 alter_sync = query_settings[Setting::alter_sync];
+        auto zookeeper = getZooKeeper();
         if (alter_sync >= 1)
-            mutations.waitForMutation(zookeeper, *mutation_znode, alter_sync, query_context);
+            mutations.waitForMetadataVersion(zookeeper, new_metadata_version, query_context);
+        /// The structure wait runs also when a data change follows (agy M2.2): the replicas must apply the structure even when the
+        /// data change has nothing to rewrite (an empty table, or no matching part).
+        if (alter_sync >= 2)
+            waitForReplicasMetadataVersion(new_metadata_version, /*only_active=*/ alter_sync == 3, query_context);
+        if (!mutation_operation_id.empty())
+        {
+            merge_selecting_task.trigger();
+            merge_worker.triggerFast();   /// Way B too (stateless fix plan section 22).
+            if (alter_sync >= 1 && !mutation_znode)
+                mutation_znode = findCommittedEntry(mutation_operation_id, max_sequence);
+            if (alter_sync >= 1 && mutation_znode)
+                mutations.waitForMutation(zookeeper, *mutation_znode, alter_sync, query_context);
+        }
+    };
+    if (database_ddl)
+        finishCommitted("ALTER", query_context, /*database_ddl_committed=*/ true, /*is_restore=*/ false, update_state, wait_until_visible);
+    else
+    {
+        update_state();
+        wait_until_visible();
     }
 }
 

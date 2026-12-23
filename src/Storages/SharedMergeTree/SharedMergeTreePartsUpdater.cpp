@@ -116,35 +116,6 @@ void sleepInterruptibly(UInt64 milliseconds, const std::function<void()> & check
     }
 }
 
-/// Whether a failed load may succeed when it is repeated. A file that is not there is not a proof of a damaged part: the part was
-/// removed after the view was read, or the object storage does not show a new object yet. Such an error can also mean a part
-/// that is really damaged, so the number of the attempts is limited everywhere.
-bool isRetryableLoadError(std::exception_ptr error)
-{
-    if (isRetryableException(error))
-        return true;
-    try
-    {
-        std::rethrow_exception(error);
-    }
-#if USE_AWS_S3
-    catch (const S3Exception & e)
-    {
-        return e.getS3ErrorCode() == Aws::S3::S3Errors::NO_SUCH_KEY;
-    }
-#endif
-    catch (const Exception & e)
-    {
-        return e.code() == ErrorCodes::FILE_DOESNT_EXIST
-            || e.code() == ErrorCodes::DIRECTORY_DOESNT_EXIST
-            || e.code() == ErrorCodes::NO_FILE_IN_DATA_PART;
-    }
-    catch (...)
-    {
-        return false;
-    }
-}
-
 /// Reads the records of the partitions together: the stats before with the names, the records, the stats after. A partition is
 /// taken only if its stat did not change meanwhile (design 5.4, first stage, item 3); each is decided on its own.
 std::vector<std::optional<VirtualParts::Partition>> readPartitions(
@@ -207,6 +178,35 @@ std::vector<std::optional<VirtualParts::Partition>> readPartitions(
     return result;
 }
 
+}
+
+/// Whether a failed load may succeed when it is repeated. A file that is not there is not a proof of a damaged part: the part was
+/// removed after the view was read, or the object storage does not show a new object yet. Such an error can also mean a part
+/// that is really damaged, so the number of the attempts is limited everywhere.
+bool isRetryableLoadError(std::exception_ptr error)
+{
+    if (isRetryableException(error))
+        return true;
+    try
+    {
+        std::rethrow_exception(error);
+    }
+#if USE_AWS_S3
+    catch (const S3Exception & e)
+    {
+        return e.getS3ErrorCode() == Aws::S3::S3Errors::NO_SUCH_KEY;
+    }
+#endif
+    catch (const Exception & e)
+    {
+        return e.code() == ErrorCodes::FILE_DOESNT_EXIST
+            || e.code() == ErrorCodes::DIRECTORY_DOESNT_EXIST
+            || e.code() == ErrorCodes::NO_FILE_IN_DATA_PART;
+    }
+    catch (...)
+    {
+        return false;
+    }
 }
 
 SharedMergeTreePartsUpdater::SharedMergeTreePartsUpdater(StorageSharedMergeTree & storage_)
@@ -389,7 +389,7 @@ bool SharedMergeTreePartsUpdater::isStopping() const
 }
 
 SharedMergeTreePartsUpdater::UpdateResult SharedMergeTreePartsUpdater::tryUpdate(
-    const zkutil::ZooKeeperPtr & zookeeper, const std::function<void()> & check_interrupted, bool startup)
+    const zkutil::ZooKeeperPtr & zookeeper, const std::function<void()> & check_interrupted, bool startup, const std::set<String> * filter)
 {
     bool complete = false;
     CatchUpPlan plan;
@@ -400,13 +400,14 @@ SharedMergeTreePartsUpdater::UpdateResult SharedMergeTreePartsUpdater::tryUpdate
         /// Before another round begins: the plan is of the whole round just read.
         plan = makePlan();
     }
-    auto result = catchUpLocally(plan, zookeeper, check_interrupted, startup);
-    result.complete = result.complete && complete;
+    auto result = catchUpLocally(plan, zookeeper, check_interrupted, startup, filter);
+    if (!filter)
+        result.complete = result.complete && complete;
     return result;
 }
 
 void SharedMergeTreePartsUpdater::updateUntil(const SyncPolicy & policy, const std::function<bool(const UpdateResult &)> & is_done,
-    const std::function<void()> & check_interrupted, bool startup)
+    const std::function<void()> & check_interrupted, bool startup, const std::set<String> * filter)
 {
     const auto check_here = makeCheckInterrupted();
     UInt64 backoff = 0;
@@ -431,7 +432,7 @@ void SharedMergeTreePartsUpdater::updateUntil(const SyncPolicy & policy, const s
         };
 
         check();
-        const auto result = tryUpdate(zookeeper, check, startup);
+        const auto result = tryUpdate(zookeeper, check, startup, filter);
         if (is_done(result))
         {
             check_session();
@@ -459,6 +460,86 @@ void SharedMergeTreePartsUpdater::updateUntil(const SyncPolicy & policy, const s
 void SharedMergeTreePartsUpdater::updateFromKeeper(bool startup)
 {
     updateUntil(getForcedPolicy(), [](const UpdateResult & result) { return result.complete; }, /*check_interrupted=*/ {}, startup);
+}
+
+void SharedMergeTreePartsUpdater::updateUntilApplied(int64_t view_zxid, const std::map<String, int64_t> & targets)
+{
+    if (areApplied(view_zxid, targets))
+        return;
+    std::set<String> filter;
+    for (const auto & [partition_id, _] : targets)
+        filter.insert(partition_id);
+    updateUntil(getForcedPolicy(), [&](const UpdateResult &) { return areApplied(view_zxid, targets); }, /*check_interrupted=*/ {},
+        /*startup=*/ false, &filter);
+}
+
+bool SharedMergeTreePartsUpdater::areApplied(int64_t view_zxid, const std::map<String, int64_t> & targets) const
+{
+    /// Between two switches (as makePlan): the view, the local parts and what is applied are of one moment.
+    std::lock_guard switch_lock(switch_mutex);
+    const auto view = virtual_parts.getStats();
+    for (const auto & [partition_id, _] : targets)
+        if (!view.partitions.contains(partition_id) && storage.hasActivePartsInPartition(partition_id))
+            return false;   /// Gone, but something of it is left here.
+    std::lock_guard lock(applied_mutex);
+    return isViewApplied(view, applied_partitions, view_zxid, targets);
+}
+
+bool SharedMergeTreePartsUpdater::isViewApplied(
+    const VirtualParts::Stats & view, const AppliedPartitions & applied_by_id, int64_t view_zxid, const std::map<String, int64_t> & targets)
+{
+    for (const auto & [partition_id, _] : targets)
+    {
+        if (view.incomplete.contains(partition_id))
+            return false;
+        /// Gone only if a listing made after the change did not have it (one that has it leaves it known or incomplete).
+        if (!view.partitions.contains(partition_id) && view.listing_zxid < view_zxid)
+            return false;
+    }
+
+    /// The patch partitions by their original partition: the ones known in the view, the ones applied here, and the ones that were
+    /// only listed (a new one whose records are not read yet is nowhere else).
+    std::map<String, std::set<String>> patches;
+    auto add_patch = [&](const String & partition_id)
+    {
+        if (isPatchPartitionId(partition_id))
+            patches[getOriginalPartitionIdOfPatch(partition_id)].insert(partition_id);
+    };
+    for (const auto & [partition_id, _] : view.partitions)
+        add_patch(partition_id);
+    for (const auto & partition_id : view.incomplete)
+        add_patch(partition_id);
+    for (const auto & [partition_id, _] : applied_by_id)
+        add_patch(partition_id);
+
+    for (const auto & [partition_id, target_zxid] : targets)
+    {
+        const auto known = view.partitions.find(partition_id);
+        const bool present = known != view.partitions.end();
+        const auto applied = applied_by_id.find(partition_id);
+        if (present != (applied != applied_by_id.end()))
+            return false;   /// Also a partition that was listed, but whose parts are not loaded yet.
+        /// The same instance as in the view: after FORGET and a new partition of the same name, what was applied of the old one says
+        /// nothing.
+        if (present && (applied->second.stat.czxid != known->second.czxid || applied->second.stat.mzxid < target_zxid))
+            return false;
+
+        const auto patch_ids = patches.find(partition_id);
+        if (patch_ids == patches.end())
+            continue;
+        for (const auto & patch_id : patch_ids->second)
+        {
+            const auto patch = view.partitions.find(patch_id);
+            const auto applied_patch = applied_by_id.find(patch_id);
+            if (view.incomplete.contains(patch_id) || patch == view.partitions.end() || applied_patch == applied_by_id.end()
+                || applied_patch->second.stat.czxid != patch->second.czxid)
+                return false;
+            const auto & boundary = applied_patch->second.boundary;
+            if (present ? (!boundary || boundary->czxid != known->second.czxid || boundary->mzxid < target_zxid) : boundary.has_value())
+                return false;   /// Not switched since its original partition changed.
+        }
+    }
+    return true;
 }
 
 bool SharedMergeTreePartsUpdater::updateVirtualParts(bool force_direct, zkutil::ZooKeeperPtr zookeeper)
@@ -802,17 +883,17 @@ bool SharedMergeTreePartsUpdater::waitForAppliedViewZxid(int64_t target_view_zxi
     return applied_view_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&]{ return applied_view_zxid >= target_view_zxid; });
 }
 
-void SharedMergeTreePartsUpdater::noteApplied(const String & partition_id, const VirtualParts::Partition * partition)
+void SharedMergeTreePartsUpdater::noteApplied(const CatchUpPlan::Partition & partition)
 {
     std::lock_guard lock(applied_mutex);
-    if (partition)
+    if (!partition.state)
     {
-        auto & applied = applied_partitions[partition_id];
-        if (!VirtualParts::isNewer(applied, partition->stat))
-            applied = partition->stat;
+        applied_partitions.erase(partition.partition_id);
+        return;
     }
-    else
-        applied_partitions.erase(partition_id);
+    auto & applied = applied_partitions[partition.partition_id];
+    applied.stat = partition.state->stat;
+    applied.boundary = partition.boundary_state ? std::optional(partition.boundary_state->stat) : std::nullopt;
 }
 
 SharedMergeTreePartsUpdater::AppliedState SharedMergeTreePartsUpdater::getAppliedState(const String & partition_id) const
@@ -827,7 +908,7 @@ SharedMergeTreePartsUpdater::AppliedState SharedMergeTreePartsUpdater::getApplie
     }
     std::lock_guard lock(applied_mutex);
     if (auto it = applied_partitions.find(partition_id); it != applied_partitions.end())
-        res.partition = it->second;
+        res.partition = it->second.stat;
     res.view_zxid = applied_view_zxid;
     return res;
 }
@@ -876,6 +957,12 @@ SharedMergeTreePartsUpdater::CatchUpPlan SharedMergeTreePartsUpdater::makePlan()
         partition_ids.insert(partition_id);
     for (const auto & [partition_id, _] : local_by_partition)
         partition_ids.insert(partition_id);
+    {
+        /// A partition that is gone and has no parts here either: only the note that it was applied is left to remove.
+        std::lock_guard lock(applied_mutex);
+        for (const auto & [partition_id, _] : applied_partitions)
+            partition_ids.insert(partition_id);
+    }
 
     for (const auto & partition_id : partition_ids)
     {
@@ -952,7 +1039,7 @@ SharedMergeTreePartsUpdater::CatchUpPlan SharedMergeTreePartsUpdater::makePlan()
         {
             std::lock_guard lock(applied_mutex);
             if (auto applied = applied_partitions.find(partition_id); applied != applied_partitions.end())
-                applied_czxid = applied->second.czxid;
+                applied_czxid = applied->second.stat.czxid;
         }
         std::set<MergeTreeData::DataPartPtr> stale_parts;
 
@@ -1011,26 +1098,28 @@ SharedMergeTreePartsUpdater::CatchUpPlan SharedMergeTreePartsUpdater::makePlan()
     return plan;
 }
 
-bool SharedMergeTreePartsUpdater::switchPartition(const CatchUpPlan::Partition & partition, MergeTreeData::MutableDataPartsVector & to_add)
+SharedMergeTreePartsUpdater::SwitchResult SharedMergeTreePartsUpdater::switchPartition(
+    const CatchUpPlan::Partition & partition, MergeTreeData::MutableDataPartsVector & to_add)
 {
     /// One switch at a time (the background and a synchronous update may try the same partition): the check and the switch
     /// together.
     std::lock_guard lock(switch_mutex);
     const VirtualParts::Partition * state = partition.state ? &*partition.state : nullptr;
-    if (to_add.empty() && partition.to_remove.empty() && partition.to_replace.empty())
-    {
-        noteApplied(partition.partition_id, state);
-        return false;
-    }
     /// The switch of the partition, at once (design 5.4, second stage, item 5), only if the known state of the partition is
     /// still exactly the one this switch was computed from: an old load never brings back a part (item 7).
-    /// So is the original partition of a patch partition: its drop ranges decide which patches are visible.
+    /// So is the original partition of a patch partition: its drop ranges decide which patches are visible. Also if there is nothing
+    /// to switch: an old plan must not mark the partition as applied.
     if (!virtual_parts.isSame(partition.partition_id, state)
         || (!partition.boundary_partition_id.empty()
             && !virtual_parts.isSame(partition.boundary_partition_id, partition.boundary_state ? &*partition.boundary_state : nullptr)))
     {
         LOG_DEBUG(log, "Partition {} changed during the load, its switch is postponed", partition.partition_id);
-        return false;
+        return SwitchResult::Postponed;
+    }
+    if (to_add.empty() && partition.to_remove.empty() && partition.to_replace.empty())
+    {
+        noteApplied(partition);
+        return SwitchResult::NothingToDo;
     }
     ProfileEvents::increment(ProfileEvents::SharedMergeTreeHandleOutdatedParts, partition.to_remove.size());
     {
@@ -1050,8 +1139,8 @@ bool SharedMergeTreePartsUpdater::switchPartition(const CatchUpPlan::Partition &
                 local_commits.erase(part->name);
         }
     }
-    noteApplied(partition.partition_id, state);
-    return true;
+    noteApplied(partition);
+    return SwitchResult::Switched;
 }
 
 bool SharedMergeTreePartsUpdater::finishCatchUp(const CatchUpPlan & plan, bool complete)
@@ -1430,12 +1519,13 @@ SharedMergeTreePartsUpdater::CatchUpResult SharedMergeTreePartsUpdater::schedule
             continue;
         }
         ProfileEventTimeIncrement<Microseconds> handle_elapsed(ProfileEvents::SharedMergeTreeHandleFetchPartsMicroseconds);
-        if (switchPartition(partition, to_add))
+        const auto switched = switchPartition(partition, to_add);
+        if (switched == SwitchResult::Switched)
         {
             result.switched = true;
             forgetLoaded(partition.to_load);
         }
-        else if (!to_add.empty() || !partition.to_remove.empty() || !partition.to_replace.empty())
+        else if (switched == SwitchResult::Postponed)
             complete = false;   /// Postponed (its partition changed): the loaded parts are kept for the next run.
     }
 
@@ -1447,12 +1537,13 @@ SharedMergeTreePartsUpdater::CatchUpResult SharedMergeTreePartsUpdater::schedule
 }
 
 SharedMergeTreePartsUpdater::UpdateResult SharedMergeTreePartsUpdater::catchUpLocally(
-    const CatchUpPlan & plan, const zkutil::ZooKeeperPtr & zookeeper, const std::function<void()> & check_interrupted, bool startup)
+    const CatchUpPlan & plan, const zkutil::ZooKeeperPtr & zookeeper, const std::function<void()> & check_interrupted, bool startup,
+    const std::set<String> * filter)
 {
     /// Synchronous (activation, SYSTEM SYNC REPLICA): a complete view is needed before going on (design 5.11). The parts are
     /// shared with the background: a part loaded by it is taken, a part it is loading is waited for, the others are loaded
     /// here (with the same registration, so the background does not load them too).
-    bool complete = plan.complete;
+    bool complete = filter || plan.complete;
     UpdateResult result;
     /// Set while the check runs: what it throws is not an error of a load.
     bool interrupted = false;
@@ -1465,6 +1556,8 @@ SharedMergeTreePartsUpdater::UpdateResult SharedMergeTreePartsUpdater::catchUpLo
 
     for (const auto & partition : plan.partitions)
     {
+        if (filter && !filter->contains(partition.partition_id) && !filter->contains(partition.boundary_partition_id))
+            continue;
         MergeTreeData::MutableDataPartsVector to_add;
         bool stale = false;
         try
@@ -1546,10 +1639,19 @@ SharedMergeTreePartsUpdater::UpdateResult SharedMergeTreePartsUpdater::catchUpLo
             complete = false;
             continue;
         }
-        if (switchPartition(partition, to_add))
+        const auto switched = switchPartition(partition, to_add);
+        if (switched == SwitchResult::Switched)
             forgetLoaded(partition.to_load);
-        else if (!to_add.empty() || !partition.to_remove.empty() || !partition.to_replace.empty())
+        else if (switched == SwitchResult::Postponed)
             complete = false;
+    }
+    if (filter)
+    {
+        /// Nothing of the whole table: not what is applied up to a zxid, the end of a restoring, or what the other partitions still
+        /// need (loaded parts, failures, local commits). The next round of the background does it.
+        applied_view_cv.notify_all();
+        result.complete = complete;
+        return result;
     }
     /// The whole view must be applied, up to its zxid.
     result.complete = finishCatchUp(plan, complete);

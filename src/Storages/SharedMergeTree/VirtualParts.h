@@ -75,6 +75,14 @@ public:
     };
     Snapshot get() const;
     std::optional<Partition> get(const String & partition_id) const;
+    /// The same state without the records.
+    struct Stats
+    {
+        std::map<String, Coordination::Stat> partitions;
+        std::set<String> incomplete;
+        int64_t listing_zxid = 0;
+    };
+    Stats getStats() const;
     /// Whether the known state of the partition is exactly the one in `partition` (the same stat).
     bool isSame(const String & partition_id, const Partition * partition) const;
     struct KnownRecord

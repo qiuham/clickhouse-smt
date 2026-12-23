@@ -27,6 +27,9 @@ class StorageSharedMergeTree;
 class BackgroundJobsAssignee;
 class QueryStatus;
 
+/// Whether a failed load of a part may succeed when it is repeated. True also for ABORTED: an interruption is told apart before it.
+bool isRetryableLoadError(std::exception_ptr error);
+
 /** Keeps the local parts of a SharedMergeTree replica up to the shared set of parts in Keeper, in two stages (design 5.4):
   *
   * 1. Update the virtual parts: read `{table}/parts`, the stat of every partition, and the records of the partitions whose
@@ -83,11 +86,29 @@ public:
     /// error of the first stage, a load that cannot succeed when repeated, a cancelled query, a shutdown, a lost session. Throws
     /// when the retries are over: the error of the last attempt, or UNFINISHED. `check_interrupted` is called in addition to
     /// the checks made here, it may be empty.
+    /// `filter`: only these partitions (and the patches over them) are caught up, the others are left to the background. Then
+    /// `complete` is about them only, and nothing of the whole table is marked as applied.
     void updateUntil(const SyncPolicy & policy, const std::function<bool(const UpdateResult &)> & is_done,
-        const std::function<void()> & check_interrupted, bool startup = false);
+        const std::function<void()> & check_interrupted, bool startup = false, const std::set<String> * filter = nullptr);
     /// updateUntil the whole view is applied (SYSTEM SYNC REPLICA, the activation of the replica, ...).
     /// `startup`: the first load of the parts (the setting `..._from_replicas_on_startup` is for it).
     void updateFromKeeper(bool startup = false);
+    /// updateUntil the partitions are applied as of `targets` (see areApplied): a command that changed only them.
+    void updateUntilApplied(int64_t view_zxid, const std::map<String, int64_t> & targets);
+    /// Whether this replica shows the partitions as of the targets, with the patches over them. A target is the mzxid of the node
+    /// of the partition; of a partition that is gone, `view_zxid`: the mzxid of `{table}/virtual_parts` read after the change.
+    bool areApplied(int64_t view_zxid, const std::map<String, int64_t> & targets) const;
+    struct AppliedPartition
+    {
+        Coordination::Stat stat;
+        /// Of a patch partition: the state of its original partition it was switched with (empty: that one was gone). The drop
+        /// ranges of the original partition decide which patches are visible, and do not change the node of the patch partition.
+        std::optional<Coordination::Stat> boundary;
+    };
+    using AppliedPartitions = std::map<String, AppliedPartition>;
+    /// The part of it that does not need the local parts.
+    static bool isViewApplied(const VirtualParts::Stats & view, const AppliedPartitions & applied, int64_t view_zxid,
+        const std::map<String, int64_t> & targets);
     /// Throws if the query is killed or its time is over, whatever `timeout_overflow_mode` is: an update that is not finished has
     /// no partial result ('break').
     static void checkQuery(QueryStatus & query);
@@ -186,16 +207,20 @@ private:
     };
     CatchUpPlan makePlan() const;
     /// `zookeeper`: the session of the table this attempt began with.
-    UpdateResult tryUpdate(const zkutil::ZooKeeperPtr & zookeeper, const std::function<void()> & check_interrupted, bool startup);
+    UpdateResult tryUpdate(const zkutil::ZooKeeperPtr & zookeeper, const std::function<void()> & check_interrupted, bool startup,
+        const std::set<String> * filter);
     UpdateResult catchUpLocally(
-        const CatchUpPlan & plan, const zkutil::ZooKeeperPtr & zookeeper, const std::function<void()> & check_interrupted, bool startup);
+        const CatchUpPlan & plan, const zkutil::ZooKeeperPtr & zookeeper, const std::function<void()> & check_interrupted, bool startup,
+        const std::set<String> * filter);
     /// The delays between the attempts to update the parts are settings of the table.
     SyncPolicy getForcedPolicy() const;
     /// Throws if the table shuts down or the query of this thread is cancelled.
     std::function<void()> makeCheckInterrupted() const;
     /// The table stops or its session is lost: a load that fails now says nothing about the part.
     bool isStopping() const;
-    bool switchPartition(const CatchUpPlan::Partition & partition, MergeTreeData::MutableDataPartsVector & to_add);
+    /// Postponed: the partition changed since the plan was made, another plan decides it.
+    enum class SwitchResult : uint8_t { Switched, NothingToDo, Postponed };
+    SwitchResult switchPartition(const CatchUpPlan::Partition & partition, MergeTreeData::MutableDataPartsVector & to_add);
     /// Returns whether the whole view of the plan is applied now.
     bool finishCatchUp(const CatchUpPlan & plan, bool complete);
     MergeTreeData::MutableDataPartPtr loadPart(
@@ -222,7 +247,8 @@ private:
     void clearLoaded();
 
     static bool isLocalCommitProtected(const LocalCommit & commit, const VirtualParts::Snapshot & snapshot);
-    void noteApplied(const String & partition_id, const VirtualParts::Partition * partition);
+    /// Under switch_mutex, and the plan is of the known state.
+    void noteApplied(const CatchUpPlan::Partition & partition);
 
     StorageSharedMergeTree & storage;
     const String log_name;
@@ -281,7 +307,7 @@ private:
     BackgroundSchedulePoolTaskHolder load_retry_task;
 
     mutable std::mutex applied_mutex;
-    std::map<String, Coordination::Stat> applied_partitions;
+    AppliedPartitions applied_partitions;
     int64_t applied_view_zxid = 0;
     /// Signalled when a complete view was applied (finishCatchUp advances applied_view_zxid): the remote wait endpoint and
     /// WAIT LOADING PARTS wait on it (design 5.7, 7.1).

@@ -37,6 +37,7 @@ public:
     void onFinish() override;
 
 private:
+    void commit(const std::shared_ptr<DatabaseDDLOperations> & database_ddl);
     /// Drops the parts that were not published and removes their objects.
     void undoParts();
 

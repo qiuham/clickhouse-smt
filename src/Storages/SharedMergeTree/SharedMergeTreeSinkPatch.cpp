@@ -1,10 +1,12 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeSinkPatch.h>
 
+#include <Storages/SharedMergeTree/DatabaseDDLOperations.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <Storages/MergeTree/PatchParts/PatchPartIndex.h>
 #include <Storages/MergeTree/PatchParts/PatchPartsUtils.h>
 #include <Storages/MergeTree/MergeTreeCommittingBlock.h>
+#include <Storages/MergeTree/checkDataPart.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/PartLog.h>
 #include <Core/Settings.h>
@@ -37,6 +39,7 @@ namespace ErrorCodes
 {
     extern const int ABORTED;
     extern const int LOGICAL_ERROR;
+    extern const int NO_SUCH_DATA_PART;
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
 
@@ -44,6 +47,7 @@ namespace FailPoints
 {
     extern const char smt_commit_write_zk_fail_before_op[];
     extern const char smt_commit_write_zk_fail_after_op[];
+    extern const char smt_commit_tweaks_gate_open[];
     extern const char smt_add_part_sleep_after_add_before_commit[];
 }
 
@@ -133,9 +137,27 @@ void SharedMergeTreeSinkPatch::consume(Chunk & chunk)
 void SharedMergeTreeSinkPatch::onFinish()
 {
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSinkPatch::onFinish");
+    /// Not of the holder: it is moved into the next sink if the update is computed again.
+    const auto database_ddl = holder.database_ddl;
+    try
+    {
+        commit(database_ddl);
+    }
+    catch (...)
+    {
+        StorageSharedMergeTree::leaveDatabaseTask(context, database_ddl && database_ddl->isCommitted());
+    }
+}
+
+void SharedMergeTreeSinkPatch::commit(const std::shared_ptr<DatabaseDDLOperations> & database_ddl)
+{
     /// Zero rows: only the block number locks are released (by the holder), no patch part and no directory is published.
     if (parts_to_commit.empty())
+    {
+        if (database_ddl)
+            storage.commitDatabaseDDLAlone(*database_ddl);
         return;
+    }
 
     /// One Keeper multi publishes the files of all the patch parts (one disk transaction) together with their records and
     /// removes all the block number locks (design 5.9), as the commit of an insert does with one part.
@@ -187,6 +209,37 @@ void SharedMergeTreeSinkPatch::onFinish()
         published.push_back(p);
     }
 
+    /// All the block number locks of the update as the instances they were created as. After an unknown outcome they are not removed
+    /// by path alone: the multi may have removed them, and after a FORGET a new lock can have the same path.
+    std::vector<StorageSharedMergeTree::LockToRelease> locks;
+    {
+        Strings paths;
+        if (holder.single)
+            paths.push_back(holder.single->getPath());
+        else if (holder.all)
+            for (const auto & lock : holder.all->getLocks())
+                paths.push_back(lock.path);
+        for (const auto & patch_lock : patch_locks)
+            paths.push_back(patch_lock.getPath());
+        const int64_t session_id = holder.zookeeper->getClientID();
+        auto stats = holder.zookeeper->exists(paths);
+        locks.reserve(paths.size());
+        for (size_t i = 0; i < paths.size(); ++i)
+        {
+            if (stats[i].error != Coordination::Error::ZOK && stats[i].error != Coordination::Error::ZNONODE)
+                throw zkutil::KeeperException::fromPath(stats[i].error, paths[i]);
+            if (stats[i].error == Coordination::Error::ZNONODE || stats[i].stat.ephemeralOwner != session_id)
+                throw Exception(ErrorCodes::ABORTED, "The block number lock {} of the lightweight update is gone (the session was lost)", paths[i]);
+            locks.push_back({paths[i], stats[i].stat.czxid, stats[i].stat.ephemeralOwner});
+        }
+    }
+    auto assume_unlocked = [&]
+    {
+        storage.markUpdateBlockNumbersUnlocked(holder);
+        for (auto & patch_lock : patch_locks)
+            patch_lock.assumeUnlocked();
+    };
+
     /// 2. The requests of the table in the multi: the patch records, the notifications, the removal of all the block number
     /// locks (Op::Update of the original partitions and the patch partitions), the checks of the versions read for the calculation
     /// (alter_partition_version and this replica's structure version), and the memo id of this publish, design 5.9.
@@ -222,6 +275,7 @@ void SharedMergeTreeSinkPatch::onFinish()
             return false;
         undoParts();
         ++holder.version_retries;
+        LOG_INFO(log, "The lightweight update is computed again (time {}), nothing of it was published", holder.version_retries);
         holder.single.reset();
         holder.all.reset();
         patch_locks.clear();
@@ -307,6 +361,8 @@ void SharedMergeTreeSinkPatch::onFinish()
         ops.emplace_back(zkutil::makeSetRequest(table_path / "virtual_parts", "", -1));
         for (auto & patch_lock : patch_locks)
             patch_lock.getUnlockOp(ops);
+        if (database_ddl)
+            database_ddl->addTo(ops);
         memo_check_idx = ops.size();
         memo.addRequests(ops, published.front().part->temp_part->part->name);
         return ops;
@@ -314,14 +370,14 @@ void SharedMergeTreeSinkPatch::onFinish()
 
     /// The instance (czxid) of a patch partition for the local-commit protection: a partition created by this very multi did
     /// not exist in step 1 (czxid 0), so its czxid is read again now that the directory exists (agy M7).
-    auto patch_partition_czxid = [&](Published & p, const zkutil::ZooKeeperPtr & keeper)
+    auto patch_partition_czxid = [&](Published & p)
     {
         if (p.patch_partition_czxid == 0)
         {
             try
             {
                 Coordination::Stat stat;
-                keeper->exists(table_path / "parts" / p.part->patch_partition_id, &stat);
+                storage.getZooKeeper()->exists(table_path / "parts" / p.part->patch_partition_id, &stat);
                 p.patch_partition_czxid = stat.czxid;
             }
             catch (...)
@@ -333,49 +389,72 @@ void SharedMergeTreeSinkPatch::onFinish()
         return p.patch_partition_czxid;
     };
 
-    auto finish_committed = [&](const zkutil::ZooKeeperPtr & keeper)
+    auto finish_committed = [&]
     {
-        /// Unlock first: a failure to load a patch into the local set must not leave the locks held or the commit reported as
-        /// failed (agy M7).
-        storage.markUpdateBlockNumbersUnlocked(holder);
-        for (auto & patch_lock : patch_locks)
-            patch_lock.assumeUnlocked();
-        for (auto & p : published)
+        /// The multi has committed: the locks are gone. Release this object's responsibility before anything that can throw,
+        /// so a later allocation failure cannot delete by path a lock that now belongs to another operation.
+        assume_unlocked();
+        if (database_ddl)
+            database_ddl->setCommitted();
+        /// From here on an error says that the update is committed: a repeated UPDATE is applied twice.
+        storage.finishCommitted("The lightweight update", context, database_ddl != nullptr, /*is_restore=*/ false, [&]
         {
-            auto & part = p.part->temp_part->part;
-            part->is_temp = false;
+            /// The files are of the shared tree now, and all the parts are known to be ours before anything else can fail.
+            for (auto & p : published)
+                p.part->temp_part->part->is_temp = false;
             /// The real instance (czxid) of the patch partition, not 0: the local commit protection must not treat the commit
             /// as one into an older instance (agy M3.3, M7).
-            storage.parts_updater.noteLocalCommit(part->name, p.part->patch_partition_id, patch_partition_czxid(p, keeper));
-            /// PartLog (agy S3), as ReplicatedMergeTreeSinkPatch.
-            PartLog::addNewPart(storage.getContext(),
-                PartLog::PartLogEntry(part, p.part->watch.elapsedNanoseconds()), {}, ExecutionStatus(0));
-            storage.incrementInsertedPartsProfileEvent(part->getType());
-        }
-        /// Read your writes (design 5.3): "immediately visible in SELECT queries" on this replica, as SharedMergeTreeSink. All
-        /// the patches of the update, or an error that says the update is committed: a repeated UPDATE is applied twice.
-        try
-        {
-            bool all_loaded = true;
             for (auto & p : published)
-                all_loaded &= storage.loadSharedPartFromKeeper(p.part->temp_part->part->name);
-            /// A patch is merged or removed already: a full view shows what replaced it.
-            if (!all_loaded)
-                storage.parts_updater.updateFromKeeper();
-        }
-        catch (Exception & e)
-        {
+                storage.parts_updater.noteLocalCommit(p.part->temp_part->part->name, p.part->patch_partition_id, patch_partition_czxid(p));
             storage.parts_updater.trigger();
-            e.addMessage("The lightweight update is committed (do not repeat it), but its patch parts were not loaded on this replica");
-            throw;
-        }
-        storage.parts_updater.trigger();
-        storage.merge_selecting_task.trigger();
+            storage.merge_selecting_task.trigger();
+            for (auto & p : published)
+            {
+                auto & part = p.part->temp_part->part;
+                /// PartLog (agy S3), as ReplicatedMergeTreeSinkPatch.
+                PartLog::addNewPart(storage.getContext(),
+                    PartLog::PartLogEntry(part, p.part->watch.elapsedNanoseconds()), {}, ExecutionStatus(0));
+                storage.incrementInsertedPartsProfileEvent(part->getType());
+            }
+        }, [&]
+        {
+            /// Read your writes (design 5.3): "immediately visible in SELECT queries" on this replica, as SharedMergeTreeSink.
+            try
+            {
+                bool all_loaded = true;
+                for (auto & p : published)
+                    all_loaded &= storage.loadSharedPartFromKeeper(p.part->temp_part->part->name);
+                if (all_loaded)
+                    return;
+            }
+            catch (...)
+            {
+                /// Repeated below only if that can help, with the same rule as the updates of the parts. A part that is in Keeper but
+                /// not active here (NO_SUCH_DATA_PART) was replaced meanwhile. A cancelled query and a damaged part are errors.
+                const auto error = std::current_exception();
+                if (isQueryCancellation(error)
+                    || (!isRetryableLoadError(error) && getCurrentExceptionCode() != ErrorCodes::NO_SUCH_DATA_PART))
+                    throw;
+                tryLogCurrentException(log, "Cannot load the patch parts of a committed lightweight update, updating the view");
+            }
+            /// A patch is merged or removed already, or was not loaded: a view of its partitions shows it, or what replaced it.
+            std::set<String> partition_ids;
+            for (const auto & p : published)
+            {
+                partition_ids.insert(p.part->patch_partition_id);
+                partition_ids.insert(p.part->original_partition_id);
+            }
+            const auto targets = storage.readPartitionTargets(partition_ids);
+            storage.parts_updater.updateUntilApplied(targets.view_zxid, targets.partitions);
+        });
     };
 
     fiu_do_on(FailPoints::smt_commit_write_zk_fail_before_op, { zookeeper->forceFailureBeforeOperation(); });
     fiu_do_on(FailPoints::smt_commit_write_zk_fail_after_op, { zookeeper->forceFailureAfterOperation(); });
 
+    /// The arguments of the session that actually sends the multi: copied before the send (copying may allocate, and after
+    /// the send an exception here would skip the handling of an unknown result).
+    const auto sender = holder.zookeeper->getArgs();
     Coordination::Requests ops;
     MetaInKeeperCommitOutcome outcome;
     size_t directory_retries = 0;
@@ -386,6 +465,8 @@ void SharedMergeTreeSinkPatch::onFinish()
     {
         ops = build_ops();
         failed_idx.reset();
+        /// All the checks are done and the requests are made, the multi is not sent yet.
+        FailPointInjection::pauseFailPoint(FailPoints::smt_commit_tweaks_gate_open);
         /// The disk transaction is out of the hands of undoParts() while the multi may have been applied.
         auto transaction = std::exchange(disk_transaction, nullptr);
         try
@@ -404,7 +485,7 @@ void SharedMergeTreeSinkPatch::onFinish()
         }
         const auto code = outcome.code;
         if (code == Coordination::Error::ZOK)
-            return finish_committed(holder.zookeeper);
+            return finish_committed();
 
         /// Refused as in SharedMergeTreeSink: a user error in the responses of the server, or ZBADARGUMENTS (refused before it
         /// was sent, for example bigger than `max_request_size`).
@@ -412,24 +493,30 @@ void SharedMergeTreeSinkPatch::onFinish()
         {
             /// Unknown outcome (design 5.9): the fence, then the memo id decides. Not the patch records: a published patch may
             /// be merged and moved to `outdated_parts` before it is looked for here.
-            std::optional<bool> committed;
-            zkutil::ZooKeeperPtr fenced;
-            try
+            const auto decided = decideByMemo(storage, memo, database_ddl.get(), sender);
+            if (decided == CommitOutcome::Committed)
+                return finish_committed();
+            if (decided == CommitOutcome::Unknown)
             {
-                fenced = storage.getZooKeeperAfterFence();
-                committed = memo.isCommitted(fenced);
-            }
-            catch (...)
-            {
+                if (database_ddl)
+                    database_ddl->setUnknown();
+                assume_unlocked();
+                for (const auto & lock : locks)
+                {
+                    /// A failure to register a lock for release is logged separately: it must not hide the unknown outcome.
+                    try
+                    {
+                        storage.releaseBlockNumberLock(lock.path, lock.czxid, lock.owner);
+                    }
+                    catch (...)
+                    {
+                        tryLogCurrentException(log, "Cannot release the block number lock " + lock.path + " of the lightweight update");
+                    }
+                }
                 throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
-                    "Cannot determine whether the lightweight update was committed (memo id {}): {}", memo.id, getCurrentExceptionMessage(false));
+                    "Cannot determine whether the lightweight update was committed (Keeper error {}): memo id {} in bucket {}, the reason is "
+                    "in the server log", code, memo.id, memo.bucket_path);
             }
-            if (!committed)
-                throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
-                    "Cannot determine whether the lightweight update was committed: memo id {} is not in bucket {}, and the bucket is not "
-                    "the instance seen before the commit", memo.id, memo.bucket_path);
-            if (*committed)
-                return finish_committed(fenced);
             disk_transaction = std::move(transaction);
             throw zkutil::KeeperException::fromPath(code, table_path / "parts");
         }
@@ -444,6 +531,10 @@ void SharedMergeTreeSinkPatch::onFinish()
         if (failed_request < outcome.first_additional_request_idx)
             break;
         failed_idx = failed_request - outcome.first_additional_request_idx;
+        LOG_INFO(log, "The multi of the lightweight update was refused by request {}: {}, {}", *failed_idx, ops[*failed_idx]->getPath(), code);
+        /// First: the requests of the database have the same error codes as the conflicts of the table.
+        if (database_ddl && database_ddl->contains(*failed_idx))
+            database_ddl->throwRefused("The lightweight update", code);
 
         if ((failed_idx == metadata_check_idx || failed_idx == history_check_idx) && code == Coordination::Error::ZBADVERSION)
         {

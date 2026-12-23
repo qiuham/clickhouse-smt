@@ -1,5 +1,6 @@
 #include <Storages/StorageSharedMergeTree.h>
 
+#include <Storages/SharedMergeTree/DatabaseDDLOperations.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSinkPatch.h>
 #include <Storages/MergeTree/MergeTreeCommittingBlock.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
@@ -158,6 +159,18 @@ void waitForCommittingOpsToFinish(
 
 QueryPipeline StorageSharedMergeTree::updateLightweight(const MutationCommands & commands, ContextPtr query_context)
 {
+    try
+    {
+        return updateLightweightInTask(commands, query_context);
+    }
+    catch (...)
+    {
+        leaveDatabaseTask(query_context, /*committed=*/ false);   /// The sink commits.
+    }
+}
+
+QueryPipeline StorageSharedMergeTree::updateLightweightInTask(const MutationCommands & commands, const ContextPtr & query_context)
+{
     /// As StorageReplicatedMergeTree::updateLightweight (R:8764-8800), with the shared Keeper publish of the patch parts
     /// (SharedMergeTreeSinkPatch).
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::updateLightweight");
@@ -168,6 +181,7 @@ QueryPipeline StorageSharedMergeTree::updateLightweight(const MutationCommands &
 
     LightweightUpdateHolder holder;
     holder.zookeeper = zookeeper;
+    holder.database_ddl = DatabaseDDLOperations::create(query_context, *this);
     holder.lock = getLockForLightweightUpdateInKeeper(commands, query_context, zookeeper, zookeeper_path);
     auto block_numbers = allocateUpdateBlockNumbers(commands, query_context, zookeeper);
     holder.block_numbers = block_numbers.block_numbers;

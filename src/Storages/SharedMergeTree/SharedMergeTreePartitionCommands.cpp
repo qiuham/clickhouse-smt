@@ -1,8 +1,11 @@
 #include <Storages/StorageSharedMergeTree.h>
 
+#include <Storages/SharedMergeTree/CommittedStatement.h>
+#include <Storages/SharedMergeTree/DatabaseDDLOperations.h>
 #include <Storages/SharedMergeTree/KeeperMultiRead.h>
 #include <Storages/SharedMergeTree/OutdatedPartsQuorumThread.h>
 #include <Storages/SharedMergeTree/ReduceBlockingPartsTask.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
 #include <Storages/MergeTree/ActiveDataPartSet.h>
 #include <Storages/MergeTree/EphemeralLockInZooKeeper.h>
 #include <Storages/MergeTree/MergeTreeCommittingBlock.h>
@@ -29,7 +32,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <exception>
 #include <functional>
+#include <set>
 
 
 /** The partition commands of SharedMergeTree (design 5.6, 5.12): drop ranges ("blocking parts") written by DROP/DETACH
@@ -45,6 +50,8 @@
   *   - otherwise the records it creates (its range, its new parts) in the same partition instances prove it applied;
   *   - otherwise the outcome is unknown: UNKNOWN_STATUS_OF_TRANSACTION, nothing is undone, nothing is redone with a new snapshot.
   *     None of its locks is ours then (it would have been decided "not applied"), so nothing of a live session is kept.
+  * A command that is a task of a Replicated database is committed together with the task (DatabaseDDLOperations); then, and for
+  * FORGET, which creates nothing, a memo id in the multi decides.
   */
 
 namespace ProfileEvents
@@ -59,8 +66,6 @@ namespace Setting
 {
     extern const SettingsSeconds lock_acquire_timeout;
     extern const SettingsBool allow_replace_partition_from_empty_source;
-    extern const SettingsBool shared_merge_tree_sync_parts_on_partition_operations;
-    extern const SettingsUInt64 alter_sync;
 }
 
 namespace FailPoints
@@ -198,6 +203,10 @@ struct OutcomeCheck
     std::vector<LockRef> locks;
     std::set<std::pair<String, int64_t>> instances;   /// `block_numbers/<p>` paths and their czxid.
     Strings proof_records;
+    /// Decides instead of all of these: one node per multi, created by it.
+    std::optional<SharedMergeTreePublishMemo> memo = {};
+    /// The task of a Replicated database in the same multi.
+    DatabaseDDLOperations * database_ddl = nullptr;
 
     void addInstance(const String & block_numbers_path, int64_t czxid, Coordination::Requests & ops)
     {
@@ -206,9 +215,7 @@ struct OutcomeCheck
     }
 };
 
-enum class Outcome : uint8_t { Committed, NotCommitted, Unknown };
-
-Outcome decideOutcome(const StorageSharedMergeTree & storage, const OutcomeCheck & check)
+CommitOutcome decideOutcome(const StorageSharedMergeTree & storage, const OutcomeCheck & check)
 {
     try
     {
@@ -218,31 +225,31 @@ Outcome decideOutcome(const StorageSharedMergeTree & storage, const OutcomeCheck
         {
             Coordination::Stat stat;
             if (zookeeper->exists(lock.path, &stat) && stat.czxid == lock.czxid && stat.ephemeralOwner == lock.owner)
-                return Outcome::NotCommitted;   /// The multi removes every lock of the command.
+                return CommitOutcome::NotCommitted;   /// The multi removes every lock of the command.
         }
         for (const auto & node : check.versioned)
         {
             Coordination::Stat stat;
             if (zookeeper->exists(node.path, &stat) && stat.czxid == node.czxid && stat.version == node.version)
-                return Outcome::NotCommitted;   /// The multi sets every one of them.
+                return CommitOutcome::NotCommitted;   /// The multi sets every one of them.
         }
         if (check.proof_records.empty())
-            return Outcome::Unknown;
+            return CommitOutcome::Unknown;
         for (const auto & [path, czxid] : check.instances)
         {
             Coordination::Stat stat;
             if (!zookeeper->exists(path, &stat) || stat.czxid != czxid)
-                return Outcome::Unknown;
+                return CommitOutcome::Unknown;
         }
         for (const auto & path : check.proof_records)
             if (!zookeeper->exists(path))
-                return Outcome::Unknown;
-        return Outcome::Committed;
+                return CommitOutcome::Unknown;
+        return CommitOutcome::Committed;
     }
     catch (...)
     {
         tryLogCurrentException(commandsLog(), "Cannot decide the outcome of a partition command");
-        return Outcome::Unknown;
+        return CommitOutcome::Unknown;
     }
 }
 
@@ -276,12 +283,26 @@ void abandonLocks(StorageSharedMergeTree & storage, const OutcomeCheck & check, 
         storage.releaseBlockNumberLock(lock.path, lock.czxid, lock.owner);
 }
 
+/// The last requests of a command: the task of the Replicated database it is, if it is one.
+void addDatabaseDDL(
+    const StorageSharedMergeTree & storage, const zkutil::ZooKeeperPtr & zookeeper, DatabaseDDLOperations * database_ddl, OutcomeCheck & check,
+    Coordination::Requests & ops)
+{
+    if (!database_ddl)
+        return;
+    database_ddl->addTo(ops);
+    check.database_ddl = database_ddl;
+    check.memo.emplace(makePublishMemo(storage, zookeeper));
+}
+
 /// Sends the multi of a command (with the disk transaction if there is one; that transaction checks the session itself) and
 /// decides a lost answer. Returns ZOK or the user error of the multi (nothing applied: the caller reads again).
 /// `failed_op`, if given, is set to the index in `ops` of the request that refused the multi (a user error), when it is known.
+/// Anything but a success or a refusal by a request of the multi is an unknown outcome: also an exception, or a user error without
+/// responses.
 Coordination::Error commitCommand(
     StorageSharedMergeTree & storage, const String & what, const MetadataTransactionPtr & transaction,
-    const Coordination::Requests & ops, const OutcomeCheck & check, const std::function<void()> & mark_unlocked,
+    const Coordination::Requests & ops, OutcomeCheck & check, const std::function<void()> & mark_unlocked,
     std::optional<size_t> * failed_op = nullptr)
 {
     for (size_t attempt = 0;; ++attempt)
@@ -290,56 +311,93 @@ Coordination::Error commitCommand(
         /// replaces it), so a resend uses the session after the fence (the main session of the server, re-initialized on a
         /// lost session). The staged state of the disk transaction was read once before the fence and is re-checked by the
         /// multi itself, so it stays valid for the resend.
-        auto keeper = withoutFaults(attempt == 0 ? storage.getZooKeeper() : storage.getZooKeeperAfterFence());
+        const auto session = attempt == 0 ? storage.getZooKeeper() : storage.getZooKeeperAfterFence();
+        const auto sender = session->getArgs();   /// Of this very send: its fence decides.
+        auto keeper = withoutFaults(session);
         /// The official fail points of a commit to the shared tree (the insert commit uses them the same way).
         fiu_do_on(FailPoints::smt_commit_write_zk_fail_before_op, { keeper->forceFailureBeforeOperation(); });
         fiu_do_on(FailPoints::smt_commit_write_zk_fail_after_op, { keeper->forceFailureAfterOperation(); });
 
-        Coordination::Error code;
+        Coordination::Requests requests = ops;
+        if (check.memo)
+            check.memo->addRequests(requests, what);
+
+        auto code = Coordination::Error::ZOPERATIONTIMEOUT;
+        Coordination::Responses responses;
+        size_t first_request = 0;
+        std::exception_ptr error;
         try
         {
             if (transaction)
             {
                 TransactionCommitOptionsVariant options = MetaInKeeperCommitOptions<ZooKeeperWithFaultInjection>{
-                    .need_rollback_blobs = false, .may_retry = true, .zookeeper = keeper.get(), .additional_requests = ops};
+                    .need_rollback_blobs = false, .may_retry = true, .zookeeper = keeper.get(), .additional_requests = requests};
                 auto outcome = getKeeperOutcome(transaction->tryCommit(options));
                 code = outcome.code;
-                if (failed_op && Coordination::isUserError(code) && !outcome.responses.empty())
-                {
-                    const size_t failed = zkutil::getFailedOpIndex(code, outcome.responses);
-                    if (failed >= outcome.first_additional_request_idx)
-                        *failed_op = failed - outcome.first_additional_request_idx;
-                }
+                responses = std::move(outcome.responses);
+                first_request = outcome.first_additional_request_idx;
             }
             else
-            {
-                Coordination::Responses responses;
-                code = keeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
-                if (failed_op && Coordination::isUserError(code) && !responses.empty())
-                    *failed_op = zkutil::getFailedOpIndex(code, responses);
-            }
+                code = keeper->tryMulti(requests, responses, /*check_session_valid=*/ true);
         }
-        catch (const Coordination::Exception & e)
+        catch (...)
         {
-            if (!Coordination::isHardwareError(e.code))
-                throw;
-            code = e.code;
+            /// Does not prove that nothing was sent.
+            const auto * keeper_error = current_exception_cast<const Coordination::Exception *>();
+            if (!keeper_error || !Coordination::isHardwareError(keeper_error->code))
+                error = std::current_exception();
+            tryLogCurrentException(commandsLog(), "Failed to commit " + what);
+            code = Coordination::Error::ZOPERATIONTIMEOUT;
+            responses.clear();
         }
 
-        if (!Coordination::isHardwareError(code))
+        if (code == Coordination::Error::ZOK)
+        {
+            if (check.database_ddl)
+                check.database_ddl->setCommitted();
             return code;
-
-        auto outcome = decideOutcome(storage, check);
-        LOG_INFO(commandsLog(), "{}: the answer was lost ({}), decided: {}", what, code,
-            outcome == Outcome::Committed ? "committed" : outcome == Outcome::NotCommitted ? "not committed" : "unknown");
-        if (outcome == Outcome::Committed)
-            return Coordination::Error::ZOK;
-        if (outcome == Outcome::Unknown)
+        }
+        if (code == Coordination::Error::ZBADARGUMENTS)
+            return code;   /// Refused before it was sent.
+        if (Coordination::isUserError(code) && !responses.empty())
         {
+            const size_t failed = zkutil::getFailedOpIndex(code, responses);
+            if (failed < first_request)
+                return code;   /// A request of the disk.
+            const size_t failed_request = failed - first_request;
+            /// Before any conflict of the table is looked for: the requests of the database have the same error codes.
+            if (check.database_ddl && check.database_ddl->contains(failed_request))
+                check.database_ddl->throwRefused(what, code);
+            if (check.memo && failed_request == ops.size() && attempt + 1 < MAX_RESENDS)
+            {
+                LOG_INFO(commandsLog(), "{}: memo bucket {} was closed, choosing a new one", what, check.memo->bucket_path);
+                check.memo.emplace(makePublishMemo(storage, session));
+                continue;
+            }
+            if (failed_op)
+                *failed_op = failed_request;
+            return code;
+        }
+
+        const auto outcome = check.memo ? decideByMemo(storage, *check.memo, check.database_ddl, sender) : decideOutcome(storage, check);
+        LOG_INFO(commandsLog(), "{}: the answer was lost ({}), decided: {}", what, code,
+            outcome == CommitOutcome::Committed ? "committed" : outcome == CommitOutcome::NotCommitted ? "not committed" : "unknown");
+        if (outcome == CommitOutcome::Committed)
+        {
+            if (check.database_ddl)
+                check.database_ddl->setCommitted();
+            return Coordination::Error::ZOK;
+        }
+        if (outcome == CommitOutcome::Unknown)
+        {
+            if (check.database_ddl)
+                check.database_ddl->setUnknown();
             abandonLocks(storage, check, mark_unlocked);
             throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
                 "The outcome of {} is unknown (Keeper error {}): it may have been applied; nothing is undone", what, code);
         }
+        if (error)
+            std::rethrow_exception(error);   /// Not a lost answer: it would fail again.
         if (attempt + 1 >= MAX_RESENDS)
         {
             abandonLocks(storage, check, mark_unlocked);
@@ -827,7 +885,7 @@ void clearHashesOfCommittedRanges(const StorageSharedMergeTree & storage, const 
 
 std::optional<PartitionCommandResultInfo> StorageSharedMergeTree::attachSharedPart(
     const String & what, const String & source_dir, const String & source_name, const String & partition_id,
-    const StorageMetadataPtr & metadata_snapshot)
+    const StorageMetadataPtr & metadata_snapshot, const ContextPtr & query_context)
 {
     /// Every publisher (ATTACH, RESTORE) needs an active replica: a readonly one reports TABLE_IS_READ_ONLY (as RMT).
     assertWritable(*this);
@@ -835,6 +893,8 @@ std::optional<PartitionCommandResultInfo> StorageSharedMergeTree::attachSharedPa
     auto metadata = getSharedDisk()->getMetadataStorage();
     const String shared_path = getSharedPathOnDisk();
     /// As ReplicatedMergeTreeSink::writeExistingPart: a merged part of a special engine is known to be collapsed.
+    const auto steps = getCommittedSteps(query_context);
+    const size_t step = steps->prepare(what);
     const UInt32 level = merging_params.mode != MergingParams::Ordinary && MergeTreePartInfo::fromPartName(source_name, format_version).level > 0 ? 1 : 0;
     for (size_t retry = 0; retry < MAX_RETRIES; ++retry)
     {
@@ -922,7 +982,9 @@ std::optional<PartitionCommandResultInfo> StorageSharedMergeTree::attachSharedPa
                 what, attach_metadata_version, ops[*failed_op]->getPath());
         if (code == Coordination::Error::ZOK)
         {
-            target.lock->assumeUnlocked();
+            steps->setCommitted(step);
+            finishCommitted(what, query_context, /*database_ddl_committed=*/ false, /*is_restore=*/ !query_context,
+                [&] { target.lock->assumeUnlocked(); }, {});
             return PartitionCommandResultInfo{
                 .command_type = what, .partition_id = partition_id, .part_name = target.name, .old_part_name = source_name};
         }
@@ -936,59 +998,60 @@ std::optional<PartitionCommandResultInfo> StorageSharedMergeTree::attachSharedPa
     throw Exception(ErrorCodes::ABORTED, "Cannot execute {}: another partition command is always in flight", what);
 }
 
-void StorageSharedMergeTree::syncPartsAfterPartitionCommand(bool cross_table_command, const String & partition_id, bool is_attach)
+void StorageSharedMergeTree::commitDatabaseDDLAlone(DatabaseDDLOperations & database_ddl)
 {
-    /// After a command is applied: this replica sees it at once (design 5.12). The cross-table commands (MOVE/REPLACE/ATTACH)
-    /// follow `shared_merge_tree_sync_parts_on_partition_operations`; the others follow `alter_sync` (design 5.7): 0 does not
-    /// sync even locally, 1 waits for this replica, 2/3 waits for this replica and then for the target replicas (agy M3.1). A
-    /// failure here does not make the applied command fail: the background update catches up.
-    ContextPtr query_context;
-    if (CurrentThread::isInitialized())
-        query_context = CurrentThread::get().tryGetQueryContext();
-    bool sync = true;
-    UInt64 alter_sync = 1;
-    if (cross_table_command)
-    {
-        if (query_context)
-            sync = query_context->getSettingsRef()[Setting::shared_merge_tree_sync_parts_on_partition_operations];
-    }
-    else if (query_context)
-    {
-        alter_sync = query_context->getSettingsRef()[Setting::alter_sync];
-        /// ATTACH is one of the commands of the setting ("after MOVE|REPLACE|ATTACH partition operations").
-        sync = alter_sync >= 1
-            || (is_attach && query_context->getSettingsRef()[Setting::shared_merge_tree_sync_parts_on_partition_operations]);
-    }
-    parts_updater.trigger();
-    background_operations_assignee.trigger();
-    /// A drop range written by the command is reduced as soon as possible, not after half a sleep period (design 5.6).
-    reduce_blocking_parts_task.trigger();
-    if (!sync)
+    if (database_ddl.isCommitted())
         return;
-    try
+    const String what = "The end of a statement without changes";
+    Coordination::Requests ops;
+    OutcomeCheck check;
+    addDatabaseDDL(*this, getZooKeeper(), &database_ddl, check, ops);
+    const auto code = commitCommand(*this, what, nullptr, ops, check, {});
+    if (code != Coordination::Error::ZOK)
+        throw zkutil::KeeperException::fromMessage(code, what + " was not committed");
+}
+
+void StorageSharedMergeTree::checkAlterPartitionIsPossible(
+    const PartitionCommands & commands, const StorageMetadataPtr & metadata_snapshot, const Settings & settings, ContextPtr local_context) const
+{
+    MergeTreeData::checkAlterPartitionIsPossible(commands, metadata_snapshot, settings, local_context);
+    if (!local_context->getZooKeeperMetadataTransaction())
+        return;
+
+    /// Committed with the task of the database by one multi. Then the task is finished: another command of the statement, also one
+    /// that publishes nothing (FREEZE), would not be executed any more if it failed.
+    bool publishes = false;
+    bool once = true;
+    for (const auto & command : commands)
     {
-        parts_updater.updateFromKeeper();
-    }
-    catch (...)
-    {
-        tryLogCurrentException(log, "The command is applied; the parts of this replica catch up in the background");
-    }
-    if (!cross_table_command && query_context && alter_sync >= 2)
-    {
-        /// The shared state is already proven (the command committed); read the targets and wait for the target replicas.
-        /// UNFINISHED (an inactive replica) or a cancellation must reach the caller (agy M2), not be swallowed here.
-        auto zookeeper = getZooKeeper();
-        Coordination::Stat virtual_parts_stat;
-        zookeeper->get(fs::path(zookeeper_path) / "virtual_parts", &virtual_parts_stat);
-        std::map<String, int64_t> targets;
-        if (!partition_id.empty())
+        switch (command.type)
         {
-            Coordination::Stat stat;
-            if (zookeeper->exists(fs::path(zookeeper_path) / "parts" / partition_id, &stat))
-                targets[partition_id] = stat.mzxid;
+            case PartitionCommand::FREEZE_PARTITION:
+            case PartitionCommand::FREEZE_ALL_PARTITIONS:
+            case PartitionCommand::UNFREEZE_PARTITION:
+            case PartitionCommand::UNFREEZE_ALL_PARTITIONS:
+                break;
+            case PartitionCommand::MOVE_PARTITION:
+                publishes |= command.move_destination_type == PartitionCommand::MoveDestinationType::TABLE;
+                break;
+            case PartitionCommand::REPLACE_PARTITION:   /// Also ATTACH PARTITION ... FROM.
+                publishes = true;
+                once &= !isPartitionAll(command.partition);
+                break;
+            case PartitionCommand::FORGET_PARTITION:
+                publishes = true;
+                break;
+            default:
+                /// DROP, DETACH and ATTACH are not tasks of a database (DatabaseReplicated::shouldReplicateQuery) unless they are
+                /// mixed with other commands. Many of them publish several times, none is committed with a task.
+                publishes = true;
+                once = false;
         }
-        waitForReplicasToSeeParts(targets, virtual_parts_stat.mzxid, alter_sync, query_context);
     }
+    if (publishes && (!once || commands.size() > 1))
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+            "A partition command of a SharedMergeTree table in a Replicated database with several shards must be the only command of "
+            "its ALTER and be about one partition: it is committed together with the task of the database. Split the statement");
 }
 
 void StorageSharedMergeTree::dropPartition(const ASTPtr & partition, bool detach, ContextPtr query_context)
@@ -996,17 +1059,22 @@ void StorageSharedMergeTree::dropPartition(const ASTPtr & partition, bool detach
     /// A readonly replica is refused before allPartitions() (which would throw NO_ZOOKEEPER on a table without Keeper, and
     /// silently succeed as nothing-to-do on a table with zero partitions).
     assertWritable(*this);
+    std::set<String> committed;
     if (isPartitionAll(partition))
     {
         /// DROP/DETACH PARTITION ALL: every partition, one by one (as RMT).
         for (const auto & partition_id : allPartitions(*this))
-            dropPartitionById(partition_id, detach);
-        return;
+            if (dropPartitionById(partition_id, detach, query_context))
+                committed.insert(partition_id);
     }
-    dropPartitionById(getPartitionIDFromQuery(partition, query_context), detach);
+    else if (const String partition_id = getPartitionIDFromQuery(partition, query_context); dropPartitionById(partition_id, detach, query_context))
+        committed.insert(partition_id);
+
+    finishCommitted(detach ? "DETACH PARTITION" : "DROP PARTITION", query_context, /*database_ddl_committed=*/ false, /*is_restore=*/ false,
+        [] {}, [&] { waitForPartitionCommand(/*cross_table_command=*/ false, committed, query_context); });
 }
 
-void StorageSharedMergeTree::dropPartitionById(const String & partition_id, bool detach)
+bool StorageSharedMergeTree::dropPartitionById(const String & partition_id, bool detach, const ContextPtr & query_context)
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::dropPartition");
     assertWritable(*this);
@@ -1014,6 +1082,8 @@ void StorageSharedMergeTree::dropPartitionById(const String & partition_id, bool
     auto metadata = getSharedDisk()->getMetadataStorage();
     const String what = fmt::format("{} {}", detach ? "DETACH PARTITION" : "DROP PARTITION", partition_id);
     const String shared_path = getSharedPathOnDisk();
+    const auto steps = getCommittedSteps(query_context);
+    const size_t step = steps->prepare(what);
 
     for (size_t retry = 0; retry < MAX_RETRIES; ++retry)
     {
@@ -1022,7 +1092,7 @@ void StorageSharedMergeTree::dropPartitionById(const String & partition_id, bool
         auto alter_version = readAlterPartitionVersion(*this, zookeeper);
         auto range = makeDropRange(*this, partition_id, zookeeper);
         if (!range.lock)
-            return;   /// N == 0: nothing to drop (design 5.6, O4-3).
+            return false;   /// N == 0: nothing to drop (design 5.6, O4-3).
 
         waitForInRangeLocks(*this, partition_id, range.info, check_interrupted);   /// On failure the lock goes with `range`.
 
@@ -1070,10 +1140,14 @@ void StorageSharedMergeTree::dropPartitionById(const String & partition_id, bool
         auto code = commitCommand(*this, what, transaction, ops, check, [&]{ if (range.lock) range.lock->assumeUnlocked(); });
         if (code == Coordination::Error::ZOK)
         {
-            range.lock->assumeUnlocked();
-            clearHashesOfCommittedRanges(*this, {range_path});
-            syncPartsAfterPartitionCommand(/*cross_table_command=*/ false, partition_id);
-            return;
+            steps->setCommitted(step);
+            finishCommitted(what, query_context, /*database_ddl_committed=*/ false, /*is_restore=*/ false, [&]
+            {
+                range.lock->assumeUnlocked();
+                clearHashesOfCommittedRanges(*this, {range_path});
+                triggerAfterPartitionCommand();
+            }, {});
+            return true;
         }
         if (code == Coordination::Error::ZBADVERSION || code == Coordination::Error::ZNONODE || (detach && code == Coordination::Error::ZNODEEXISTS))
         {
@@ -1085,13 +1159,29 @@ void StorageSharedMergeTree::dropPartitionById(const String & partition_id, bool
     throw Exception(ErrorCodes::ABORTED, "Cannot execute {}: the partition kept changing (another partition command or a merge was always in flight)", what);
 }
 
-void StorageSharedMergeTree::truncate(const ASTPtr &, const StorageMetadataPtr &, ContextPtr, TableExclusiveLockHolder & table_holder)
+void StorageSharedMergeTree::truncate(
+    const ASTPtr &, const StorageMetadataPtr &, ContextPtr query_context, TableExclusiveLockHolder & table_holder)
+{
+    std::shared_ptr<DatabaseDDLOperations> database_ddl;
+    try
+    {
+        truncateImpl(query_context, table_holder, database_ddl);
+    }
+    catch (...)
+    {
+        leaveDatabaseTask(query_context, database_ddl && database_ddl->isCommitted());
+    }
+}
+
+void StorageSharedMergeTree::truncateImpl(
+    const ContextPtr & query_context, TableExclusiveLockHolder & table_holder, std::shared_ptr<DatabaseDDLOperations> & database_ddl)
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::truncate");
     /// As RMT: the work is done in Keeper, selects need not wait for it (StorageReplicatedMergeTree::truncate).
     table_holder.release();
     assertNotReadonly();
     assertWritable(*this);
+    database_ddl = DatabaseDDLOperations::create(query_context, *this);
     auto check_interrupted = makeCheckInterrupted(*this);
     const fs::path table_path = zookeeper_path;
 
@@ -1106,11 +1196,17 @@ void StorageSharedMergeTree::truncate(const ASTPtr &, const StorageMetadataPtr &
             table_path / "block_numbers", "block-", "", serializeCommittingBlockOpToString(CommittingBlock::Op::NewPart), *zookeeper);
         const bool nothing_to_drop = std::ranges::all_of(all_locks.getLocks(), [](const auto & lock) { return lock.number == 0; });
         if (nothing_to_drop)
-            return;   /// Every partition is empty: all the locks are released by their holder (design 5.12).
+        {
+            /// Every partition is empty: all the locks are released by their holder (design 5.12).
+            if (database_ddl)
+                commitDatabaseDDLAlone(*database_ddl);
+            return;
+        }
 
         OutcomeCheck check{.versioned = {alter_version}, .locks = {}, .instances = {}, .proof_records = {}};
         Coordination::Requests ops;
         ops.emplace_back(setVersioned(alter_version));
+        std::set<String> partition_ids;
         for (const auto & lock : all_locks.getLocks())
         {
             auto lock_ref = statLock(zookeeper, lock.path);
@@ -1132,16 +1228,21 @@ void StorageSharedMergeTree::truncate(const ASTPtr &, const StorageMetadataPtr &
             ops.emplace_back(zkutil::makeCreateRequest(range_path, PartRecord{}.toString(), zkutil::CreateMode::Persistent));
             ops.emplace_back(zkutil::makeSetRequest(table_path / "parts" / lock.partition_id, "", -1));
             check.proof_records.push_back(range_path);
+            partition_ids.insert(lock.partition_id);
         }
         ops.emplace_back(zkutil::makeSetRequest(table_path / "virtual_parts", "", -1));
+        addDatabaseDDL(*this, zookeeper, database_ddl.get(), check, ops);
 
         /// One multi or nothing (O5-M3): too big is a failure, never several visible steps.
         auto code = commitCommand(*this, "TRUNCATE", nullptr, ops, check, [&]{ all_locks.assumeUnlocked(); });
         if (code == Coordination::Error::ZOK)
         {
-            all_locks.assumeUnlocked();
-            clearHashesOfCommittedRanges(*this, check.proof_records);   /// The proofs of TRUNCATE are its ranges.
-            syncPartsAfterPartitionCommand(/*cross_table_command=*/ false, /*partition_id=*/ "");
+            finishCommitted("TRUNCATE", query_context, database_ddl && database_ddl->isCommitted(), /*is_restore=*/ false, [&]
+            {
+                all_locks.assumeUnlocked();
+                clearHashesOfCommittedRanges(*this, check.proof_records);   /// The proofs of TRUNCATE are its ranges.
+                triggerAfterPartitionCommand();
+            }, [&] { waitForPartitionCommand(/*cross_table_command=*/ false, partition_ids, query_context); });
             return;
         }
         if (code == Coordination::Error::ZBADARGUMENTS)
@@ -1156,7 +1257,7 @@ void StorageSharedMergeTree::truncate(const ASTPtr &, const StorageMetadataPtr &
     throw Exception(ErrorCodes::ABORTED, "Cannot execute TRUNCATE: another partition command is always in flight");
 }
 
-void StorageSharedMergeTree::dropPart(const String & part_name, bool detach, ContextPtr)
+void StorageSharedMergeTree::dropPart(const String & part_name, bool detach, ContextPtr query_context)
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::dropPart");
     assertWritable(*this);
@@ -1167,6 +1268,8 @@ void StorageSharedMergeTree::dropPart(const String & part_name, bool detach, Con
     auto metadata = getSharedDisk()->getMetadataStorage();
     const String what = fmt::format("{} {}", detach ? "DETACH PART" : "DROP PART", part_name);
     const String shared_path = getSharedPathOnDisk();
+    const auto steps = getCommittedSteps(query_context);
+    const size_t step = steps->prepare(what);
 
     for (size_t retry = 0; retry < MAX_RETRIES; ++retry)
     {
@@ -1215,7 +1318,10 @@ void StorageSharedMergeTree::dropPart(const String & part_name, bool detach, Con
         auto code = commitCommand(*this, what, transaction, ops, check, {});
         if (code == Coordination::Error::ZOK)
         {
-            syncPartsAfterPartitionCommand(/*cross_table_command=*/ false, partition_id);
+            steps->setCommitted(step);
+            finishCommitted(what, query_context, /*database_ddl_committed=*/ false, /*is_restore=*/ false,
+                [&] { triggerAfterPartitionCommand(); },
+                [&] { waitForPartitionCommand(/*cross_table_command=*/ false, {partition_id}, query_context); });
             return;
         }
         if (code == Coordination::Error::ZBADVERSION || code == Coordination::Error::ZNONODE || (detach && code == Coordination::Error::ZNODEEXISTS))
@@ -1234,13 +1340,17 @@ void StorageSharedMergeTree::forgetPartition(const ASTPtr & partition, ContextPt
     assertWritable(*this);
     const String partition_id = getPartitionIDFromQuery(partition, query_context);
     const fs::path table_path = zookeeper_path;
-    auto zookeeper = getZooKeeper();
+    const String what = "FORGET PARTITION " + partition_id;
+    const auto database_ddl = DatabaseDDLOperations::create(query_context, *this);
+    const auto steps = getCommittedSteps(query_context);
+    const size_t step = steps->prepare(what);
 
     /// First the drop ranges of the partition are reduced synchronously (design 5.12).
     reduce_blocking_parts_task.reducePartition(partition_id);
 
     for (size_t retry = 0; retry < 100; ++retry)
     {
+        auto zookeeper = getZooKeeper();
         /// The same instance of the partition: no record at all (no part, intention or range) and no block number lock.
         Coordination::Stat partition_stat;
         Strings records;
@@ -1274,11 +1384,18 @@ void StorageSharedMergeTree::forgetPartition(const ASTPtr & partition, ContextPt
         ops.emplace_back(zkutil::makeSetRequest(table_path / "parts", "", -1));
         ops.emplace_back(zkutil::makeSetRequest(table_path / "virtual_parts", "", -1));
 
-        Coordination::Responses responses;
-        auto code = zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
+        /// Nothing created proves a commit: the memo id does.
+        OutcomeCheck check;
+        addDatabaseDDL(*this, zookeeper, database_ddl.get(), check, ops);
+        if (!check.memo)
+            check.memo.emplace(makePublishMemo(*this, zookeeper));
+        const auto code = commitCommand(*this, what, nullptr, ops, check, {});
         if (code == Coordination::Error::ZOK)
         {
-            syncPartsAfterPartitionCommand(/*cross_table_command=*/ false, partition_id);
+            steps->setCommitted(step);
+            finishCommitted(what, query_context, database_ddl && database_ddl->isCommitted(), /*is_restore=*/ false,
+                [&] { triggerAfterPartitionCommand(); },
+                [&] { waitForPartitionCommand(/*cross_table_command=*/ false, {partition_id}, query_context); });
             return;
         }
         if (code == Coordination::Error::ZNOTEMPTY || code == Coordination::Error::ZBADVERSION)
@@ -1375,12 +1492,13 @@ PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
     }
 
     PartitionCommandsResultInfo result;
+    std::set<String> partition_ids;
     for (const auto & detached_name : names)
     {
         const auto info = MergeTreePartInfo::fromPartName(detached_name, format_version);
         const String partition_id = info.getPartitionId();
         const String what = "ATTACH PART " + detached_name;
-        auto published = attachSharedPart(what, detached_dir / detached_name, detached_name, partition_id, metadata_snapshot);
+        auto published = attachSharedPart(what, detached_dir / detached_name, detached_name, partition_id, metadata_snapshot, query_context);
         if (!published)
         {
             if (command.part)
@@ -1389,9 +1507,12 @@ PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
             continue;
         }
         result.push_back(std::move(*published));
+        partition_ids.insert(partition_id);
     }
     if (!result.empty())
-        syncPartsAfterPartitionCommand(/*cross_table_command=*/ false, "", /*is_attach=*/ true);
+        finishCommitted("ATTACH PARTITION", query_context, /*database_ddl_committed=*/ false, /*is_restore=*/ false,
+            [&] { triggerAfterPartitionCommand(); },
+            [&] { waitForPartitionCommand(/*cross_table_command=*/ false, partition_ids, query_context, /*is_attach=*/ true); });
     return result;
 }
 
@@ -1459,26 +1580,33 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
         check_source();
         check_target();
     };
+    const auto database_ddl = DatabaseDDLOperations::create(query_context, *this);
     std::chrono::milliseconds wait_left = std::chrono::seconds(queryLockTimeout(*this));
     takeStructures(*source, *this, query_context, check_interrupted, wait_left);
 
-    if (isPartitionAll(partition))
+    /// ATTACH PARTITION ALL FROM (REPLACE PARTITION ALL is refused before, as RMT).
+    std::set<String> committed;
+    for (const auto & partition_id : isPartitionAll(partition) ? allPartitions(*source) : Strings{getPartitionIDFromQuery(partition, query_context)})
+        if (replacePartitionFromById(*source, partition_id, replace, query_context, check_interrupted, wait_left, database_ddl.get()))
+            committed.insert(partition_id);
+    if (committed.empty())
     {
-        /// ATTACH PARTITION ALL FROM (REPLACE PARTITION ALL is refused before, as RMT).
-        for (const auto & partition_id : allPartitions(*source))
-            replacePartitionFromById(*source, partition_id, replace, query_context, check_interrupted, wait_left);
+        if (database_ddl)
+            commitDatabaseDDLAlone(*database_ddl);
         return;
     }
-    replacePartitionFromById(
-        *source, getPartitionIDFromQuery(partition, query_context), replace, query_context, check_interrupted, wait_left);
+    finishCommitted(what, query_context, database_ddl && database_ddl->isCommitted(), /*is_restore=*/ false,
+        [] {}, [&] { waitForPartitionCommand(/*cross_table_command=*/ true, committed, query_context); });
 }
 
-void StorageSharedMergeTree::replacePartitionFromById(
+bool StorageSharedMergeTree::replacePartitionFromById(
     StorageSharedMergeTree & source, const String & partition_id, bool replace, ContextPtr query_context,
-    const std::function<void()> & check_interrupted, std::chrono::milliseconds & wait_left)
+    const std::function<void()> & check_interrupted, std::chrono::milliseconds & wait_left, DatabaseDDLOperations * database_ddl)
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::replacePartitionFrom");
     const String what = fmt::format("{} {}", replace ? "REPLACE PARTITION" : "ATTACH PARTITION FROM", partition_id);
+    const auto steps = getCommittedSteps(query_context);
+    const size_t step = steps->prepare(what);
     auto metadata = getSharedDisk()->getMetadataStorage();
     const String shared_path = getSharedPathOnDisk();
     const String source_shared_path = source.getSharedPathOnDisk();
@@ -1513,7 +1641,7 @@ void StorageSharedMergeTree::replacePartitionFromById(
         if (sources.empty())
         {
             if (!replace)
-                return;
+                return false;
             if (!query_context->getSettingsRef()[Setting::allow_replace_partition_from_empty_source])
                 throw Exception(ErrorCodes::BAD_ARGUMENTS, "Cannot replace partition {}: the source partition is empty", partition_id);
         }
@@ -1527,7 +1655,7 @@ void StorageSharedMergeTree::replacePartitionFromById(
                 range.reset();
         }
         if (!range && sources.empty())
-            return;   /// An empty source into an empty target: nothing to write.
+            return false;   /// An empty source into an empty target: nothing to write.
         if (range)
             waitForInRangeLocks(*this, partition_id, range->info, check_interrupted);
 
@@ -1583,6 +1711,7 @@ void StorageSharedMergeTree::replacePartitionFromById(
             targets.push_back(std::move(target));
         }
         notify(ops, *this, partition_id);
+        addDatabaseDDL(*this, zookeeper, database_ddl, check, ops);
 
         FailPointInjection::pauseFailPoint(FailPoints::smt_clone_partition_pause_before_commit);
         std::optional<size_t> failed_op;
@@ -1595,14 +1724,18 @@ void StorageSharedMergeTree::replacePartitionFromById(
         }, &failed_op);
         if (code == Coordination::Error::ZOK)
         {
-            if (range)
-                range->lock->assumeUnlocked();
-            for (auto & target : targets)
-                target.lock->assumeUnlocked();
-            if (range)
-                clearHashesOfCommittedRanges(*this, {(fs::path(zookeeper_path) / "parts" / partition_id / range->name).string()});
-            syncPartsAfterPartitionCommand(/*cross_table_command=*/ true, "");
-            return;
+            steps->setCommitted(step);
+            finishCommitted(what, query_context, database_ddl && database_ddl->isCommitted(), /*is_restore=*/ false, [&]
+            {
+                if (range)
+                    range->lock->assumeUnlocked();
+                for (auto & target : targets)
+                    target.lock->assumeUnlocked();
+                if (range)
+                    clearHashesOfCommittedRanges(*this, {(fs::path(zookeeper_path) / "parts" / partition_id / range->name).string()});
+                triggerAfterPartitionCommand();
+            }, {});
+            return true;
         }
         const bool source_partition_appeared = missing_partition_ops && failed_op
             && *failed_op >= missing_partition_ops->first && *failed_op < missing_partition_ops->second;
@@ -1636,6 +1769,7 @@ void StorageSharedMergeTree::movePartitionToTable(const StoragePtr & dest_table,
         check_source();
         check_target();
     };
+    const auto database_ddl = DatabaseDDLOperations::create(query_context, *this);
     std::chrono::milliseconds wait_left = std::chrono::seconds(queryLockTimeout(*this));
     takeStructures(*this, *dest, query_context, check_interrupted, wait_left);
     /// The same back pressure as for the inserts into the destination (as RMT and MergeTree, stateless fix plan item 13b),
@@ -1647,6 +1781,8 @@ void StorageSharedMergeTree::movePartitionToTable(const StoragePtr & dest_table,
     auto metadata = getSharedDisk()->getMetadataStorage();
     const String shared_path = getSharedPathOnDisk();
     const String dest_shared_path = dest->getSharedPathOnDisk();
+    const auto steps = getCommittedSteps(query_context);
+    const size_t step = steps->prepare(what);
 
     for (size_t retry = 0; retry < MAX_RETRIES; ++retry)
     {
@@ -1658,7 +1794,12 @@ void StorageSharedMergeTree::movePartitionToTable(const StoragePtr & dest_table,
 
         auto range = makeDropRange(*this, partition_id, zookeeper);
         if (!range.lock)
-            return;   /// The source partition is empty: nothing to move.
+        {
+            /// The source partition is empty: nothing to move.
+            if (database_ddl)
+                commitDatabaseDDLAlone(*database_ddl);
+            return;
+        }
         waitForInRangeLocks(*this, partition_id, range.info, check_interrupted);
 
         /// Only the parts below the delimiting number move: writes after the command started stay (O3-4).
@@ -1712,6 +1853,7 @@ void StorageSharedMergeTree::movePartitionToTable(const StoragePtr & dest_table,
         }
         notify(ops, *this, partition_id);
         notify(ops, *dest, partition_id);
+        addDatabaseDDL(*this, zookeeper, database_ddl.get(), check, ops);
 
         FailPointInjection::pauseFailPoint(FailPoints::smt_clone_partition_pause_before_commit);
         auto code = commitCommand(*this, what, transaction, ops, check, [&]
@@ -1722,13 +1864,37 @@ void StorageSharedMergeTree::movePartitionToTable(const StoragePtr & dest_table,
         });
         if (code == Coordination::Error::ZOK)
         {
-            range.lock->assumeUnlocked();
-            for (auto & target : targets)
-                target.lock->assumeUnlocked();
-            /// The moved parts leave this table: their hashes go, so the same token can insert again (design 5.6 item 4).
-            clearHashesOfCommittedRanges(*this, {range_path});
-            syncPartsAfterPartitionCommand(/*cross_table_command=*/ true, "");
-            dest->syncPartsAfterPartitionCommand(/*cross_table_command=*/ true, "");
+            steps->setCommitted(step);
+            finishCommitted(what, query_context, database_ddl && database_ddl->isCommitted(), /*is_restore=*/ false, [&]
+            {
+                range.lock->assumeUnlocked();
+                for (auto & target : targets)
+                    target.lock->assumeUnlocked();
+                /// The moved parts leave this table: their hashes go, so the same token can insert again (design 5.6 item 4).
+                clearHashesOfCommittedRanges(*this, {range_path});
+                triggerAfterPartitionCommand();
+                dest->triggerAfterPartitionCommand();
+            }, [&]
+            {
+                /// Both tables, also if one of them fails.
+                std::exception_ptr first_error;
+                for (const StorageSharedMergeTree * table : {static_cast<const StorageSharedMergeTree *>(this), static_cast<const StorageSharedMergeTree *>(dest.get())})
+                {
+                    try
+                    {
+                        table->waitForPartitionCommand(/*cross_table_command=*/ true, {partition_id}, query_context);
+                    }
+                    catch (...)
+                    {
+                        if (first_error)
+                            tryLogCurrentException(log);
+                        else
+                            first_error = std::current_exception();
+                    }
+                }
+                if (first_error)
+                    std::rethrow_exception(first_error);
+            });
             return;
         }
         if (code == Coordination::Error::ZBADVERSION || code == Coordination::Error::ZNONODE)

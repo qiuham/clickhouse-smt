@@ -350,22 +350,17 @@ void SharedMergeTreeWaitForPartsEndpoint::processQuery(const HTMLForm & params, 
     /// A bounded long poll: trigger the updater, then wait for every affected partition (or the table view when the request
     /// carries no partitions) to reach the targets (agy M3, openai M2). The shutdown is checked each iteration, so a shutdown
     /// never blocks the full poll time.
+    /// The same check as for a command of this replica.
+    std::map<String, int64_t> targets;
+    for (const auto & question : questions)
+        targets[question.partition_id] = question.parts_mzxid;
     auto is_ready = [&]
     {
         if (!storage.arePartsLoadedOnce())
             return false;
-        if (questions.empty())
+        if (targets.empty())
             return storage.parts_updater.getAppliedViewZxid() >= target_view_zxid;
-        for (const auto & question : questions)
-        {
-            const auto state = storage.parts_updater.getAppliedState(question.partition_id);
-            if (state.partition && state.partition->mzxid >= question.parts_mzxid)
-                continue;   /// The partition applied the target or a successor.
-            if (!state.incomplete && !state.partition && state.view_zxid >= target_view_zxid)
-                continue;   /// The partition is gone and its deletion is applied.
-            return false;
-        }
-        return true;
+        return storage.parts_updater.areApplied(target_view_zxid, targets);
     };
 
     storage.parts_updater.trigger();

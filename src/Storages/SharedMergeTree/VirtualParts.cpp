@@ -165,6 +165,17 @@ VirtualParts::Snapshot VirtualParts::get() const
     return {partitions, incomplete, listing_round, listing_zxid, alter_partition_version};
 }
 
+VirtualParts::Stats VirtualParts::getStats() const
+{
+    std::lock_guard lock(mutex);
+    Stats res;
+    for (const auto & [partition_id, partition] : partitions)
+        res.partitions.emplace(partition_id, partition.stat);
+    res.incomplete = incomplete;
+    res.listing_zxid = listing_zxid;
+    return res;
+}
+
 VirtualParts::KnownRecord VirtualParts::findRecord(const String & partition_id, const String & name, const String & boundary_partition_id,
     const std::function<bool(const String & record_name)> & is_boundary) const
 {

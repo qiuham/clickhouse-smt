@@ -3026,6 +3026,11 @@ size_t StorageSharedMergeTree::countVirtualPartRecords(const VirtualParts::Parti
     return count;
 }
 
+bool StorageSharedMergeTree::hasActivePartsInPartition(const String & partition_id) const
+{
+    return !getDataPartsVectorInPartitionForInternalUsage(DataPartState::Active, partition_id, readLockParts()).empty();
+}
+
 bool StorageSharedMergeTree::partCoveredByDropRange(const MergeTreePartInfo & part_info) const
 {
     /// A drop range (blocking part) of the partition, if the virtual parts know one yet, covers every part in its block range.
@@ -3302,6 +3307,7 @@ void StorageSharedMergeTree::attachRestoredParts(MutableDataPartsVector && parts
     /// through SharedMergeTreeSink::commitPart / tryCommitTransaction): publish it through the shared ATTACH path - a new block
     /// number, the directory moved under it in one disk transaction, the record, the notifications and the lock removal in one
     /// Keeper multi. The publish stage is the same as ATTACH PART; only the inputs differ.
+    std::set<String> partition_ids;
     for (auto & part : parts)
     {
         /// The path of the temporary directory as the shared disk's metadata storage names it (relative to the disk root,
@@ -3309,7 +3315,8 @@ void StorageSharedMergeTree::attachRestoredParts(MutableDataPartsVector && parts
         /// path.
         const String source_dir = part->getDataPartStorage().getRelativePath();
         auto published = attachSharedPart(
-            "RESTORE PART " + part->name, source_dir, part->name, part->info.getPartitionId(), metadata_snapshot);
+            "RESTORE PART " + part->name, source_dir, part->name, part->info.getPartitionId(), metadata_snapshot, /*query_context=*/ nullptr);
+        partition_ids.insert(part->info.getPartitionId());
         /// The temporary directory has a random name only this RESTORE knows: nobody else may consume it. Gone means the
         /// restore cannot be completed, never "attached by someone else" as for a plain ATTACH.
         if (!published)
@@ -3318,17 +3325,11 @@ void StorageSharedMergeTree::attachRestoredParts(MutableDataPartsVector && parts
                 part->name, getStorageID().getNameForLogs(), source_dir);
     }
 
-    /// The restored parts are visible on this replica at once; the other replicas catch up in the background.
-    parts_updater.trigger();
-    background_operations_assignee.trigger();
-    try
-    {
-        parts_updater.updateFromKeeper();
-    }
-    catch (...)
-    {
-        tryLogCurrentException(log, "The parts are restored; the local view catches up in the background");
-    }
+    /// The restored parts are visible on this replica at once; the other replicas catch up in the background. A failure is an error
+    /// of the RESTORE, also of one that runs in a DDL task: the data are there, but this replica does not show them.
+    finishCommitted("RESTORE of table " + getStorageID().getNameForLogs(), /*query_context=*/ nullptr, /*database_ddl_committed=*/ false,
+        /*is_restore=*/ true, [&] { triggerAfterPartitionCommand(); },
+        [&] { waitForPartitionCommand(/*cross_table_command=*/ false, partition_ids, /*query_context=*/ nullptr); });
 }
 
 }

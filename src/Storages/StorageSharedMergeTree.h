@@ -34,6 +34,8 @@
 #include <expected>
 #include <functional>
 #include <list>
+#include <map>
+#include <set>
 #include <shared_mutex>
 
 
@@ -47,6 +49,8 @@ namespace CurrentMetrics
 namespace DB
 {
 
+class CommittedSteps;
+class DatabaseDDLOperations;
 class IDatabase;
 enum class LoadStatus : uint8_t;
 
@@ -263,6 +267,34 @@ public:
         static PartRecord parse(const String & value);
     };
 
+    /// The partition commands of one ALTER. An error after one of them was committed says so (CommittedStatement.cpp).
+    Pipe alterPartition(const StorageMetadataPtr & metadata_snapshot, const PartitionCommands & commands, ContextPtr query_context) override;
+    /// A task of a Replicated database is committed together with the statement, by one multi: such a statement can publish only
+    /// once. Refused before anything is committed.
+    void checkAlterPartitionIsPossible(const PartitionCommands & commands, const StorageMetadataPtr & metadata_snapshot,
+        const Settings & settings, ContextPtr local_context) const override;
+
+    /// What follows a proven commit. `update_state`: the locks, the notes of this replica; its failure is an error always.
+    /// `wait_until_visible` (may be empty): the data are committed, only this replica (or the others) may not show them yet; not an
+    /// error of a task of a Replicated database that was committed with the statement. `is_restore`: an error always.
+    void finishCommitted(const String & what, const ContextPtr & query_context, bool database_ddl_committed, bool is_restore,
+        const std::function<void()> & update_state, const std::function<void()> & wait_until_visible) const;
+    /// In a catch block, at the entry of a statement: rethrows the error. For a task of a Replicated database on another replica
+    /// than the initial one, never with a code that makes DDLWorker execute the same task object again.
+    [[noreturn]] static void leaveDatabaseTask(const ContextPtr & query_context, bool committed);
+    /// The statement ends without a change of the table: its task is finished here, not by DDLWorker, which does not check that the
+    /// operations are complete.
+    void commitDatabaseDDLAlone(DatabaseDDLOperations & database_ddl);
+
+    /// The nodes of the partitions as they are now, after a change of them: see SharedMergeTreePartsUpdater::areApplied.
+    struct PartitionTargets
+    {
+        int64_t view_zxid = 0;
+        std::map<String, int64_t> partitions;
+    };
+    PartitionTargets readPartitionTargets(const std::set<String> & partition_ids) const;
+    bool hasActivePartsInPartition(const String & partition_id) const;
+
     /// The local active parts, as StorageMergeTree (server asynchronous metrics call these for every MergeTreeData); the counts
     /// honor `select_sequential_consistency` as StorageReplicatedMergeTree does (design 5.13, R:6410-6440).
     std::optional<UInt64> totalRows(ContextPtr query_context) const override;
@@ -444,6 +476,8 @@ public:
         int32_t metadata_version = 0;
         /// Bounded re-computes after a version conflict at the publish (design 5.9).
         size_t version_retries = 0;
+        /// The task of a Replicated database (empty: the statement is not one). Shared by all the computations of the statement.
+        std::shared_ptr<DatabaseDDLOperations> database_ddl;
         void reset();
     };
     /// The block numbers taken by this update are moved into the publish multi; mark them released so the destructor does not
@@ -467,6 +501,20 @@ private:
         bool created = false;
         String znode_name;
     };
+    struct EntryScan
+    {
+        std::optional<String> znode_name;
+        /// An entry could not be read: not found proves nothing.
+        bool unsure = false;
+    };
+    EntryScan scanForEntry(const zkutil::ZooKeeperPtr & zookeeper, const String & operation_id, Int64 max_sequence_before) const;
+    /// The entry of a mutation that is proven to be created; nothing if it is finished and truncated already. Throws if its entries
+    /// cannot be read.
+    std::optional<String> findCommittedEntry(const String & operation_id, Int64 max_sequence_before) const;
+    void alterImpl(const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder,
+        std::shared_ptr<DatabaseDDLOperations> & database_ddl);
+    void mutateImpl(const MutationCommands & commands, const ContextPtr & query_context, std::shared_ptr<DatabaseDDLOperations> & database_ddl);
+    QueryPipeline updateLightweightInTask(const MutationCommands & commands, const ContextPtr & query_context);
     /// After an unknown outcome of the multi that creates a mutation entry; throws UNKNOWN_STATUS_OF_TRANSACTION if it
     /// cannot be decided.
     EntryCreateOutcome decideEntryCreated(const String & operation_id, int32_t mutations_version_before, Int64 max_sequence_before) const;
@@ -552,11 +600,13 @@ private:
     /// published part, or nullopt when the source directory is gone (consumed by another ATTACH meanwhile).
     std::optional<PartitionCommandResultInfo> attachSharedPart(
         const String & what, const String & source_dir, const String & source_name, const String & partition_id,
-        const StorageMetadataPtr & metadata_snapshot);
+        const StorageMetadataPtr & metadata_snapshot, const ContextPtr & query_context);
     void replacePartitionFrom(const StoragePtr & source_table, const ASTPtr & partition, bool replace, ContextPtr context) override;
     void movePartitionToTable(const StoragePtr & dest_table, const ASTPtr & partition, ContextPtr context) override;
     void forgetPartition(const ASTPtr & partition, ContextPtr context) override;
-    void dropPartitionById(const String & partition_id, bool detach);
+    void truncateImpl(const ContextPtr & query_context, TableExclusiveLockHolder & table_holder, std::shared_ptr<DatabaseDDLOperations> & database_ddl);
+    /// Both return whether something was committed. The caller waits until it is visible, once for all its partitions.
+    bool dropPartitionById(const String & partition_id, bool detach, const ContextPtr & query_context);
     /// The structures of the two tables of a cross-table command, each read by a session of its own table (with
     /// `shared_merge_tree_use_zookeeper_connection_pool` two tables can have different sessions, and one may be behind the other).
     struct CrossTableStructures
@@ -573,10 +623,24 @@ private:
     static CrossTableStructures takeStructures(
         StorageSharedMergeTree & source, StorageSharedMergeTree & target, const ContextPtr & query_context,
         const std::function<void()> & check_interrupted, std::chrono::milliseconds & wait_left);
-    void replacePartitionFromById(
+    bool replacePartitionFromById(
         StorageSharedMergeTree & source, const String & partition_id, bool replace, ContextPtr query_context,
-        const std::function<void()> & check_interrupted, std::chrono::milliseconds & wait_left);
-    void syncPartsAfterPartitionCommand(bool cross_table_command, const String & partition_id, bool is_attach = false);
+        const std::function<void()> & check_interrupted, std::chrono::milliseconds & wait_left, DatabaseDDLOperations * database_ddl);
+
+    enum class AfterCommitStep : uint8_t { Bookkeeping, Visibility };
+    /// In a catch block. Returns only if the error does not matter to anybody.
+    void handleErrorAfterCommit(const String & what, AfterCommitStep step, const ContextPtr & query_context,
+        bool database_ddl_committed, bool is_restore) const;
+    void triggerAfterPartitionCommand();
+    /// Until this replica (and the others, by `alter_sync`) shows the partitions a command has changed, if the settings want it.
+    void waitForPartitionCommand(bool cross_table_command, const std::set<String> & partition_ids, const ContextPtr & query_context,
+        bool is_attach = false) const;
+
+    /// The statement with this context, while alterPartition() runs it; one of its own for any other caller.
+    std::shared_ptr<CommittedSteps> getCommittedSteps(const ContextPtr & query_context) const;
+    mutable std::mutex committed_steps_mutex;
+    std::map<const Context *, std::shared_ptr<CommittedSteps>> committed_steps TSA_GUARDED_BY(committed_steps_mutex);
+
     bool partIsAssignedToBackgroundOperation(const DataPartPtr & part) const override;
     void attachRestoredParts(MutableDataPartsVector && parts, const std::optional<ZooKeeperRetriesInfo> & zookeeper_retries_info) override;
 
