@@ -1,6 +1,7 @@
 #include <Storages/SharedMergeTree/ReduceBlockingPartsTask.h>
 
 #include <Storages/StorageSharedMergeTree.h>
+#include <Storages/SharedMergeTree/KeeperMultiRead.h>
 #include <Storages/SharedMergeTree/OutdatedPartsQuorumThread.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/MergeTreePartInfo.h>
@@ -10,6 +11,7 @@
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
 #include <IO/ReadHelpers.h>
+#include <algorithm>
 #include <set>
 
 
@@ -339,50 +341,148 @@ std::optional<String> ReduceBlockingPartsTask::findNonEmptyPatchPartition(
     return std::nullopt;
 }
 
-void ReduceBlockingPartsTask::clearDeduplicationHashes(
-    const StorageSharedMergeTree & storage, const String & partition_id, const MergeTreePartInfo & range)
+std::vector<KeeperDropRange> ReduceBlockingPartsTask::readDropRanges(
+    const ZooKeeperWithFaultInjectionPtr & zookeeper, const StorageSharedMergeTree & storage, const String & partition_id)
 {
-    /// The hashes of the partition whose value (a part name) is inside the range (design 5.6 item 4); batched by reads and by
-    /// removals. A ZNONODE in a batch rolls it back: the batch is read again (never "already handled" by guess).
-    const fs::path hashes_path = fs::path(storage.zookeeper_path) / "deduplication_hashes";
-    auto zookeeper = storage.getZooKeeper();
-    const String prefix = partition_id + "_";
-    Strings hashes;
-    if (zookeeper->tryGetChildren(hashes_path, hashes) != Coordination::Error::ZOK)
-        return;
-    Strings paths;
-    for (const auto & hash_name : hashes)
-        if (hash_name.starts_with(prefix))
-            paths.push_back(hashes_path / hash_name);
+    const fs::path partition_path = fs::path(storage.zookeeper_path) / "parts" / partition_id;
+    Strings children;
+    const auto code = zookeeper->tryGetChildren(partition_path, children);
+    if (code == Coordination::Error::ZNONODE)
+        return {};
+    if (code != Coordination::Error::ZOK)
+        throw zkutil::KeeperException::fromPath(code, partition_path);
 
-    for (size_t begin = 0; begin < paths.size(); begin += HASHES_BATCH)
+    std::vector<MergeTreePartInfo> infos;
+    Strings paths;
+    for (const auto & child : children)
     {
-        const Strings batch(paths.begin() + begin, paths.begin() + std::min(paths.size(), begin + HASHES_BATCH));
-        for (size_t round = 0;; ++round)
+        auto info = MergeTreePartInfo::tryParsePartName(child, storage.format_version);
+        if (info && info->isFakeDropRangePart())
         {
-            auto values = zookeeper->tryGet(batch);
-            Coordination::Requests ops;
-            for (size_t i = 0; i < batch.size(); ++i)
-            {
-                if (values[i].error != Coordination::Error::ZOK)
-                    continue;
-                auto info = MergeTreePartInfo::tryParsePartName(values[i].data, storage.format_version);
-                if (info && range.contains(*info))
-                {
-                    ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(batch[i], values[i].stat.version, values[i].stat.czxid));
-                    ops.emplace_back(zkutil::makeRemoveRequest(batch[i], values[i].stat.version));
-                }
-            }
-            if (ops.empty())
-                break;
-            Coordination::Responses responses;
-            auto code = zookeeper->tryMulti(ops, responses);
-            if (code == Coordination::Error::ZOK)
-                break;
-            if (!Coordination::isUserError(code) || round >= 100)
-                throw zkutil::KeeperException::fromPath(code, hashes_path);
+            infos.push_back(*info);
+            paths.push_back(partition_path / child);
         }
     }
+
+    std::vector<KeeperDropRange> result;
+    const auto nodes = tryGetInBatches(zookeeper, paths, storage.getContext());
+    for (size_t i = 0; i < paths.size(); ++i)
+    {
+        if (nodes[i].error == Coordination::Error::ZNONODE)
+            continue;   /// Reduced meanwhile: its hashes were removed before it.
+        if (nodes[i].error != Coordination::Error::ZOK)
+            throw zkutil::KeeperException::fromPath(nodes[i].error, paths[i]);
+        result.push_back({.info = infos[i], .czxid = nodes[i].stat.czxid});
+    }
+    return result;
+}
+
+bool ReduceBlockingPartsTask::isDeduplicationHashOf(const String & partition_id, const String & hash_name)
+{
+    if (!hash_name.starts_with(partition_id + "_"))
+        return false;
+    const size_t separator = hash_name.find('_', partition_id.size() + 1);
+    return separator != String::npos && hash_name.find('_', separator + 1) == String::npos;
+}
+
+std::optional<MergeTreePartInfo> ReduceBlockingPartsTask::parseDeduplicationHash(
+    const StorageSharedMergeTree & storage, const String & partition_id, const String & value)
+{
+    auto info = MergeTreePartInfo::tryParsePartName(value, storage.format_version);
+    if (info && !info->isFakeDropRangePart() && info->getPartitionId() == partition_id)
+        return info;
+    return std::nullopt;
+}
+
+bool ReduceBlockingPartsTask::clearDeduplicationHashes(
+    const zkutil::ZooKeeperPtr & zookeeper, const StorageSharedMergeTree & storage, const std::vector<KeeperDropRange> & ranges)
+{
+    if (ranges.empty())
+        return true;
+    const auto hashes_log = getLogger(storage.getStorageID().getFullTableName() + " (ReduceBlockingPartsTask)");
+    const fs::path hashes_path = fs::path(storage.zookeeper_path) / "deduplication_hashes";
+    Strings hashes;
+    if (const auto code = zookeeper->tryGetChildren(hashes_path, hashes); code != Coordination::Error::ZOK)
+        throw zkutil::KeeperException::fromPath(code, hashes_path);
+    std::ranges::sort(hashes);
+
+    struct Removal
+    {
+        String path;
+        int32_t version = 0;
+        int64_t czxid = 0;
+    };
+    bool complete = true;
+
+    for (const auto & range : ranges)
+    {
+        const String & partition_id = range.info.getPartitionId();
+
+        /// The hashes of `paths` that are ended by the range.
+        auto find_removals = [&](const Strings & paths)
+        {
+            std::vector<Removal> removals;
+            const auto nodes = tryGetInBatches(zookeeper, paths, storage.getContext());
+            for (size_t i = 0; i < paths.size(); ++i)
+            {
+                const auto & node = nodes[i];
+                if (node.error == Coordination::Error::ZNONODE)
+                    continue;   /// Removed already.
+                if (node.error != Coordination::Error::ZOK)
+                {
+                    LOG_WARNING(hashes_log, "Cannot read deduplication hash {}: {}", paths[i], node.error);
+                    complete = false;
+                    continue;
+                }
+                if (node.stat.czxid >= range.czxid)
+                    continue;   /// Of a newer instance of the partition, whatever it says.
+                const auto part = parseDeduplicationHash(storage, partition_id, node.data);
+                if (!part)
+                {
+                    LOG_ERROR(hashes_log, "Deduplication hash {} holds '{}', which is not a part of partition {}: the drop range {} stays",
+                        paths[i], node.data, partition_id, range.info.getPartNameV1());
+                    complete = false;
+                    continue;
+                }
+                if (range.endsHash(*part, node.stat.czxid))
+                    removals.push_back({.path = paths[i], .version = node.stat.version, .czxid = node.stat.czxid});
+            }
+            return removals;
+        };
+
+        const String prefix = partition_id + "_";
+        Strings paths;
+        for (auto it = std::ranges::lower_bound(hashes, prefix); it != hashes.end() && it->starts_with(prefix); ++it)
+            if (isDeduplicationHashOf(partition_id, *it))
+                paths.push_back(hashes_path / *it);
+
+        const auto all_removals = find_removals(paths);
+        for (size_t begin = 0; begin < all_removals.size(); begin += HASHES_BATCH)
+        {
+            std::vector<Removal> batch(
+                all_removals.begin() + begin, all_removals.begin() + std::min(all_removals.size(), begin + HASHES_BATCH));
+            for (size_t round = 0; !batch.empty(); ++round)
+            {
+                Coordination::Requests ops;
+                Strings batch_paths;
+                for (const auto & removal : batch)
+                {
+                    ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(removal.path, removal.version, removal.czxid));
+                    ops.emplace_back(zkutil::makeRemoveRequest(removal.path, removal.version));
+                    batch_paths.push_back(removal.path);
+                }
+                Coordination::Responses responses;
+                const auto code = zookeeper->tryMulti(ops, responses);
+                if (code == Coordination::Error::ZOK)
+                    break;
+                if (!Coordination::isUserError(code) || round >= 100)
+                    throw zkutil::KeeperException::fromPath(code, hashes_path);
+                /// One of them changed and the batch was rolled back: read it again (never "already handled" by guess).
+                batch = find_removals(batch_paths);
+            }
+        }
+    }
+    return complete;
 }
 
 bool ReduceBlockingPartsTask::reduceRange(
@@ -558,8 +658,10 @@ bool ReduceBlockingPartsTask::reduceRange(
         if (clearCoveredPatches(zookeeper, partition_id, range))
             continue;
 
-        /// The deduplication hashes of the covered parts, if any are left (normally cleared by the command already).
-        clearDeduplicationHashes(storage, partition_id, range);
+        /// The deduplication hashes of the covered parts, if any are left (normally cleared by the command already). The range is
+        /// what ends them: it stays while one of them is left.
+        if (!clearDeduplicationHashes(zookeeper, storage, {{.info = range, .czxid = range_stat.czxid}}))
+            return progress;
 
         Coordination::Requests ops;
         ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(block_numbers_path, -1, block_numbers_stat.czxid));

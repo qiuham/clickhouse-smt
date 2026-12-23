@@ -29,8 +29,10 @@
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 
+#include <chrono>
 #include <deque>
 #include <expected>
+#include <functional>
 #include <list>
 #include <shared_mutex>
 
@@ -234,11 +236,6 @@ public:
     bool addPartUnderFinalName(MutableDataPartPtr & part, Transaction & transaction);
     /// Loads the part as loadSharedPart() does, reading its record from Keeper; nothing if the part is not active in Keeper.
     bool loadSharedPartFromKeeper(const String & part_name);
-    /// make_distributed_plan missing-part load (the MergeTreeData.h hook): reads the record of `part_name` and loads it on
-    /// demand through the parts updater (the acquire/FetchGuard registration, one owner per record), so a lagging replica
-    /// reads exactly the part the coordinator selected. Returns nullptr (the caller reports NO_SUCH_DATA_PART and the query is
-    /// retried) when the part is not active in Keeper, is covered by a drop range, its record changed, or the load failed.
-    DataPartPtr tryLoadMissingPartForDistributedRead(const String & part_name) const override;
 
     /// The only disk of the table: its files are Keeper nodes in the same Keeper as the table.
     DiskPtr getSharedDisk() const;
@@ -560,8 +557,25 @@ private:
     void movePartitionToTable(const StoragePtr & dest_table, const ASTPtr & partition, ContextPtr context) override;
     void forgetPartition(const ASTPtr & partition, ContextPtr context) override;
     void dropPartitionById(const String & partition_id, bool detach);
+    /// The structures of the two tables of a cross-table command, each read by a session of its own table (with
+    /// `shared_merge_tree_use_zookeeper_connection_pool` two tables can have different sessions, and one may be behind the other).
+    struct CrossTableStructures
+    {
+        /// The session of the source that read its structure version: everything else about the source is read by it.
+        zkutil::ZooKeeperPtr source_zookeeper;
+        StorageMetadataHandle source;
+        StorageMetadataHandle target;
+    };
+    /// Both structures as they are in Keeper now, compatible with each other. A replica that has not applied the last ALTER yet
+    /// is waited for: its snapshot says nothing about the parts written after it. `wait_left` is what the whole command may still
+    /// wait, over all its partitions and attempts. The share locks held by the command do not stop the application of an ALTER
+    /// (it takes the alter lock).
+    static CrossTableStructures takeStructures(
+        StorageSharedMergeTree & source, StorageSharedMergeTree & target, const ContextPtr & query_context,
+        const std::function<void()> & check_interrupted, std::chrono::milliseconds & wait_left);
     void replacePartitionFromById(
-        StorageSharedMergeTree & source, const String & partition_id, bool replace, const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context);
+        StorageSharedMergeTree & source, const String & partition_id, bool replace, ContextPtr query_context,
+        const std::function<void()> & check_interrupted, std::chrono::milliseconds & wait_left);
     void syncPartsAfterPartitionCommand(bool cross_table_command, const String & partition_id, bool is_attach = false);
     bool partIsAssignedToBackgroundOperation(const DataPartPtr & part) const override;
     void attachRestoredParts(MutableDataPartsVector && parts, const std::optional<ZooKeeperRetriesInfo> & zookeeper_retries_info) override;

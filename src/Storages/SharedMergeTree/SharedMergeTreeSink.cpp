@@ -1,6 +1,8 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
 
 #include <Storages/StorageSharedMergeTree.h>
+#include <Storages/SharedMergeTree/KeeperMultiRead.h>
+#include <Storages/SharedMergeTree/ReduceBlockingPartsTask.h>
 #include <Storages/MergeTree/MergeTreeCommittingBlock.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Interpreters/Context.h>
@@ -18,6 +20,8 @@
 #include <base/sleep.h>
 
 #include <fmt/ranges.h>
+
+#include <algorithm>
 
 
 namespace ProfileEvents
@@ -60,6 +64,7 @@ namespace FailPoints
 
 namespace ErrorCodes
 {
+    extern const int CORRUPTED_DATA;
     extern const int DIRECTORY_ALREADY_EXISTS;
     extern const int FAULT_INJECTED;
     extern const int INSERT_WAS_DEDUPLICATED;
@@ -403,8 +408,17 @@ std::vector<DeduplicationHash> SharedMergeTreeSink::resolveConflicts(
     std::vector<DeduplicationHash> conflicts,
     bool from_cache) const
 {
+    /// A conflict reported by a write of this session is not older than the reads below. A hit of the cache has no such write.
+    /// The path is the table: the partition may not exist.
+    if (from_cache)
+        zookeeper->sync(storage.zookeeper_path);
+
+    /// The ranges before the hashes: a range reduced before this read has removed its hashes already. In the other order a hash
+    /// could be read, then removed with its range, and be taken for a duplicate.
+    const auto drop_ranges = ReduceBlockingPartsTask::readDropRanges(zookeeper, storage, partition_id);
+
     auto paths = getDeduplicationPaths(storage.zookeeper_path, conflicts);
-    auto responses = zookeeper->tryGet(paths);
+    auto responses = tryGetInBatches(zookeeper, paths, context);
 
     Coordination::Stat partition_stat;
     bool partition_exists = zookeeper->exists(fs::path(storage.zookeeper_path) / "block_numbers" / partition_id, &partition_stat);
@@ -432,16 +446,18 @@ std::vector<DeduplicationHash> SharedMergeTreeSink::resolveConflicts(
             bool simulate_missing_node = false;
             fiu_do_on(FailPoints::smt_dedup_conflict_part_name_missing, { simulate_missing_node = true; });
 
-            /// Keeper reported this hash: it stays a duplicate even if it went away since; its part is unknown then
-            /// (design 5.3, as ReplicatedMergeTreeSink and 04327_replicated_dedup_conflict_part_name_missing).
+            /// The official fail point: a duplicate whose part is unknown (as ReplicatedMergeTreeSink and
+            /// 04327_replicated_dedup_conflict_part_name_missing).
             if (simulate_missing_node)
             {
                 result.push_back(hash);
                 continue;
             }
-            if (error == Coordination::Error::ZNONODE && !zookeeper->tryGet(paths[i], part_name, &stat))
+            /// The hash went away after the conflict: its range was reduced, or its window ended. Unlike RMT the hashes are removed
+            /// after the partition command is committed, so the data may be dropped already: the next attempt decides.
+            if (error == Coordination::Error::ZNONODE)
             {
-                result.push_back(hash);
+                LOG_INFO(log, "Deduplication hash {} went away after the conflict, trying again", hash.getBlockId());
                 continue;
             }
         }
@@ -458,9 +474,17 @@ std::vector<DeduplicationHash> SharedMergeTreeSink::resolveConflicts(
             continue;
         }
 
+        /// Neither a duplicate (the data may be dropped) nor a new block (it may be there): only a person can decide.
+        const auto part_info = ReduceBlockingPartsTask::parseDeduplicationHash(storage, partition_id, part_name);
+        if (!part_info)
+            throw Exception(ErrorCodes::CORRUPTED_DATA,
+                "The metadata of table {} in Keeper is damaged: deduplication hash {} holds '{}', which is not a part of partition {}. "
+                "The block was not inserted. Check whether its data is in the table; if it is not, remove this node and insert it again",
+                storage.getStorageID().getNameForLogs(), paths[i], part_name, partition_id);
+
         /// The part of the hash is covered by a drop range that is not reduced yet (design 5.6 item 4, step 4 S3): it is
         /// dropped, the same data may be inserted again; exactly this instance of the hash is removed.
-        if (auto info = MergeTreePartInfo::tryParsePartName(part_name, storage.format_version); info && storage.partCoveredByDropRange(*info))
+        if (std::ranges::any_of(drop_ranges, [&](const auto & range) { return range.endsHash(*part_info, stat.czxid); }))
         {
             LOG_INFO(log, "Removing deduplication hash {} of part {} under a drop range", hash.getBlockId(), part_name);
             Coordination::Responses remove_responses;

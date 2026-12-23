@@ -1,6 +1,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeMutations.h>
 
 #include <Storages/StorageSharedMergeTree.h>
+#include <Storages/MergeTree/AlterConversions.h>
 #include <Storages/MergeTree/MergeList.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
@@ -710,13 +711,30 @@ MergeTreeData::MutationsSnapshotPtr SharedMergeTreeMutations::getSnapshot(const 
         std::move(snapshot_instances), std::move(patches));
 }
 
-bool SharedMergeTreeMutations::hasStructureCommandsBetween(Int32 left, Int32 right) const
+template <typename Predicate>
+bool SharedMergeTreeMutations::anyStructureCommandBetween(Int32 left, Int32 right, const Predicate & predicate) const
 {
     std::lock_guard lock(mutex);
     for (auto it = alter_mutations_by_version.upper_bound(left); it != alter_mutations_by_version.end() && it->first <= right; ++it)
-        if (!getStructureCommands(*it->second->entry).empty())
+        if (std::ranges::any_of(getStructureCommands(*it->second->entry), predicate))
             return true;
     return false;
+}
+
+bool SharedMergeTreeMutations::hasStructureCommandsBetween(Int32 left, Int32 right) const
+{
+    return anyStructureCommandBetween(left, right, [](const MutationCommand &) { return true; });
+}
+
+bool SharedMergeTreeMutations::hasReadConversionsBetween(Int32 left, Int32 right) const
+{
+    return anyStructureCommandBetween(left, right, [](const MutationCommand & command)
+    {
+        return AlterConversions::isSupportedMetadataMutation(command.type)
+            || AlterConversions::isSupportedAlterMutation(command.type)
+            || command.type == MutationCommand::Type::DROP_INDEX
+            || command.type == MutationCommand::Type::DROP_PROJECTION;
+    });
 }
 
 std::map<String, MutationCommands> SharedMergeTreeMutations::getUnfinishedCommands() const

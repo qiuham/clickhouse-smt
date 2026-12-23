@@ -117,7 +117,8 @@ private:
 
     /// Reads the parts that hold the conflicting hashes. A hash left by an older instance of the partition (created before
     /// the current `block_numbers/<partition>`) is removed and is not a conflict (design 5.3). Hits of the cache count only
-    /// if the hash is in Keeper; a hash that Keeper reported stays a conflict even if it is gone now.
+    /// if the hash is in Keeper. A hash that is gone now, or whose part is under a drop range (both as read from Keeper), is not
+    /// a conflict; a hash that does not hold a part of the partition is damaged metadata: CORRUPTED_DATA.
     std::vector<DeduplicationHash> resolveConflicts(
         const ZooKeeperWithFaultInjectionPtr & zookeeper,
         const String & partition_id,

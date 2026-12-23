@@ -157,6 +157,12 @@ public:
     /// Whether an ALTER with commands is between the two structure versions (left < right).
     bool hasStructureCommandsBetween(Int32 left, Int32 right) const;
 
+    /// Whether a part of version `left` would be read differently once it is said to have version `right` (it is taken into
+    /// another table): an ALTER between them has a command that the reads apply (DROP, RENAME, a new type), or dropped an index
+    /// or a projection, whose files stay in the part and are found by name only. A change of a type without a mutation (a
+    /// metadata-only or a lazy one) has no entry and is not seen here: the reads convert it by the columns of the part itself.
+    bool hasReadConversionsBetween(Int32 left, Int32 right) const;
+
     /// A snapshot of the mutations to execute (not killed, in the current instance of their partitions) for the merge
     /// predicate (design 5.7): as ReplicatedMergeTreeQueue::getCurrentMutationVersion / getNextMutationVersion
     /// (ReplicatedMergeTreeQueue.cpp:2012-2039), two parts may merge only when their current mutation version is the same.
@@ -169,6 +175,9 @@ public:
     std::shared_ptr<const MergeState> getMergeState() const;
 
 private:
+    template <typename Predicate>
+    bool anyStructureCommandBetween(Int32 left, Int32 right, const Predicate & predicate) const;
+
     class Snapshot;
 
     void updateImpl(const zkutil::ZooKeeperPtr & zookeeper, Coordination::WatchCallbackPtr watch);

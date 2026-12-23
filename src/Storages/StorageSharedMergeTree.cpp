@@ -2332,39 +2332,6 @@ bool StorageSharedMergeTree::loadSharedPartFromKeeper(const String & part_name)
     return true;
 }
 
-DataPartPtr StorageSharedMergeTree::tryLoadMissingPartForDistributedRead(const String & part_name) const
-{
-    auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::tryLoadMissingPartForDistributedRead");
-    /// The coordinator selected the exact part name; the shared tree is the single source of truth, so the loaded part has the
-    /// same content on every replica. A part that is gone (merged), covered by a drop range in the current view, or whose record
-    /// changed (a newer instance) is not loaded: the caller reports NO_SUCH_DATA_PART and the query is retried.
-    /// Every failure (a bad name, Keeper unreachable or read-only, a broken part, an S3 error, fetches stopped) is the same
-    /// retryable signal to the query: nullptr, then NO_SUCH_DATA_PART; never a partial result.
-    try
-    {
-        const auto part_info = MergeTreePartInfo::fromPartName(part_name, format_version);
-        const String partition_id = part_info.getPartitionId();
-        if (partCoveredByDropRange(part_info))
-        {
-            LOG_INFO(log, "Distributed read: part {} is covered by a drop range, not loading it", part_name);
-            return nullptr;
-        }
-        String record;
-        Coordination::Stat stat;
-        if (!getZooKeeper()->tryGet(fs::path(zookeeper_path) / "parts" / partition_id / part_name, record, &stat))
-        {
-            LOG_INFO(log, "Distributed read: part {} is not active in Keeper any more", part_name);
-            return nullptr;
-        }
-        return parts_updater.loadPartForDistributedRead(partition_id, part_name, record, stat.czxid);
-    }
-    catch (...)
-    {
-        tryLogCurrentException(log, fmt::format("Distributed read: cannot load part {} on demand", part_name));
-        return nullptr;
-    }
-}
-
 MergeTreeData::MutationsSnapshotPtr StorageSharedMergeTree::getMutationsSnapshot(const IMutationsSnapshot::Params & params) const
 {
     assertNotRestoring();

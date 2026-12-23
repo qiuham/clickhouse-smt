@@ -3,17 +3,31 @@
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
 #include <Common/Logger.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
+#include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Storages/MergeTree/MergeTreePartInfo.h>
 
 #include <chrono>
+#include <map>
 #include <mutex>
 #include <optional>
+#include <vector>
 
 
 namespace DB
 {
 
 class StorageSharedMergeTree;
+
+/// A drop range as it is in Keeper. It ends the deduplication hashes of the parts it covers that were created before it: every
+/// writer below its block number has finished when it is committed, so a later hash with such a part name belongs to a new
+/// instance of the partition.
+struct KeeperDropRange
+{
+    MergeTreePartInfo info;
+    int64_t czxid = 0;
+
+    bool endsHash(const MergeTreePartInfo & part, int64_t hash_czxid) const { return hash_czxid < czxid && info.contains(part); }
+};
 
 /** Reduces the blocking parts (drop ranges) of a SharedMergeTree table (design 5.6): the background task that removes the
   * records, intentions and deduplication hashes covered by a drop range from Keeper in batches, and then removes the range
@@ -42,8 +56,24 @@ public:
     static std::optional<String> findNonEmptyPatchPartition(
         const zkutil::ZooKeeperPtr & zookeeper, const String & table_path, const String & partition_id, Coordination::Stat & parts_root_stat);
 
-    /// Removes the deduplication hashes of the partition whose part (the value) is inside `range`, in batches.
-    static void clearDeduplicationHashes(const StorageSharedMergeTree & storage, const String & partition_id, const MergeTreePartInfo & range);
+    /// The drop ranges of the partition, read from Keeper now (the view of this replica may be older or newer).
+    static std::vector<KeeperDropRange> readDropRanges(
+        const ZooKeeperWithFaultInjectionPtr & zookeeper, const StorageSharedMergeTree & storage, const String & partition_id);
+
+    /// Whether the node `hash_name` of `deduplication_hashes` is a hash of the partition: `<partition>_<number>_<number>`
+    /// (DeduplicationHash::getBlockId), not only the same prefix.
+    static bool isDeduplicationHashOf(const String & partition_id, const String & hash_name);
+
+    /// The part in the value of a deduplication hash of `partition_id`; nothing if the value is not a part of that partition that
+    /// an insert can write (the node is damaged: nobody can say whether the inserted data is there).
+    static std::optional<MergeTreePartInfo> parseDeduplicationHash(
+        const StorageSharedMergeTree & storage, const String & partition_id, const String & value);
+
+    /// Removes the hashes ended by `ranges`. `zookeeper` is the session that read the ranges, so it sees every such hash.
+    /// False: a hash that may belong to a range could not be read or understood. The range must stay then: without it the hash
+    /// would be a duplicate for ever.
+    [[nodiscard]] static bool clearDeduplicationHashes(
+        const zkutil::ZooKeeperPtr & zookeeper, const StorageSharedMergeTree & storage, const std::vector<KeeperDropRange> & ranges);
 
 private:
     void run();
@@ -63,7 +93,7 @@ private:
         const zkutil::ZooKeeperPtr & zookeeper, const String & partition_id, const String & range_name,
         const MergeTreePartInfo & range);
 
-    static constexpr size_t HASHES_BATCH = 100;
+    static constexpr size_t HASHES_BATCH = 100;   /// Removals per request (the reads follow `keeper_multiread_batch_size`).
     static constexpr size_t MAX_PARTS_PER_BATCH = 100;
     static constexpr size_t MAX_ITERATIONS = 10000;
 
