@@ -20,7 +20,7 @@ public:
         const String & remote_path_,
         UInt64 size_,
         const String & endpoint_uri_,
-        const String & namespace_,
+        const String & namespace_str,
         const DataSourceDescription & data_source_description_);
 
     UInt64 getSize() const override { return size; }
