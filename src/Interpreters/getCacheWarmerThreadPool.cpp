@@ -12,13 +12,13 @@ namespace CurrentMetrics
     extern const Metric SharedMergeTreeThreadsScheduled;
 }
 
+namespace DB
+{
+
 namespace Setting
 {
     extern const SettingsUInt64 cache_warmer_threads;
 }
-
-namespace DB
-{
 
 namespace
 {
