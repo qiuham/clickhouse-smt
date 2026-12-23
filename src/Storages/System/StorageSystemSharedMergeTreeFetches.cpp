@@ -24,9 +24,8 @@ ColumnsDescription StorageSystemSharedMergeTreeFetches::getColumnsDescription()
         {"database", std::make_shared<DataTypeString>(), "Name of the database."},
         {"table", std::make_shared<DataTypeString>(), "Name of the table."},
         {"part_name", std::make_shared<DataTypeString>(), "Name of the part being loaded."},
-        {"source", std::make_shared<DataTypeString>(), "Where the metadata of the part comes from: the shared disk."},
+        {"source", std::make_shared<DataTypeString>(), "Where this load fetches the metadata from: 'peer' (another replica; the files it does not have are still read from the shared disk) or 'disk' (the shared disk). Empty while it is only queued."},
         {"elapsed", std::make_shared<DataTypeFloat64>(), "Seconds since the load started."},
-        {"progress", std::make_shared<DataTypeFloat64>(), "Progress of the load, 0 to 1 (not measured yet: 0)."},
     };
 }
 
@@ -42,7 +41,6 @@ void StorageSystemSharedMergeTreeFetches::fillData(MutableColumns & res_columns,
             res_columns[i++]->insert(part_name);
             res_columns[i++]->insert(source);
             res_columns[i++]->insert(elapsed);
-            res_columns[i++]->insert(0.0);
         }
     });
 }

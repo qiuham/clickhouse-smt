@@ -1,5 +1,7 @@
 #include <Storages/SharedMergeTree/VirtualParts.h>
 
+#include <Storages/MergeTree/PatchParts/PatchPartsUtils.h>
+
 #include <algorithm>
 #include <string_view>
 #include <unordered_set>
@@ -70,6 +72,10 @@ Strings VirtualParts::applyListing(const Strings & listed_partitions, UInt64 rou
     {
         listing_round = round;
         listing_zxid = std::max(listing_zxid, view_zxid);
+        number_of_partitions = std::ranges::count_if(listed_partitions, [](const String & partition_id)
+        {
+            return !isPatchPartitionId(partition_id);
+        });
     }
     return absent;
 }
@@ -139,6 +145,10 @@ bool VirtualParts::applyLeaderSnapshot(
     {
         listing_round = round;
         listing_zxid = std::max(listing_zxid, view_zxid);
+        number_of_partitions = std::ranges::count_if(new_partitions, [](const auto & entry)
+        {
+            return !isPatchPartitionId(entry.first);
+        });
     }
     alter_partition_version = std::max(alter_partition_version, alter_version);
     return true;
@@ -216,6 +226,14 @@ std::optional<VirtualParts::Partition> VirtualParts::get(const String & partitio
     if (it == partitions.end())
         return {};
     return it->second;
+}
+
+std::optional<size_t> VirtualParts::getNumberOfPartitionsInKeeper() const
+{
+    std::lock_guard lock(mutex);
+    if (listing_round == 0)
+        return {};
+    return number_of_partitions;
 }
 
 }

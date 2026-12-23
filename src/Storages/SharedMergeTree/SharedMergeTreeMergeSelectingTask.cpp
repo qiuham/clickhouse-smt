@@ -793,6 +793,7 @@ ClaimedIntentionPtr SharedMergeTreeMergeSelectingTask::claim(
     state = std::move(*read);
 
     claimed->finished = false;
+    claimed->assigned_parts.add(claimed->state.intention.sources.size());
     ProfileEvents::increment(ProfileEvents::SharedMergeTreeMergeMutationAssignmentSuccessful);
     LOG_DEBUG(log, "Claimed merge of {} parts into {}", intention.sources.size(), intention.result_name);
     return claimed;
@@ -864,6 +865,7 @@ void SharedMergeTreeMergeSelectingTask::takeOverIntentions()
             LOG_INFO(log, "Took over intention {} of replica {}", intention.result_name, intention.replica);
             claimed->state = std::move(*read);
             claimed->finished = false;   /// From now on given up (released) unless executed.
+            claimed->assigned_parts.add(claimed->state.intention.sources.size());
 
             /// Execute it if this replica has all the sources and they are all still locked by it; otherwise give it up:
             /// the destructor of `claimed` releases the intention and unlocks the sources (any replica can select them again).

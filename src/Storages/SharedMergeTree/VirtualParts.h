@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 
 
@@ -101,6 +102,11 @@ public:
 
     static bool isNewer(const Coordination::Stat & lhs, const Coordination::Stat & rhs);
 
+    /// The number of partitions the last listing (or leader snapshot) had, without the patch partitions. Empty before the
+    /// first listing: a table that knows nothing yet is not a table without partitions. Maintained by applyListing() and
+    /// applyLeaderSnapshot(), read in constant time.
+    std::optional<size_t> getNumberOfPartitionsInKeeper() const;
+
 private:
     mutable std::mutex mutex;
     Partitions partitions;
@@ -108,6 +114,7 @@ private:
     UInt64 listing_round = 0;
     int64_t listing_zxid = 0;
     Int32 alter_partition_version = 0;
+    size_t number_of_partitions = 0;
 };
 
 }

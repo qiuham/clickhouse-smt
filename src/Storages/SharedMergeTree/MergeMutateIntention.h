@@ -4,9 +4,15 @@
 #include <Core/Types.h>
 #include <Storages/MergeTree/MergeType.h>
 #include <Storages/MergeTree/FutureMergedMutatedPart.h>
+#include <Common/CurrentMetrics.h>
 
 #include <memory>
 
+
+namespace CurrentMetrics
+{
+    extern const Metric SharedMergeTreeAssignedCurrentParts;
+}
 
 namespace DB
 {
@@ -92,6 +98,9 @@ struct ClaimedIntention
     bool finished = false;
     /// Counted in the live intentions of the storage (one count per holder: a takeover back to this replica adds one).
     bool registered_live = false;
+    /// The source parts locked by the merge or mutation, counted once the claim (or takeover) is confirmed ours; the parts are
+    /// unlocked when the intention is published or released. Only the sources, not the patch parts.
+    CurrentMetrics::Increment assigned_parts{CurrentMetrics::SharedMergeTreeAssignedCurrentParts, 0};
 
     explicit ClaimedIntention(StorageSharedMergeTree & storage_) : storage(storage_) {}
     ~ClaimedIntention();

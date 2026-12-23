@@ -14,6 +14,7 @@
 #include <Storages/SharedMergeTree/MergeWorker.h>
 #include <Storages/SharedMergeTree/OutdatedPartsQuorumThread.h>
 #include <Storages/SharedMergeTree/PartsKillerThread.h>
+#include <Storages/SharedMergeTree/SharedMergeTreePartsRemover.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeInterserverEndpoints.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergeSelectingTask.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
@@ -53,6 +54,12 @@ class CommittedSteps;
 class DatabaseDDLOperations;
 class IDatabase;
 enum class LoadStatus : uint8_t;
+
+/// Whether `relative_path` (a file of a part, relative to its directory; of a projection: relative to the part with the
+/// projection directory) is one of the in-memory metadata / index files that loadColumnsChecksumsIndexes() reads. These are
+/// fetched from a peer (step 11); everything else (the column data, the marks, the skip indexes, the statistics, a file not
+/// known here) is read from the shared disk. The sender and the receiver of the peer fetch both use it.
+bool isPartInMemoryDataFile(const String & relative_path);
 
 /** SharedMergeTree: all replicas share one copy of the data on a disk of type `s3_with_keeper` (the files of the parts are
   * Keeper nodes of the disk, see MetadataStorageFromKeeper) and one set of parts in Keeper. It is ReplicatedMergeTree without
@@ -155,6 +162,9 @@ public:
     String getZooKeeperPath() const { return zookeeper_path; }
     String getReplicaName() const { return replica_name; }
     bool isTableReadOnly() const { return is_readonly; }
+    /// The number of partitions the last listing (or leader snapshot) had, without the patch partitions; empty before the
+    /// first listing (the async metrics do not count a table that knows nothing yet).
+    std::optional<size_t> getNumberOfPartitionsInKeeper() const { return parts_updater.getNumberOfPartitionsInKeeper(); }
     /// The setting `table_readonly`: as StorageMergeTree, no foreground modifications and no merges or mutations.
     bool isReadonlyBySetting() const;
     Int32 getMinMetadataVersionOfLocalParts() const;
@@ -217,6 +227,9 @@ public:
     bool tryFetchPartMetadataFromPeers(
         const String & partition_id, const String & part_name, const String & record_value, int64_t record_czxid, bool startup,
         std::map<String, String> & file_content_overrides);
+    /// Whether the peer fetch is even attempted for a load: the settings `..._from_replicas` and `..._from_replicas_on_startup`.
+    /// The one place that decides it, used by the updater to tell "peer" from "disk" in the fetch source.
+    bool shouldTryFetchPartMetadataFromPeers(bool startup) const;
     /// Reads the max block number of every original partition from Keeper: the query boundary (openai M1).
     PartitionIdToMaxBlockPtr readMaxBlockNumbersFromKeeper() const;
     /// The remote wait of design 5.7 (a data change, OPTIMIZE or a partition command with `= 2/3`): first the caller proves the
@@ -351,6 +364,8 @@ public:
     AggregatedMetrics::GlobalSum reported_outdated_parts{CurrentMetrics::SharedMergeTreeOutdatedPartsInKeeper};
     AggregatedMetrics::GlobalSum reported_condemned_parts{CurrentMetrics::SharedMergeTreeCondemnedPartsInKeeper};
     AggregatedMetrics::GlobalSum reported_broken_condemned_parts{CurrentMetrics::SharedMergeTreeBrokenCondemnedPartsInKeeper};
+    /// The condemned records this replica tried and could not remove (M8): kept here, not on the short-lived remover.
+    CondemnedLeftovers condemned_leftovers;
 
     const String zookeeper_path;
     const String replica_name;

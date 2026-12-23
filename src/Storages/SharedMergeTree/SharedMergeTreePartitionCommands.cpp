@@ -552,7 +552,7 @@ std::optional<SourceParts> readSourceParts(
             && std::ranges::none_of(drop_ranges, [&](const auto & drop) { return drop.contains(*info); }))
             paths.push_back(partition_path / child);
     }
-    const auto records = tryGetInBatches(zookeeper, paths, storage.getContext());
+    const auto records = tryGetInBatches(zookeeper, paths);
     for (size_t i = 0; i < paths.size(); ++i)
     {
         if (records[i].error == Coordination::Error::ZNONODE)
@@ -831,7 +831,7 @@ void addHashRemovals(const StorageSharedMergeTree & storage, const zkutil::ZooKe
     for (const auto & hash_name : hashes)
         if (ReduceBlockingPartsTask::isDeduplicationHashOf(partition_id, hash_name))
             paths.push_back(hashes_path / hash_name);
-    const auto nodes = tryGetInBatches(zookeeper, paths, storage.getContext());
+    const auto nodes = tryGetInBatches(zookeeper, paths);
     for (size_t i = 0; i < paths.size(); ++i)
     {
         const auto & node = nodes[i];
@@ -860,7 +860,7 @@ void clearHashesOfCommittedRanges(const StorageSharedMergeTree & storage, const 
     try
     {
         auto zookeeper = storage.getZooKeeper();
-        const auto nodes = tryGetInBatches(zookeeper, range_paths, storage.getContext());
+        const auto nodes = tryGetInBatches(zookeeper, range_paths);
         std::vector<KeeperDropRange> ranges;
         for (size_t i = 0; i < range_paths.size(); ++i)
         {

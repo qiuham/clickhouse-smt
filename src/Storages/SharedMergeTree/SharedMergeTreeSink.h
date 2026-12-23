@@ -68,8 +68,7 @@ public:
     /// `shared_merge_tree_memo_ids_remove_timeout_seconds`), with Keeper time only. Returns the number of removed buckets.
     /// The memo protocol belongs to the writer, as ReplicatedMergeTreeCleanupThread::clearOldBlocks to the deduplication.
     static size_t clearOldMemoIds(
-        const zkutil::ZooKeeperPtr & zookeeper, const String & zookeeper_path, Int64 remove_timeout_seconds, size_t read_batch_size,
-        LoggerPtr log);
+        const zkutil::ZooKeeperPtr & zookeeper, const String & zookeeper_path, Int64 remove_timeout_seconds, LoggerPtr log);
 
 private:
     struct PartToCommit

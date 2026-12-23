@@ -1,7 +1,6 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeInterserverEndpoints.h>
 
 #include <Storages/StorageSharedMergeTree.h>
-#include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeAddress.h>
 #include <Interpreters/Context.h>
@@ -682,23 +681,21 @@ void SharedMergeTreeDataPartsFetchEndpoint::processQuery(const HTMLForm & params
             {
                 PartFetchFile file;
                 file.relative_path = relative_path;
-                /// In-memory metadata and index files only: the column data stays on S3 (design 5.4).
-                auto is_data_file = [](const String & path)
-                {
-                    /// `data.packed` holds all the files of a Packed part, also the columns.
-                    return fs::path(path).filename() == DataPartStorageOnDiskPacked::DATA_FILE_NAME || path.ends_with(".bin") || path.ends_with(".mrk") || path.ends_with(".mrk2") || path.ends_with(".mrk3")
-                        || path.ends_with(".cmrk") || path.ends_with(".cmrk2") || path.ends_with(".cmrk3");
-                };
-                if (is_data_file(file.relative_path))
+                /// In-memory metadata and index files only: the column data, the marks, the skip and inverted indexes and the
+                /// statistics stay on S3 (design 5.4). The sender and the receiver use the same whitelist.
+                if (!isPartInMemoryDataFile(file.relative_path))
                     continue;
                 const String disk_path = part_path + "/" + file.relative_path;
                 size_t file_size = 0;
                 /// Check the cached real record's size BEFORE reading anything; a miss or a huge file simply stays on S3.
                 if (!metadata_storage->getCachedFileSize(disk_path, file_size))
                     continue;
-                if (file_size > MAX_PART_FETCH_FILE_BYTES || total_bytes + file_size > MAX_PART_FETCH_TOTAL_BYTES
-                    || response.files.size() >= MAX_PART_FETCH_FILES)
+                /// The total budget is spent, or the number of files is at the limit: nothing more is selected.
+                if (total_bytes >= MAX_PART_FETCH_TOTAL_BYTES || response.files.size() >= MAX_PART_FETCH_FILES)
                     break;
+                /// One file too big, or it does not fit into what is left: skip it and look for smaller ones.
+                if (file_size > MAX_PART_FETCH_FILE_BYTES || total_bytes + file_size > MAX_PART_FETCH_TOTAL_BYTES)
+                    continue;
                 try
                 {
                     auto buf = disk->readFile(disk_path, read_settings);

@@ -9,6 +9,7 @@
 #include <Interpreters/Context.h>
 #include <Common/escapeForFileName.h>
 #include <Common/logger_useful.h>
+#include <Common/ProfileEvents.h>
 #include <Core/UUID.h>
 #include <IO/WriteHelpers.h>
 
@@ -18,6 +19,11 @@
 #include <unordered_set>
 
 namespace fs = std::filesystem;
+
+namespace ProfileEvents
+{
+    extern const Event MetadataFromKeeperCleanupTransactionCommit;
+}
 
 namespace DB
 {
@@ -406,6 +412,7 @@ int64_t KeeperBlobManager::releaseLeases(zkutil::ZooKeeper & zookeeper, const St
                 }
 
                 Coordination::Responses responses;
+                ProfileEvents::increment(ProfileEvents::MetadataFromKeeperCleanupTransactionCommit);
                 auto code = zookeeper.tryMultiNoThrow(requests, responses);
                 if (code == Coordination::Error::ZOK)
                 {

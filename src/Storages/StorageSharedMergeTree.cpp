@@ -57,6 +57,8 @@
 #include <Databases/DatabaseReplicated.h>
 #include <Interpreters/DatabaseCatalog.h>
 
+#include <algorithm>
+
 
 namespace ProfileEvents
 {
@@ -157,6 +159,21 @@ namespace ErrorCodes
     extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_PERMANENTLY_READ_ONLY;
     extern const int TABLE_IS_READ_ONLY;
+}
+
+bool isPartInMemoryDataFile(const String & relative_path)
+{
+    const fs::path path = relative_path;
+    /// The part itself, or one of its projections, which has the same files.
+    const fs::path directory = path.parent_path();
+    if (!directory.empty() && (directory.has_parent_path() || directory.extension() != ".proj"))
+        return false;
+    const String name = path.filename();
+    return std::ranges::contains(IMergeTreeDataPart::getCommonMetadataFiles(), name)
+        || name == IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME
+        || name == PatchPartIndex::FILENAME
+        || name == "primary" + getIndexExtension(false) || name == "primary" + getIndexExtension(true)
+        || (name.starts_with("minmax_") && name.ends_with(".idx"));
 }
 
 namespace
@@ -1284,6 +1301,7 @@ void StorageSharedMergeTree::shutdown(bool)
     reported_outdated_parts.set(0);
     reported_condemned_parts.set(0);
     reported_broken_condemned_parts.set(0);
+    condemned_leftovers.clear();
 }
 
 void StorageSharedMergeTree::registerInterserverEndpoint(const String & endpoint_id, InterserverIOEndpointPtr endpoint)
@@ -2056,16 +2074,19 @@ bool StorageSharedMergeTree::tryLoadMetadataCacheHint(
     return false;
 }
 
+bool StorageSharedMergeTree::shouldTryFetchPartMetadataFromPeers(bool startup) const
+{
+    const auto settings = getSettings();
+    const bool on_startup = (*settings)[MergeTreeSetting::shared_merge_tree_try_fetch_part_in_memory_data_from_replicas_on_startup];
+    const bool enabled = (*settings)[MergeTreeSetting::shared_merge_tree_try_fetch_part_in_memory_data_from_replicas];
+    return startup ? on_startup : enabled;
+}
+
 bool StorageSharedMergeTree::tryFetchPartMetadataFromPeers(
     const String & partition_id, const String & part_name, const String & record_value, int64_t record_czxid, bool startup,
     std::map<String, String> & file_content_overrides)
 {
     file_content_overrides.clear();
-    const auto settings = getSettings();
-    const bool on_startup = (*settings)[MergeTreeSetting::shared_merge_tree_try_fetch_part_in_memory_data_from_replicas_on_startup];
-    const bool enabled = (*settings)[MergeTreeSetting::shared_merge_tree_try_fetch_part_in_memory_data_from_replicas];
-    if (startup ? !on_startup : !enabled)
-        return false;
     if (!getKeeperMetadataForHints(*this))
         return false;
     PartRecord parsed_record;
@@ -2093,7 +2114,11 @@ bool StorageSharedMergeTree::tryFetchPartMetadataFromPeers(
         snapshot = replica_set.get(zookeeper, /*fresh=*/ true);
         candidates = orderPeerCandidates(*this, *snapshot, seed, full, 0);
     }
+    if (candidates.empty())
+        return false;
 
+    /// Now a peer is actually asked: until this point the load only read local state (and may still fall back to the disk).
+    parts_updater.setFetchSource(part_name, record_czxid, "peer");
     for (const auto * replica : candidates)
     {
         PartFetchRequest request{
@@ -2118,7 +2143,11 @@ bool StorageSharedMergeTree::tryFetchPartMetadataFromPeers(
             std::map<String, String> overrides;
             for (const auto & file : response.files)
             {
+                /// The path check is kept; then the same whitelist as the sender: an old or a hostile peer must not supply
+                /// anything else (a file not known here is not an in-memory metadata file).
                 if (file.relative_path.empty() || file.relative_path.contains(".."))
+                    continue;
+                if (!isPartInMemoryDataFile(file.relative_path))
                     continue;
                 const String disk_path = (fs::path(relative_data_path) / part_name / file.relative_path).string();
                 overrides.emplace(disk_path, file.content);

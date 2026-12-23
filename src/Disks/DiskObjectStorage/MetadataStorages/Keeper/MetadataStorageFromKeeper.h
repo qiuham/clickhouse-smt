@@ -168,6 +168,9 @@ private:
     /// The main session of the server (Context::getZooKeeper() or the auxiliary one): it is re-initialized with initSession()
     /// on every new session, which is what `check_session_valid` of the commit multi relies on.
     zkutil::ZooKeeperPtr getZooKeeper() const;
+    /// Observes the session `getZooKeeper()` got and counts a reconnect when it changes to a new one (not the first one, and
+    /// not a late thread still holding the previous one). An approximation: one reconnect per real change of the session.
+    void noteSession(Int64 session_id) const;
 
     /// Proof records of commit() (`<root>/_transactions/<ServerUUID>/<escaped disk name>`). Only this instance registers and
     /// removes records of this namespace, and never a record that it still waits for (`pending_transactions`); another disk with
@@ -295,6 +298,11 @@ private:
     mutable std::unordered_map<String, ParsedBlobsList> parsed_blobs_lists;
     /// Reported to CurrentMetrics::SharedMergeTreeBlobRefCounterNodes (summed over the disks of the server).
     std::atomic<Int64> reported_refcount_nodes{0};
+
+    /// The current and the previous session id of `getZooKeeper()`, for noteSession().
+    mutable std::atomic<Int64> last_session{0};
+    mutable std::mutex session_mutex;
+    mutable Int64 previous_session = 0;   /// Under session_mutex.
 
     LoggerPtr log;
 

@@ -1,6 +1,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeMutations.h>
 
 #include <Storages/StorageSharedMergeTree.h>
+#include <Storages/SharedMergeTree/KeeperMultiRead.h>
 #include <Storages/MergeTree/AlterConversions.h>
 #include <Storages/MergeTree/MergeList.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
@@ -10,7 +11,6 @@
 #include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/DDLTask.h>
 #include <Interpreters/ProcessList.h>
-#include <Core/ServerSettings.h>
 #include <Parsers/ASTAlterQuery.h>
 #include <Parsers/ASTLiteral.h>
 #include <Parsers/ASTPartition.h>
@@ -32,11 +32,6 @@
 
 namespace DB
 {
-
-namespace ServerSetting
-{
-    extern const ServerSettingsUInt64 keeper_multiread_batch_size;
-}
 
 namespace MergeTreeSetting
 {
@@ -338,11 +333,12 @@ void SharedMergeTreeMutations::updateImpl(const zkutil::ZooKeeperPtr & zookeeper
         old = by_znode;
     }
 
-    /// The stat of every entry, then the value of the new and changed ones.
+    /// The stat of every entry, then the value of the new and changed ones. Each entry is decided on its own (no two entries are
+    /// compared for one snapshot), so the reads are batched like any other multi-read.
     Strings paths;
     for (const auto & name : names)
         paths.push_back(fs::path(path) / name);
-    auto stats = zookeeper->exists(paths);
+    auto stats = existsInBatches(zookeeper, paths);
     Strings to_read;
     std::vector<size_t> to_read_index;
     for (size_t i = 0; i < names.size(); ++i)
@@ -358,7 +354,7 @@ void SharedMergeTreeMutations::updateImpl(const zkutil::ZooKeeperPtr & zookeeper
             to_read_index.push_back(i);
         }
     }
-    auto values = zookeeper->tryGet(to_read);
+    auto values = tryGetInBatches(zookeeper, to_read);
 
     std::map<String, StatusPtr> fresh;
     for (size_t i = 0; i < names.size(); ++i)
@@ -408,7 +404,7 @@ void SharedMergeTreeMutations::updateImpl(const zkutil::ZooKeeperPtr & zookeeper
         Strings partition_ids(partitions.begin(), partitions.end());
         for (const auto & partition_id : partition_ids)
             partition_paths.push_back(fs::path(storage.zookeeper_path) / "block_numbers" / partition_id);
-        auto partition_stats = zookeeper->exists(partition_paths);
+        auto partition_stats = existsInBatches(zookeeper, partition_paths);
         for (size_t i = 0; i < partition_ids.size(); ++i)
             if (partition_stats[i].error == Coordination::Error::ZOK)
                 instances[partition_ids[i]] = partition_stats[i].stat.czxid;
@@ -1036,7 +1032,7 @@ void SharedMergeTreeMutations::truncate(const zkutil::ZooKeeperPtr & zookeeper)
         zookeeper->get(fs::path(storage.zookeeper_path) / "alter_partition_version", &partition_commands_stat);
 
         /// What still holds an ALTER entry: an active or outdated part older than its structure version, or an intention that may
-        /// still apply it. Read directly from Keeper in pages of `keeper_multiread_batch_size`.
+        /// still apply it. Read directly from Keeper in batches of `keeper_multiread_batch_size` (0: one request).
         Int32 min_part_metadata_version = std::numeric_limits<Int32>::max();
         bool intention_of_mutation = false;
         /// A record or an intention listed but gone before it was read: a merge may have just replaced it by a result whose
@@ -1045,7 +1041,6 @@ void SharedMergeTreeMutations::truncate(const zkutil::ZooKeeperPtr & zookeeper)
         bool parts_changing = false;
         {
             const fs::path parts_path = fs::path(storage.zookeeper_path) / "parts";
-            size_t page = storage.getContext()->getServerSettings()[ServerSetting::keeper_multiread_batch_size];
             Strings record_paths;
             for (const auto & partition_id : zookeeper->getChildren(parts_path))
             {
@@ -1067,26 +1062,20 @@ void SharedMergeTreeMutations::truncate(const zkutil::ZooKeeperPtr & zookeeper)
                     record_paths.push_back(parts_path / partition_id / name);
                 }
             }
-            if (page == 0)
-                page = std::max<size_t>(1, record_paths.size());
-            for (size_t begin = 0; begin < record_paths.size(); begin += page)
+            auto values = tryGetInBatches(zookeeper, record_paths);
+            for (size_t i = 0; i < record_paths.size(); ++i)
             {
-                Strings paths(record_paths.begin() + begin, record_paths.begin() + std::min(record_paths.size(), begin + page));
-                auto values = zookeeper->tryGet(paths);
-                for (size_t i = 0; i < paths.size(); ++i)
+                if (values[i].error == Coordination::Error::ZNONODE)
                 {
-                    if (values[i].error == Coordination::Error::ZNONODE)
-                    {
-                        parts_changing = true;   /// Gone meanwhile.
-                        continue;
-                    }
-                    if (values[i].error != Coordination::Error::ZOK)
-                        throw zkutil::KeeperException::fromPath(values[i].error, paths[i]);
-                    if (MergeMutateIntention::isIntention(fs::path(paths[i]).filename()))
-                        intention_of_mutation |= MergeMutateIntention::parse(values[i].data).isMutation();
-                    else
-                        min_part_metadata_version = std::min(min_part_metadata_version, StorageSharedMergeTree::PartRecord::parse(values[i].data).metadata_version);
+                    parts_changing = true;   /// Gone meanwhile.
+                    continue;
                 }
+                if (values[i].error != Coordination::Error::ZOK)
+                    throw zkutil::KeeperException::fromPath(values[i].error, record_paths[i]);
+                if (MergeMutateIntention::isIntention(fs::path(record_paths[i]).filename()))
+                    intention_of_mutation |= MergeMutateIntention::parse(values[i].data).isMutation();
+                else
+                    min_part_metadata_version = std::min(min_part_metadata_version, StorageSharedMergeTree::PartRecord::parse(values[i].data).metadata_version);
             }
         }
         if (intention_of_mutation)
@@ -1097,7 +1086,7 @@ void SharedMergeTreeMutations::truncate(const zkutil::ZooKeeperPtr & zookeeper)
             Strings paths;
             for (const auto & batch : batches)
                 paths.push_back(outdated_path / batch);
-            auto values = zookeeper->tryGet(paths);
+            auto values = tryGetInBatches(zookeeper, paths);
             for (size_t i = 0; i < values.size(); ++i)
             {
                 if (values[i].error == Coordination::Error::ZNONODE)

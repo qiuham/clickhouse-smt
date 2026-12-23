@@ -10,9 +10,14 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/DatabaseCatalog.h>
 #include <Storages/MergeTree/MergeTreePartInfo.h>
+#include <Storages/MergeTree/checkDataPart.h>
+#include <Storages/SharedMergeTree/KeeperMultiRead.h>
 #include <Storages/StorageProxy.h>
 #include <Storages/StorageSharedMergeTree.h>
+#include <Common/Exception.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
+#include <Common/logger_useful.h>
+#include <new>
 
 
 namespace DB
@@ -38,41 +43,74 @@ void StorageSystemSharedMergeTreeCondemnedParts::fillData(MutableColumns & res_c
     auto component_guard = Coordination::setCurrentComponent("StorageSystemSharedMergeTreeCondemnedParts::fillData");
     forEachSharedMergeTree(context, [&](const String & database, const String & table, StorageSharedMergeTree & storage)
     {
-        /// A table without Keeper now is left out (the others are shown).
-        zkutil::ZooKeeperPtr zookeeper;
+        /// Only the Keeper reads are guarded. Writing the result is outside the guard: an allocation failure there is not a
+        /// Keeper read error. A table whose Keeper read fails is left out; a query cancellation still goes through.
+        Strings names;
+        std::vector<Coordination::GetResponse> responses;
+        std::vector<Coordination::ExistsResponse> locks;
         try
         {
-            zookeeper = storage.getZooKeeper();
+            auto zookeeper = storage.getZooKeeper();
+            const fs::path parent = fs::path(storage.getZooKeeperPath()) / "condemned_parts";
+            if (zookeeper->tryGetChildren(parent, names) != Coordination::Error::ZOK)
+                return;
+            Strings paths;
+            Strings lock_paths;
+            for (const auto & name : names)
+            {
+                paths.push_back(parent / name);
+                lock_paths.push_back(parent / name / "lock");
+            }
+            responses = tryGetInBatches(zookeeper, paths);
+            locks = existsInBatches(zookeeper, lock_paths);
+
+            /// All the responses are checked before anything is written: a read error must not leave a half-written table.
+            for (size_t n = 0; n < responses.size(); ++n)
+            {
+                if (responses[n].error == Coordination::Error::ZNONODE)
+                    continue;   /// Removed just now.
+                if (responses[n].error != Coordination::Error::ZOK)
+                {
+                    LOG_WARNING(getLogger("StorageSystemSharedMergeTreeCondemnedParts"),
+                        "Cannot read the condemned parts of table {}.{}: {}", database, table, responses[n].error);
+                    return;
+                }
+                /// Only a missing node means "not locked": any other error of the lock read is a read error, not `locked = 0`.
+                if (locks[n].error != Coordination::Error::ZOK && locks[n].error != Coordination::Error::ZNONODE)
+                {
+                    LOG_WARNING(getLogger("StorageSystemSharedMergeTreeCondemnedParts"),
+                        "Cannot read the locks of the condemned parts of table {}.{}: {}", database, table, locks[n].error);
+                    return;
+                }
+            }
         }
         catch (...)
         {
+            if (isQueryCancellation(std::current_exception()) || isNotEnoughMemoryErrorCode(getCurrentExceptionCode()))
+                throw;
+            LOG_WARNING(getLogger("StorageSystemSharedMergeTreeCondemnedParts"),
+                "Cannot read the condemned parts of table {}.{}: {}", database, table, getCurrentExceptionMessage(false));
             return;
         }
-        const fs::path parent = fs::path(storage.getZooKeeperPath()) / "condemned_parts";
-        Strings names;
-        if (zookeeper->tryGetChildren(parent, names) != Coordination::Error::ZOK)
-            return;
-        Strings paths;
-        Strings lock_paths;
-        for (const auto & name : names)
-        {
-            paths.push_back(parent / name);
-            lock_paths.push_back(parent / name / "lock");
-        }
-        auto responses = zookeeper->tryGet(paths);
-        auto locks = zookeeper->exists(lock_paths);
-        for (size_t n = 0; n < names.size(); ++n)
+
+        for (size_t n = 0; n < responses.size(); ++n)
         {
             if (responses[n].error != Coordination::Error::ZOK)
-                continue;
+                continue;   /// Removed just now.
             CondemnedPartRecord record;
             bool broken = false;
             try
             {
                 record = CondemnedPartRecord::parse(responses[n].data);
             }
+            catch (const std::bad_alloc &)
+            {
+                throw;
+            }
             catch (...)
             {
+                if (isNotEnoughMemoryErrorCode(getCurrentExceptionCode()))
+                    throw;
                 broken = true;
             }
             size_t i = 0;

@@ -25,8 +25,8 @@ ColumnsDescription StorageSystemVirtualParts::getColumnsDescription()
         {"table", std::make_shared<DataTypeString>(), "Name of the table."},
         {"partition_id", std::make_shared<DataTypeString>(), "ID of the partition."},
         {"name", std::make_shared<DataTypeString>(), "Name of the record: a part, an intention or a drop range."},
-        {"type", std::make_shared<DataTypeString>(), "Type of the record: Part, Intention, DropRange."},
-        {"state", std::make_shared<DataTypeString>(), "Whether this replica has the part in its working set: Active, Loading."},
+        {"type", std::make_shared<DataTypeString>(), "Type of the record: Part, Intention, DropRange, Unknown."},
+        {"state", std::make_shared<DataTypeString>(), "Whether this replica has the part in its working set: Active, Loading; Broken when the record is not understood."},
         {"source_parts", std::make_shared<DataTypeArray>(std::make_shared<DataTypeString>()), "Source parts of an intention."},
         {"assigned_replica", std::make_shared<DataTypeString>(), "Replica that executes an intention."},
         {"mutation_version", std::make_shared<DataTypeInt64>(), "Mutation version of an intention."},
@@ -53,6 +53,7 @@ void StorageSystemVirtualParts::fillData(MutableColumns & res_columns, ContextPt
                 Int64 mutation_version = 0;
                 Array source_parts;
                 String assigned_replica;
+                bool broken = false;
                 try
                 {
                     if (is_part)
@@ -68,16 +69,33 @@ void StorageSystemVirtualParts::fillData(MutableColumns & res_columns, ContextPt
                 }
                 catch (...) // NOLINT(bugprone-empty-catch)
                 {
-                    /// Shown empty.
+                    /// The record is not understood: shown as Broken, everything else empty.
+                    broken = true;
                 }
+
+                String type;
+                if (is_part)
+                    type = "Part";
+                else if (info)
+                    type = "DropRange";
+                else if (is_intention)
+                    type = "Intention";
+                else
+                    type = "Unknown";   /// Neither a part, nor an intention, nor a drop range.
+
+                String state;
+                if (broken)
+                    state = "Broken";   /// Even of a part that is in the working set: after a restart it cannot be loaded again.
+                else if (is_part)
+                    state = local ? "Active" : "Loading";
 
                 size_t i = 0;
                 res_columns[i++]->insert(database);
                 res_columns[i++]->insert(table);
                 res_columns[i++]->insert(partition_id);
                 res_columns[i++]->insert(name);
-                res_columns[i++]->insert(is_part ? "Part" : (info ? "DropRange" : "Intention"));
-                res_columns[i++]->insert(is_part ? (local ? "Active" : "Loading") : "");
+                res_columns[i++]->insert(type);
+                res_columns[i++]->insert(state);
                 res_columns[i++]->insert(source_parts);
                 res_columns[i++]->insert(assigned_replica);
                 res_columns[i++]->insert(mutation_version);

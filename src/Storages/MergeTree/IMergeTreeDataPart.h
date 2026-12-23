@@ -573,6 +573,9 @@ public:
     /// The list can be incomplete, in that case the remaining files should be written in any order.
     virtual Strings getPreferredFileOrder() const { return COMMON_METADATA_FILES; }
 
+    /// The common metadata files every part has (see COMMON_METADATA_FILES); the accessor for code outside this class.
+    static const Strings & getCommonMetadataFiles() { return COMMON_METADATA_FILES; }
+
     std::optional<String> getRelativePathForPrefix(const String & prefix, bool detached = false, bool broken = false) const;
 
     /// This method ignores current tmp prefix of part and returns

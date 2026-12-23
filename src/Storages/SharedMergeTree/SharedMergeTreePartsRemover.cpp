@@ -2,6 +2,7 @@
 
 #include <Storages/StorageSharedMergeTree.h>
 #include <Storages/SharedMergeTree/OutdatedPartsQuorumThread.h>
+#include <Storages/SharedMergeTree/KeeperMultiRead.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Disks/DiskCommitTransactionOptions.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
@@ -19,6 +20,9 @@
 
 #include <algorithm>
 #include <limits>
+#include <ranges>
+#include <tuple>
+#include <vector>
 
 
 namespace ProfileEvents
@@ -46,7 +50,6 @@ namespace ErrorCodes
 
 namespace ServerSetting
 {
-    extern const ServerSettingsUInt64 keeper_multiread_batch_size;
     extern const ServerSettingsNonZeroUInt64 parts_killer_max_condemned_parts_per_batch;
 }
 
@@ -64,6 +67,92 @@ String snapshotLockPath(const StorageSharedMergeTree & storage, const String & p
     return fs::path("/clickhouse/snapshot") / toString(storage.getStorageID().uuid) / part_name;
 }
 
+}
+
+UInt64 CondemnedLeftovers::beginRound()
+{
+    std::lock_guard lock(mutex);
+    return ++round;
+}
+
+Strings CondemnedLeftovers::leastRecentlyTried() const
+{
+    std::vector<std::pair<UInt64, String>> by_round;   /// (last_round, name).
+    {
+        std::lock_guard lock(mutex);
+        by_round.reserve(records.size());
+        for (const auto & [name, record] : records)
+            by_round.emplace_back(record.last_round, name);
+    }
+    /// Least recently tried first; a record never tried yet (a restarted replica) comes before the tried ones. Sorted without
+    /// the lock: the copy above is the one state of the round.
+    std::sort(by_round.begin(), by_round.end(), [](const auto & lhs, const auto & rhs)
+    {
+        return std::tie(lhs.first, lhs.second) < std::tie(rhs.first, rhs.second);
+    });
+    Strings names;
+    names.reserve(by_round.size());
+    for (auto & [_, name] : by_round)
+        names.push_back(std::move(name));
+    return names;
+}
+
+bool CondemnedLeftovers::contains(const String & name) const
+{
+    std::lock_guard lock(mutex);
+    return records.contains(name);
+}
+
+void CondemnedLeftovers::markTried(const Strings & names, UInt64 round_)
+{
+    std::lock_guard lock(mutex);
+    for (const auto & name : names)
+        if (auto it = records.find(name); it != records.end())
+            it->second.last_round = std::max(it->second.last_round, round_);
+}
+
+bool CondemnedLeftovers::setBroken(const String & name, UInt64 round_)
+{
+    std::lock_guard lock(mutex);
+    auto & record = records[name];
+    record.last_round = std::max(record.last_round, round_);
+    if (record.broken)
+        return false;
+    record.broken = true;
+    return true;
+}
+
+void CondemnedLeftovers::clearBroken(const String & name)
+{
+    std::lock_guard lock(mutex);
+    if (auto it = records.find(name); it != records.end())
+        it->second.broken = false;
+}
+
+void CondemnedLeftovers::keep(const String & name, UInt64 round_)
+{
+    std::lock_guard lock(mutex);
+    auto & record = records[name];
+    record.last_round = std::max(record.last_round, round_);
+    record.broken = false;
+}
+
+void CondemnedLeftovers::remove(const String & name)
+{
+    std::lock_guard lock(mutex);
+    records.erase(name);
+}
+
+size_t CondemnedLeftovers::brokenCount() const
+{
+    std::lock_guard lock(mutex);
+    return std::ranges::count_if(records, [](const auto & entry) { return entry.second.broken; });
+}
+
+void CondemnedLeftovers::clear()
+{
+    std::lock_guard lock(mutex);
+    records.clear();
 }
 
 SharedMergeTreePartsRemover::SharedMergeTreePartsRemover(StorageSharedMergeTree & storage_)
@@ -108,8 +197,17 @@ static Strings listCondemnedParts(zkutil::ZooKeeper & zookeeper, const String & 
 SharedMergeTreeServerThread::PartJobs SharedMergeTreePartsRemover::collect(Kind kind)
 {
     SharedMergeTreeServerThread::PartJobs jobs;
-    if (storage.is_readonly)
+    /// Read-only or shutting down: nothing is kept of an earlier responsibility.
+    if (storage.is_readonly || storage.shutdown_called)
+    {
+        if (kind == Kind::Condemned)
+        {
+            storage.condemned_leftovers.clear();
+            storage.reported_condemned_parts.set(0);
+            storage.reported_broken_condemned_parts.set(0);
+        }
         return jobs;
+    }
     auto zookeeper = storage.getZooKeeper();
     const String parent = fs::path(storage.zookeeper_path) / (kind == Kind::Condemned ? "condemned_parts" : "snapshot_parts");
 
@@ -128,71 +226,123 @@ SharedMergeTreeServerThread::PartJobs SharedMergeTreePartsRemover::collect(Kind 
         for (size_t i = 0; i < std::min(max_replicas, ranked.size()); ++i)
             participates |= ranked[i].second == storage.replica_name;
         if (!participates)
+        {
+            storage.condemned_leftovers.clear();
+            storage.reported_condemned_parts.set(0);
+            storage.reported_broken_condemned_parts.set(0);
             return jobs;
+        }
     }
 
     const auto & server_settings = storage.getContext()->getServerSettings();
     Strings names;
     size_t total = 0;
+    UInt64 round = 0;
     if (kind == Kind::Condemned)
     {
         Coordination::Stat parent_stat;
         zookeeper->exists(parent, &parent_stat);
         total = parent_stat.numChildren;
-        names = listCondemnedParts(*zookeeper, parent, total, server_settings[ServerSetting::parts_killer_max_condemned_parts_per_batch]);
+        round = storage.condemned_leftovers.beginRound();
+
+        const size_t limit = server_settings[ServerSetting::parts_killer_max_condemned_parts_per_batch];
+        const Strings old = storage.condemned_leftovers.leastRecentlyTried();
+
+        /// The listing is a prefix in Keeper's own order, longer by the leftovers, so that it has `limit` fresh records, or all
+        /// of them. The leftovers themselves are read by name, not by the listing (Keeper has no paged listing).
+        constexpr size_t max_listing = std::numeric_limits<uint32_t>::max();   /// The type of the limit in the request.
+        const size_t capped = std::min(limit, max_listing);
+        const size_t list_limit = capped + std::min(old.size(), max_listing - capped);
+        Strings fresh = listCondemnedParts(*zookeeper, parent, total, list_limit);
+        std::erase_if(fresh, [&](const String & name) { return storage.condemned_leftovers.contains(name); });
+
+        /// One record in eight of the batch on average; with a small batch, one record every few rounds. The normal records go
+        /// first; the slots they do not fill go to the leftovers, so neither side starves.
+        const size_t share = limit / 8 + (round % 8 < limit % 8 ? 1 : 0);
+        const size_t from_old = std::min(old.size(), std::max(share, limit - std::min(limit, fresh.size())));
+        auto take = [](const Strings & source, size_t count) { return Strings(source.begin(), source.begin() + std::min(count, source.size())); };
+        const Strings tried = take(old, from_old);
+        names = tried;
+        const Strings more = take(fresh, limit - from_old);
+        names.insert(names.end(), more.begin(), more.end());
+        /// Tried in this round, whatever comes of it (not understood, locked, failed): so a record that always fails does not
+        /// stay in front of the rotation.
+        storage.condemned_leftovers.markTried(tried, round);
     }
     else
         names = zookeeper->getChildren(parent);
     std::sort(names.begin(), names.end());
-    size_t read_batch = server_settings[ServerSetting::keeper_multiread_batch_size];
-    if (read_batch == 0)
-        read_batch = std::max<size_t>(1, names.size());
 
-    size_t broken = 0;
-    for (size_t begin = 0; begin < names.size(); begin += read_batch)
+    Strings paths;
+    for (const auto & name : names)
+        paths.push_back(fs::path(parent) / name);
+    auto responses = tryGetInBatches(zookeeper, paths);
+    for (size_t i = 0; i < paths.size(); ++i)
     {
-        Strings paths;
-        for (size_t i = begin; i < std::min(names.size(), begin + read_batch); ++i)
-            paths.push_back(fs::path(parent) / names[i]);
-        auto responses = zookeeper->tryGet(paths);
-        for (size_t i = 0; i < paths.size(); ++i)
+        if (responses[i].error == Coordination::Error::ZNONODE)
         {
-            if (responses[i].error == Coordination::Error::ZNONODE)
-                continue;
-            if (responses[i].error != Coordination::Error::ZOK)
-                throw zkutil::KeeperException::fromPath(responses[i].error, paths[i]);
-            CondemnedPartRecord record;
+            if (kind == Kind::Condemned)
+                storage.condemned_leftovers.remove(names[i]);   /// Gone already.
+            continue;
+        }
+        if (responses[i].error != Coordination::Error::ZOK)
+            throw zkutil::KeeperException::fromPath(responses[i].error, paths[i]);
+        CondemnedPartRecord record;
+        try
+        {
+            record = CondemnedPartRecord::parse(responses[i].data);
+        }
+        catch (...)
+        {
+            if (kind == Kind::Condemned)
+            {
+                /// Not understood: left in Keeper, counted as broken, and retried by the rotation.
+                if (storage.condemned_leftovers.setBroken(names[i], round))
+                    tryLogCurrentException(log, "Cannot parse the record of condemned part " + paths[i]);
+            }
+            continue;
+        }
+        if (kind == Kind::Condemned)
+            storage.condemned_leftovers.clearBroken(names[i]);   /// Parsed now, whatever the result is.
+
+        /// Every part goes to the pool ("executed from multiple threads"); counted when the pool takes it.
+        jobs.push_back([remover = *this, kind, zookeeper, name = names[i], stat = responses[i].stat,
+                        value = responses[i].data, record, round]() mutable
+        {
+            ProfileEventTimeIncrement<Microseconds> part_elapsed(kind == Kind::Condemned
+                ? ProfileEvents::SharedMergeTreePartsKillerPartsMicroseconds
+                : ProfileEvents::SharedMergeTreeSnapshotPartsCleanerPartsMicroseconds);
+            Result result = Result::Failed;
             try
             {
-                record = CondemnedPartRecord::parse(responses[i].data);
+                result = remover.processPart(kind, zookeeper, name, stat, value, record);
             }
             catch (...)
             {
-                /// Not understood: counted and left as it is.
-                ++broken;
-                tryLogCurrentException(log, "Cannot parse the record of part " + names[begin + i]);
-                continue;
+                /// An exception also enters the rotation (a session loss, an unknown outcome): the record is retried like a
+                /// locked or failed one instead of leaving the round with no trace of it.
+                if (kind == Kind::Condemned)
+                    remover.storage.condemned_leftovers.keep(name, round);
+                throw;
             }
-
-            /// Every part goes to the pool ("executed from multiple threads"); counted when the pool takes it.
-            jobs.push_back([remover = *this, kind, zookeeper, name = names[begin + i], stat = responses[i].stat,
-                            value = responses[i].data, record]() mutable
+            if (kind == Kind::Condemned)
             {
-                ProfileEventTimeIncrement<Microseconds> part_elapsed(kind == Kind::Condemned
-                    ? ProfileEvents::SharedMergeTreePartsKillerPartsMicroseconds
-                    : ProfileEvents::SharedMergeTreeSnapshotPartsCleanerPartsMicroseconds);
-                if (remover.processPart(kind, zookeeper, name, stat, value, record) == Result::Removed)
-                    ProfileEvents::increment(kind == Kind::Condemned
-                        ? ProfileEvents::SharedMergeTreeCondemnedPartsRemoved
-                        : ProfileEvents::SharedMergeTreeSnapshotPartsRemoved);
-            });
-        }
+                if (result == Result::Removed || result == Result::MovedToSnapshot)
+                    remover.storage.condemned_leftovers.remove(name);
+                else if (result == Result::Failed || result == Result::Skipped)
+                    remover.storage.condemned_leftovers.keep(name, round);   /// Retried by the rotation.
+                if (result == Result::Removed)
+                    ProfileEvents::increment(ProfileEvents::SharedMergeTreeCondemnedPartsRemoved);
+            }
+            else if (result == Result::Removed)
+                ProfileEvents::increment(ProfileEvents::SharedMergeTreeSnapshotPartsRemoved);
+        });
     }
 
     if (kind == Kind::Condemned)
     {
         storage.reported_condemned_parts.set(total);
-        storage.reported_broken_condemned_parts.set(broken);
+        storage.reported_broken_condemned_parts.set(storage.condemned_leftovers.brokenCount());
     }
     return jobs;
 }

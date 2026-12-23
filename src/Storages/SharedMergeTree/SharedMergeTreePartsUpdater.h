@@ -138,11 +138,16 @@ public:
     void notifyAppliedView() const { applied_view_cv.notify_all(); }
     VirtualParts::Partitions getVirtualParts() const { return virtual_parts.get().partitions; }
     std::optional<VirtualParts::Partition> getVirtualPartition(const String & partition_id) const { return virtual_parts.get(partition_id); }
+    /// The number of partitions the last listing had, without the patches (empty before the first listing).
+    std::optional<size_t> getNumberOfPartitionsInKeeper() const { return virtual_parts.getNumberOfPartitionsInKeeper(); }
 
-    /// The loads in progress (system.shared_merge_tree_fetches): part name, source ("peer" or "disk") and seconds since it
-    /// started.
+    /// The loads in progress (system.shared_merge_tree_fetches): part name, the source actually used ("peer" or "disk", empty
+    /// while it is only queued) and seconds since it started.
     std::vector<std::tuple<String, String, Float64>> getFetches() const;
     bool isFetching(const String & part_name) const;
+    /// Where a load actually fetches from ("peer" or "disk"; empty while it is only queued). Only of the load of this record
+    /// instance: a late load of an older one does not touch the entry of the newer.
+    void setFetchSource(const String & name, int64_t record_czxid, const char * source);
 
     /// What the second stage has applied here (design 6.2: the answer about a part this replica does not have).
     struct AppliedState
@@ -241,7 +246,10 @@ private:
     };
     /// Registers the part for the plan (its entry is marked as wanted by plan `plan_id`); takes the load if `take` and nobody has it.
     /// `respect_backoff`: a part whose last load failed is not taken before its delay is over.
-    Acquired acquire(const CatchUpPlan::PartToLoad & part, UInt64 plan_id, bool take, bool respect_backoff, const String & source);
+    Acquired acquire(const CatchUpPlan::PartToLoad & part, UInt64 plan_id, bool take, bool respect_backoff);
+    /// `acquire` timed and counted ("this part is selected to be loaded by this replica"): the shared entry point of the
+    /// background and the synchronous update.
+    Acquired selectPartForFullFetch(const CatchUpPlan::PartToLoad & part, UInt64 plan_id, bool take, bool respect_backoff);
     /// After the switch of a partition: its loaded parts are not kept any more (the working set has them).
     void forgetLoaded(const std::vector<CatchUpPlan::PartToLoad> & parts);
     void clearLoaded();

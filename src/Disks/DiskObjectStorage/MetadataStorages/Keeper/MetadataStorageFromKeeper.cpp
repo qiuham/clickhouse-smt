@@ -13,6 +13,7 @@
 #include <IO/WriteSettings.h>
 #include <Common/CurrentMetrics.h>
 #include <Common/ProfileEvents.h>
+#include <Common/FailPoint.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Common/logger_useful.h>
@@ -40,6 +41,7 @@ namespace ProfileEvents
     extern const Event MetadataFromKeeperCacheUpdateMicroseconds;
     extern const Event MetadataFromKeeperTransactionCommit;
     extern const Event MetadataFromKeeperTransactionCommitRetry;
+    extern const Event MetadataFromKeeperReconnects;
     extern const Event MetadataFromKeeperUpdateCacheOneLevel;
     extern const Event SharedMergeTreeBlobsListPartsWritten;
     extern const Event SharedMergeTreeBlobsListBlobsWritten;
@@ -55,6 +57,11 @@ namespace CurrentMetrics
 
 namespace DB
 {
+
+namespace FailPoints
+{
+    extern const char meta_in_keeper_create_metadata_failure[];
+}
 
 namespace
 {
@@ -74,6 +81,7 @@ namespace ErrorCodes
     extern const int DIRECTORY_ALREADY_EXISTS;
     extern const int CANNOT_RMDIR;
     extern const int LOGICAL_ERROR;
+    extern const int FAULT_INJECTED;
 }
 
 namespace
@@ -258,7 +266,23 @@ void MetadataStorageFromKeeper::applyNewSettings(
 
 zkutil::ZooKeeperPtr MetadataStorageFromKeeper::getZooKeeper() const
 {
-    return global_context->getDefaultOrAuxiliaryZooKeeper(zookeeper_name);
+    auto zookeeper = global_context->getDefaultOrAuxiliaryZooKeeper(zookeeper_name);
+    noteSession(zookeeper->getClientID());
+    return zookeeper;
+}
+
+void MetadataStorageFromKeeper::noteSession(Int64 session_id) const
+{
+    if (session_id == last_session.load(std::memory_order_relaxed))
+        return;
+    std::lock_guard lock(session_mutex);
+    /// The first session is not a reconnect. A thread that still holds the previous one does not count it again.
+    if (session_id == last_session || session_id == previous_session)
+        return;
+    if (last_session)
+        ProfileEvents::increment(ProfileEvents::MetadataFromKeeperReconnects);
+    previous_session = last_session;
+    last_session = session_id;
 }
 
 void MetadataStorageFromKeeper::startup()
@@ -1921,6 +1945,10 @@ void MetadataStorageFromKeeperTransaction::rewriteRecord(const String & path, co
 
 void MetadataStorageFromKeeperTransaction::createMetadataFile(const std::string & path, const StoredObjects & objects)
 {
+    fiu_do_on(FailPoints::meta_in_keeper_create_metadata_failure,
+    {
+        throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure in createMetadataFile");
+    });
     recordOperation([this, path, objects] { createMetadataFile(path, objects); });
     has_new_objects |= !objects.empty();
     for (const auto & object : objects)

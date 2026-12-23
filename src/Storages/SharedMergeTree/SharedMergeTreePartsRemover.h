@@ -5,7 +5,9 @@
 #include <Common/ZooKeeper/IKeeper.h>
 #include <Core/Types.h>
 
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 
 
@@ -21,6 +23,42 @@ namespace DB
 class StorageSharedMergeTree;
 struct CondemnedPartRecord;
 
+/** The records of `{table}/condemned_parts` this replica tried and could not remove (not understood, failed, locked by another
+  * one). Kept in memory only (it lives on the table, not in Keeper), so a record that blocks every listing is still retried
+  * fairly: the batch of a round is the fresh listing plus a rotation (about one in eight) of these, by the round they were last
+  * tried in. Nothing is kept when this replica stops being responsible for the cleanup (read-only, not selected, shutting down).
+  */
+struct CondemnedLeftovers
+{
+    struct Record
+    {
+        UInt64 last_round = 0;
+        bool broken = false;
+    };
+    mutable std::mutex mutex;
+    UInt64 round = 0;
+    std::map<String, Record> records;
+
+    /// One round of collect(): the rotation of the leftovers uses this number.
+    UInt64 beginRound();
+    /// The names, least recently tried first (then by name).
+    Strings leastRecentlyTried() const;
+    bool contains(const String & name) const;
+    /// Tried in this round, whatever comes of it (the ones known already: the fresh ones are added when they fail).
+    void markTried(const Strings & names, UInt64 round_);
+    /// The record could not be parsed this round. Returns whether it was not known broken before (the first discovery).
+    bool setBroken(const String & name, UInt64 round_);
+    /// The record parsed this round.
+    void clearBroken(const String & name);
+    /// The record parsed but was not removed (locked, failed, or the instance changed): keep it for another round.
+    void keep(const String & name, UInt64 round_);
+    /// Gone from Keeper, or removed.
+    void remove(const String & name);
+    /// How many of the kept records are not understood (the metric).
+    size_t brokenCount() const;
+    void clear();
+};
+
 /** Removes the parts of `{table}/condemned_parts` (PartsKillerThread, design 6.3) and of `{table}/snapshot_parts`
   * (SnapshotCleanerThread, design 6.4) from the shared disk.
   *
@@ -32,6 +70,9 @@ struct CondemnedPartRecord;
   * the record of the part (a directory created again under the same name, after FORGET, stays) [推断].
   * If one multi is too big (ZBADARGUMENTS), the files go in batches of half the size each time, every batch with the same checks
   * and the directory instance; a batch of one file that is still too big is an error and the record stays.
+  *
+  * The remover is a short-lived helper (StorageSharedMergeTree::collectCondemnedParts constructs one per round); the leftovers
+  * live on the table, in `StorageSharedMergeTree::condemned_leftovers`.
   */
 class SharedMergeTreePartsRemover
 {

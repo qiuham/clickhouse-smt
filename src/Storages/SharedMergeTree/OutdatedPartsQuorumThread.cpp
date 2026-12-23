@@ -3,11 +3,11 @@
 #include <Storages/StorageSharedMergeTree.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeInterserverEndpoints.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
+#include <Storages/SharedMergeTree/KeeperMultiRead.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeAddress.h>
 #include <Interpreters/Context.h>
 #include <Core/BackgroundSchedulePool.h>
-#include <Core/ServerSettings.h>
 #include <IO/Operators.h>
 #include <IO/ReadBufferFromString.h>
 #include <IO/ReadHelpers.h>
@@ -34,11 +34,6 @@ namespace ProfileEvents
 
 namespace DB
 {
-
-namespace ServerSetting
-{
-    extern const ServerSettingsUInt64 keeper_multiread_batch_size;
-}
 
 namespace MergeTreeSetting
 {
@@ -380,34 +375,28 @@ void OutdatedPartsQuorumThread::runImpl()
     std::vector<Batch> batches;
     size_t parts_in_keeper = 0;
     {
-        size_t read_batch = storage.getContext()->getServerSettings()[ServerSetting::keeper_multiread_batch_size];
-        if (read_batch == 0)
-            read_batch = std::max<size_t>(1, batch_names.size());
-        for (size_t begin = 0; begin < batch_names.size(); begin += read_batch)
+        Strings paths;
+        for (const auto & name : batch_names)
+            paths.push_back(table_path / "outdated_parts" / name);
+        auto responses = tryGetInBatches(zookeeper, paths);
+        for (size_t i = 0; i < paths.size(); ++i)
         {
-            Strings paths;
-            for (size_t i = begin; i < std::min(batch_names.size(), begin + read_batch); ++i)
-                paths.push_back(table_path / "outdated_parts" / batch_names[i]);
-            auto responses = zookeeper->tryGet(paths);
-            for (size_t i = 0; i < paths.size(); ++i)
+            if (responses[i].error == Coordination::Error::ZNONODE)
+                continue;
+            if (responses[i].error != Coordination::Error::ZOK)
+                throw zkutil::KeeperException::fromPath(responses[i].error, paths[i]);
+            Batch batch{.name = batch_names[i], .stat = responses[i].stat, .content = {}};
+            try
             {
-                if (responses[i].error == Coordination::Error::ZNONODE)
-                    continue;
-                if (responses[i].error != Coordination::Error::ZOK)
-                    throw zkutil::KeeperException::fromPath(responses[i].error, paths[i]);
-                Batch batch{.name = batch_names[begin + i], .stat = responses[i].stat, .content = {}};
-                try
-                {
-                    batch.content = OutdatedPartsBatch::parse(responses[i].data);
-                    parts_in_keeper += batch.content->parts.size();
-                }
-                catch (...)
-                {
-                    /// Not understood: left as it is, never moved.
-                    tryLogCurrentException(log, "Cannot parse outdated parts batch " + batch.name);
-                }
-                batches.push_back(std::move(batch));
+                batch.content = OutdatedPartsBatch::parse(responses[i].data);
+                parts_in_keeper += batch.content->parts.size();
             }
+            catch (...)
+            {
+                /// Not understood: left as it is, never moved.
+                tryLogCurrentException(log, "Cannot parse outdated parts batch " + batch.name);
+            }
+            batches.push_back(std::move(batch));
         }
     }
     storage.reported_outdated_parts.set(is_leader ? static_cast<Int64>(parts_in_keeper) : 0);
@@ -458,8 +447,7 @@ void OutdatedPartsQuorumThread::runImpl()
         try
         {
             SharedMergeTreeSink::clearOldMemoIds(zookeeper, storage.zookeeper_path,
-                (*settings)[MergeTreeSetting::shared_merge_tree_memo_ids_remove_timeout_seconds],
-                storage.getContext()->getServerSettings()[ServerSetting::keeper_multiread_batch_size], log);
+                (*settings)[MergeTreeSetting::shared_merge_tree_memo_ids_remove_timeout_seconds], log);
         }
         catch (...)
         {
@@ -556,7 +544,7 @@ void OutdatedPartsQuorumThread::moveToCondemned(
         if (candidates.empty())
             return;
 
-        auto existing = zookeeper->tryGet(condemned_paths);
+        auto existing = tryGetInBatches(zookeeper, condemned_paths);
         std::set<size_t> leave;   /// Indexes of `batch.parts` that leave the batch.
         std::vector<size_t> to_create;
         for (size_t c = 0; c < candidates.size(); ++c)

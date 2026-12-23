@@ -365,7 +365,7 @@ std::vector<KeeperDropRange> ReduceBlockingPartsTask::readDropRanges(
     }
 
     std::vector<KeeperDropRange> result;
-    const auto nodes = tryGetInBatches(zookeeper, paths, storage.getContext());
+    const auto nodes = tryGetInBatches(zookeeper, paths);
     for (size_t i = 0; i < paths.size(); ++i)
     {
         if (nodes[i].error == Coordination::Error::ZNONODE)
@@ -422,7 +422,7 @@ bool ReduceBlockingPartsTask::clearDeduplicationHashes(
         auto find_removals = [&](const Strings & paths)
         {
             std::vector<Removal> removals;
-            const auto nodes = tryGetInBatches(zookeeper, paths, storage.getContext());
+            const auto nodes = tryGetInBatches(zookeeper, paths);
             for (size_t i = 0; i < paths.size(); ++i)
             {
                 const auto & node = nodes[i];

@@ -40,6 +40,7 @@
 #include <Storages/StorageReplicatedMergeTree.h>
 #if CLICKHOUSE_CLOUD
 #include <Storages/StorageSharedMergeTree.h>
+#include <Common/CurrentMetrics.h>
 #endif
 
 #include <Coordination/KeeperAsynchronousMetrics.h>
@@ -67,6 +68,14 @@ namespace ProfileEvents
     extern const Event ReaderExecutorModeledCostMicroseconds;
     extern const Event ReaderExecutorDeliveredBytes;
 }
+
+#if CLICKHOUSE_CLOUD
+namespace CurrentMetrics
+{
+    extern const Metric SharedMergeTreeMinPartitions;
+    extern const Metric SharedMergeTreeMaxPartitions;
+}
+#endif
 
 namespace DB
 {
@@ -452,6 +461,11 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
 
         size_t max_part_count_for_partition = 0;
 
+#if CLICKHOUSE_CLOUD
+        std::optional<size_t> min_shared_partitions;
+        size_t max_shared_partitions = 0;
+#endif
+
         size_t number_of_databases = 0;
         for (const auto & [db_name, _] : databases)
             if (db_name != DatabaseCatalog::TEMPORARY_DATABASE)
@@ -542,6 +556,17 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
                     }
                 }
 
+#if CLICKHOUSE_CLOUD
+                /// Nothing before the first listing: a table that knows nothing yet is not a table without partitions. The
+                /// SMT merge/mutation queue is deliberately not added to `Replicas*Queue*` (those are the replication log).
+                if (auto table_shared = castStorage<StorageSharedMergeTree>(table, DeferredTable::Skip))
+                    if (auto partitions = table_shared->getNumberOfPartitionsInKeeper())
+                    {
+                        min_shared_partitions = std::min(min_shared_partitions.value_or(*partitions), *partitions);
+                        max_shared_partitions = std::max(max_shared_partitions, *partitions);
+                    }
+#endif
+
                 if (StorageReplicatedMergeTree * table_replicated_merge_tree = castStorage<StorageReplicatedMergeTree>(table, DeferredTable::Skip).get())
                 {
                     StorageReplicatedMergeTree::ReplicatedStatus status;
@@ -580,6 +605,12 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
                 }
             }
         }
+
+#if CLICKHOUSE_CLOUD
+        /// Without such tables: 0.
+        CurrentMetrics::set(CurrentMetrics::SharedMergeTreeMinPartitions, min_shared_partitions.value_or(0));
+        CurrentMetrics::set(CurrentMetrics::SharedMergeTreeMaxPartitions, max_shared_partitions);
+#endif
 
         new_values["ReplicasMaxQueueSize"] = { max_queue_size, "Maximum queue size (in the number of operations like get, merge) across Replicated tables." };
         new_values["ReplicasMaxInsertsInQueue"] = { max_inserts_in_queue, "Maximum number of INSERT operations in the queue (still to be replicated) across Replicated tables." };

@@ -418,7 +418,7 @@ std::vector<DeduplicationHash> SharedMergeTreeSink::resolveConflicts(
     const auto drop_ranges = ReduceBlockingPartsTask::readDropRanges(zookeeper, storage, partition_id);
 
     auto paths = getDeduplicationPaths(storage.zookeeper_path, conflicts);
-    auto responses = tryGetInBatches(zookeeper, paths, context);
+    auto responses = tryGetInBatches(zookeeper, paths);
 
     Coordination::Stat partition_stat;
     bool partition_exists = zookeeper->exists(fs::path(storage.zookeeper_path) / "block_numbers" / partition_id, &partition_stat);
@@ -1047,8 +1047,7 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
 
 
 size_t SharedMergeTreeSink::clearOldMemoIds(
-    const zkutil::ZooKeeperPtr & zookeeper, const String & zookeeper_path, Int64 remove_timeout_seconds, size_t read_batch_size,
-    LoggerPtr log)
+    const zkutil::ZooKeeperPtr & zookeeper, const String & zookeeper_path, Int64 remove_timeout_seconds, LoggerPtr log)
 {
     const fs::path memo_ids_path = fs::path(zookeeper_path) / "memo_ids";
     Strings bucket_names;
@@ -1062,22 +1061,17 @@ size_t SharedMergeTreeSink::clearOldMemoIds(
         Coordination::Stat stat;
     };
     std::vector<Bucket> buckets;
-    if (read_batch_size == 0)
-        read_batch_size = bucket_names.size();
-    for (size_t begin = 0; begin < bucket_names.size(); begin += read_batch_size)
+    Strings paths;
+    for (const auto & name : bucket_names)
+        paths.push_back(memo_ids_path / name);
+    auto bucket_responses = tryGetInBatches(zookeeper, paths);
+    for (size_t i = 0; i < paths.size(); ++i)
     {
-        Strings paths;
-        for (size_t i = begin; i < std::min(bucket_names.size(), begin + read_batch_size); ++i)
-            paths.push_back(memo_ids_path / bucket_names[i]);
-        auto responses = zookeeper->tryGet(paths);
-        for (size_t i = 0; i < paths.size(); ++i)
-        {
-            if (responses[i].error == Coordination::Error::ZNONODE)
-                continue;
-            if (responses[i].error != Coordination::Error::ZOK)
-                throw zkutil::KeeperException::fromPath(responses[i].error, paths[i]);
-            buckets.push_back({paths[i], responses[i].data, responses[i].stat});
-        }
+        if (bucket_responses[i].error == Coordination::Error::ZNONODE)
+            continue;
+        if (bucket_responses[i].error != Coordination::Error::ZOK)
+            throw zkutil::KeeperException::fromPath(bucket_responses[i].error, paths[i]);
+        buckets.push_back({paths[i], bucket_responses[i].data, bucket_responses[i].stat});
     }
 
     /// Keeper time only, as ReplicatedMergeTreeCleanupThread::clearOldBlocks: the newest ctime of a bucket is "now".
@@ -1110,10 +1104,10 @@ size_t SharedMergeTreeSink::clearOldMemoIds(
             Coordination::Requests ops;
             ops.push_back(StorageSharedMergeTree::makeCheckStatRequest(bucket.path, bucket.stat.version, bucket.stat.czxid));
             ops.push_back(zkutil::makeSetRequest(bucket.path, MEMO_BUCKET_CLOSED, bucket.stat.version));
-            Coordination::Responses responses;
-            if (zookeeper->tryMulti(ops, responses) != Coordination::Error::ZOK)
+            Coordination::Responses close_responses;
+            if (zookeeper->tryMulti(ops, close_responses) != Coordination::Error::ZOK)
                 continue;   /// Closed, removed or created again by someone else: the next round reads it again.
-            closed_version = dynamic_cast<const Coordination::SetResponse &>(*responses[1]).stat.version;
+            closed_version = dynamic_cast<const Coordination::SetResponse &>(*close_responses[1]).stat.version;
         }
         else if (bucket.data != MEMO_BUCKET_CLOSED)
             continue;
