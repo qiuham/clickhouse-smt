@@ -245,6 +245,7 @@ SharedMergeTreeStartupResult SharedMergeTreeRestartingThread::runImpl(bool user_
     storage.merge_worker.start();
     storage.reduce_blocking_parts_task.start();
     storage.outdated_parts_quorum_thread.start();
+    storage.part_check_thread.start();
 
     LOG_DEBUG(log, "Table started successfully");
     return SharedMergeTreeStartupResult::Started;

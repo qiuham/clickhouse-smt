@@ -264,6 +264,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     , merge_worker(*this)
     , reduce_blocking_parts_task(*this)
     , outdated_parts_quorum_thread(*this)
+    , part_check_thread(*this)
     , cache_warmer(*this)
     , zookeeper_info(zookeeper_info_)
     , restarting_thread(*this)
@@ -724,7 +725,7 @@ String StorageSharedMergeTree::createTableAndReplicaIfNotExist(const StorageMeta
         ops.emplace_back(zkutil::makeCreateRequest(table_path / "path_on_disk", path_on_disk, zkutil::CreateMode::Persistent));
         for (const auto * node : {"replicas", "block_numbers", "mutations", "lightweight_updates", "lightweight_updates/in_progress",
                 "parts", "virtual_parts", "deduplication_hashes", "memo_ids", "alter_partition_version", "outdated_parts",
-                "condemned_parts", "snapshot_parts", "parts_update_leaders", "merge_coordinator"})
+                "condemned_parts", "snapshot_parts", "broken_parts", "parts_update_leaders", "merge_coordinator"})
             ops.emplace_back(zkutil::makeCreateRequest(table_path / node, "", zkutil::CreateMode::Persistent));
         ops.emplace_back(zkutil::makeCreateRequest(table_path / "alter_history", SharedMergeTreeAlterHistory{}.toString(), zkutil::CreateMode::Persistent));
 
@@ -1274,6 +1275,7 @@ void StorageSharedMergeTree::partialShutdown()
     merge_coordinator.stop();
     reduce_blocking_parts_task.stop();
     outdated_parts_quorum_thread.stop();
+    part_check_thread.stop();
     {
         /// Running merges are cancelled; claimed ones release their intentions (as RMT stops its queue).
         auto merge_lock = merger_mutator.merges_blocker.cancel();

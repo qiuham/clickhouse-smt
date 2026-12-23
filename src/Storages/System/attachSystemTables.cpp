@@ -64,6 +64,7 @@
 #include <Storages/System/StorageSystemSharedMergeTreeFetches.h>
 #include <Storages/System/StorageSystemSharedMergeTreeOutdatedParts.h>
 #include <Storages/System/StorageSystemSharedMergeTreeCondemnedParts.h>
+#include <Storages/System/StorageSystemSharedMergeTreeBrokenParts.h>
 #endif
 #include <Storages/System/StorageSystemDistributionQueue.h>
 #include <Storages/System/StorageSystemServerSettings.h>
@@ -285,6 +286,7 @@ void attachSystemTablesServer(ContextPtr context, IDatabase & system_database, b
     attach<StorageSystemSharedMergeTreeFetches>(context, system_database, "shared_merge_tree_fetches", "Contains the loads of new parts of SharedMergeTree tables in progress on this replica.");
     attach<StorageSystemSharedMergeTreeOutdatedParts>(context, system_database, "shared_merge_tree_outdated_parts", "Contains the outdated parts of SharedMergeTree tables, waiting for the confirmation that no replica reads them.");
     attach<StorageSystemSharedMergeTreeCondemnedParts>(context, system_database, "shared_merge_tree_condemned_parts", "Contains the condemned parts of SharedMergeTree tables about to be removed by PartsKillerThread.");
+    attach<StorageSystemSharedMergeTreeBrokenParts>(context, system_database, "shared_merge_tree_broken_parts", "Contains the broken (isolated and suspected) parts of SharedMergeTree tables.");
 #endif
     attach<StorageSystemDDLWorkerQueue>(context, system_database, "distributed_ddl_queue", "Contains information about distributed DDL queries (ON CLUSTER clause) that were executed on a cluster.");
     attach<StorageSystemDistributionQueue>(context, system_database, "distribution_queue", "Contains information about local files that are in the queue to be sent to the shards. These local files contain new parts that are created by inserting new data into the Distributed table in asynchronous mode.");

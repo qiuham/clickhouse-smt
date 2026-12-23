@@ -290,6 +290,8 @@ void StorageSharedMergeTree::onSettingsChanged()
     /// activation: it must not clear the stopped state of a partialShutdown.
     setFilenameRegexpForCachePrewarming((*getSettings())[MergeTreeSetting::cache_populated_by_fetch_filename_regexp].toString());
     cache_warmer.onSettingsChanged();
+    /// The broken-part thresholds may have been turned on/off: re-run the check now instead of waiting for the cleanup period.
+    part_check_thread.trigger();
 }
 
 int32_t StorageSharedMergeTree::readMutationsVersion(const zkutil::ZooKeeperPtr & zookeeper, Int64 & max_sequence, Int64 & min_sequence) const

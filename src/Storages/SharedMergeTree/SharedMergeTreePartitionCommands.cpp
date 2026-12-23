@@ -97,6 +97,12 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsBool always_use_copy_instead_of_hardlinks;
 }
 
+String partName(const MergeTreePartInfo & part_info)
+{
+    /// As StorageReplicatedMergeTree::getPartNamePossiblyFake (R:7226); the shared directory is always format version 1.
+    return part_info.getPartNameV1();
+}
+
 namespace
 {
 
@@ -106,12 +112,6 @@ constexpr size_t MAX_RETRIES = 1000;
 LoggerPtr commandsLog()
 {
     return getLogger("SharedMergeTreePartitionCommands");
-}
-
-String partName(const MergeTreePartInfo & part_info)
-{
-    /// As StorageReplicatedMergeTree::getPartNamePossiblyFake (R:7226); the shared directory is always format version 1.
-    return part_info.getPartNameV1();
 }
 
 ZooKeeperWithFaultInjectionPtr withoutFaults(const zkutil::ZooKeeperPtr & zookeeper)
@@ -677,17 +677,6 @@ int32_t assertNoPatchesForSources(
     return parts_root_stat.version;
 }
 
-bool coveredByDropRange(const StorageSharedMergeTree & storage, const zkutil::ZooKeeperPtr & zookeeper, const MergeTreePartInfo & info)
-{
-    Strings children;
-    if (zookeeper->tryGetChildren(fs::path(storage.zookeeper_path) / "parts" / info.getPartitionId(), children) != Coordination::Error::ZOK)
-        return false;
-    for (const auto & child : children)
-        if (auto range = MergeTreePartInfo::tryParsePartName(child, storage.format_version); range && range->isFakeDropRangePart() && range->contains(info))
-            return true;
-    return false;
-}
-
 /// Serializes the system columns to invalidate for a part cloned to `target_info` (a patch part: none). Reuses the official
 /// writeInvalidatedSystemColumns format (writeEscapedString + '\n', IMergeTreeDataPart.cpp:1887-1893).
 String serializeInvalidatedSystemColumns(const MergeTreePartInfo & target_info)
@@ -850,42 +839,6 @@ void notify(Coordination::Requests & ops, const StorageSharedMergeTree & table, 
     ops.emplace_back(zkutil::makeSetRequest(fs::path(table.zookeeper_path) / "virtual_parts", "", -1));
 }
 
-/// The deduplication hashes whose part (the value) is inside `info`, as CheckStat + Remove for the command's own multi (DROP
-/// PART: the same multi as the record, R:10214-10235). No range is written that would end a hash left behind, so every hash of
-/// the partition must be read and understood, or the command stops and changes nothing.
-void addHashRemovals(const StorageSharedMergeTree & storage, const zkutil::ZooKeeperPtr & zookeeper, const MergeTreePartInfo & info, Coordination::Requests & ops)
-{
-    const fs::path hashes_path = fs::path(storage.zookeeper_path) / "deduplication_hashes";
-    const String & partition_id = info.getPartitionId();
-    Strings hashes;
-    if (const auto code = zookeeper->tryGetChildren(hashes_path, hashes); code != Coordination::Error::ZOK)
-        throw zkutil::KeeperException::fromPath(code, hashes_path);
-    Strings paths;
-    for (const auto & hash_name : hashes)
-        if (ReduceBlockingPartsTask::isDeduplicationHashOf(partition_id, hash_name))
-            paths.push_back(hashes_path / hash_name);
-    const auto nodes = tryGetInBatches(zookeeper, paths);
-    for (size_t i = 0; i < paths.size(); ++i)
-    {
-        const auto & node = nodes[i];
-        if (node.error == Coordination::Error::ZNONODE)
-            continue;
-        if (node.error != Coordination::Error::ZOK)
-            throw zkutil::KeeperException::fromPath(node.error, paths[i]);
-        const auto part = ReduceBlockingPartsTask::parseDeduplicationHash(storage, partition_id, node.data);
-        if (!part)
-            throw Exception(ErrorCodes::CORRUPTED_DATA,
-                "The metadata of table {} in Keeper is damaged: deduplication hash {} holds '{}', which is not a part of partition {}. "
-                "Part {} was not dropped. Check whether the data of the hash is in the table, remove this node and run the command again",
-                storage.getStorageID().getNameForLogs(), paths[i], node.data, partition_id, partName(info));
-        if (info.contains(*part))
-        {
-            ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(paths[i], node.stat.version, node.stat.czxid));
-            ops.emplace_back(zkutil::makeRemoveRequest(paths[i], node.stat.version));
-        }
-    }
-}
-
 /// After the commit, so that the same data can be inserted again without a conflict. Only a shortcut: an insert checks the drop
 /// ranges itself, and the reduction of a range removes its hashes before the range. A failure is not one of the command.
 void clearHashesOfCommittedRanges(const StorageSharedMergeTree & storage, const Strings & range_paths)
@@ -914,6 +867,55 @@ void clearHashesOfCommittedRanges(const StorageSharedMergeTree & storage, const 
     }
 }
 
+}
+
+bool ReduceBlockingPartsTask::coveredByDropRange(
+    const StorageSharedMergeTree & storage, const zkutil::ZooKeeperPtr & zookeeper, const MergeTreePartInfo & info)
+{
+    Strings children;
+    if (zookeeper->tryGetChildren(fs::path(storage.zookeeper_path) / "parts" / info.getPartitionId(), children) != Coordination::Error::ZOK)
+        return false;
+    for (const auto & child : children)
+        if (auto range = MergeTreePartInfo::tryParsePartName(child, storage.format_version); range && range->isFakeDropRangePart() && range->contains(info))
+            return true;
+    return false;
+}
+
+/// The deduplication hashes whose part (the value) is inside `info`, as CheckStat + Remove for the command's own multi (DROP
+/// PART and the detach of a broken part: the same multi as the record, R:10214-10235). No range is written that would end a
+/// hash left behind, so every hash of the partition must be read and understood, or the caller changes nothing.
+void ReduceBlockingPartsTask::addHashRemovals(
+    const StorageSharedMergeTree & storage, const zkutil::ZooKeeperPtr & zookeeper, const MergeTreePartInfo & info, Coordination::Requests & ops)
+{
+    const fs::path hashes_path = fs::path(storage.zookeeper_path) / "deduplication_hashes";
+    const String & partition_id = info.getPartitionId();
+    Strings hashes;
+    if (const auto code = zookeeper->tryGetChildren(hashes_path, hashes); code != Coordination::Error::ZOK)
+        throw zkutil::KeeperException::fromPath(code, hashes_path);
+    Strings paths;
+    for (const auto & hash_name : hashes)
+        if (ReduceBlockingPartsTask::isDeduplicationHashOf(partition_id, hash_name))
+            paths.push_back(hashes_path / hash_name);
+    const auto nodes = tryGetInBatches(zookeeper, paths);
+    for (size_t i = 0; i < paths.size(); ++i)
+    {
+        const auto & node = nodes[i];
+        if (node.error == Coordination::Error::ZNONODE)
+            continue;
+        if (node.error != Coordination::Error::ZOK)
+            throw zkutil::KeeperException::fromPath(node.error, paths[i]);
+        const auto part = ReduceBlockingPartsTask::parseDeduplicationHash(storage, partition_id, node.data);
+        if (!part)
+            throw Exception(ErrorCodes::CORRUPTED_DATA,
+                "The metadata of table {} in Keeper is damaged: deduplication hash {} holds '{}', which is not a part of partition {}. "
+                "Part {} was not removed. Check whether the data of the hash is in the table, remove this node and run the command again",
+                storage.getStorageID().getNameForLogs(), paths[i], node.data, partition_id, partName(info));
+        if (info.contains(*part))
+        {
+            ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(paths[i], node.stat.version, node.stat.czxid));
+            ops.emplace_back(zkutil::makeRemoveRequest(paths[i], node.stat.version));
+        }
+    }
 }
 
 std::optional<PartitionCommandResultInfo> StorageSharedMergeTree::attachSharedPart(
@@ -1366,7 +1368,7 @@ void StorageSharedMergeTree::dropPart(const String & part_name, bool detach, Con
 
         /// No fake range for one part (R:10148-10190): the target record itself, read once (value and stat together).
         auto responses = zookeeper->tryGet(Strings{partition_path / part_name});
-        if (responses[0].error == Coordination::Error::ZNONODE || coveredByDropRange(*this, zookeeper, part_info))
+        if (responses[0].error == Coordination::Error::ZNONODE || ReduceBlockingPartsTask::coveredByDropRange(*this, zookeeper, part_info))
             throw Exception(ErrorCodes::NO_SUCH_DATA_PART, "Part {} does not exist", part_name);
         if (responses[0].error != Coordination::Error::ZOK)
             throw zkutil::KeeperException::fromPath(responses[0].error, partition_path / part_name);
@@ -1396,7 +1398,7 @@ void StorageSharedMergeTree::dropPart(const String & part_name, bool detach, Con
         ops.emplace_back(makeCheckStatRequest(partition_path / part_name, record_stat.version, record_stat.czxid));
         ops.emplace_back(zkutil::makeRemoveRequest(partition_path / part_name, record_stat.version));
         /// Its deduplication hashes in the same multi (R:10214-10235).
-        addHashRemovals(*this, zookeeper, part_info, ops);
+        ReduceBlockingPartsTask::addHashRemovals(*this, zookeeper, part_info, ops);
         batch.addCreateRequests(fs::path(zookeeper_path), OutdatedPartsBatch::useCompactFormat(*this), ops);
         notify(ops, *this, partition_id);
 
@@ -1457,12 +1459,30 @@ void StorageSharedMergeTree::forgetPartition(const ASTPtr & partition, ContextPt
         Coordination::Stat parts_root_stat;
         if (auto patch = ReduceBlockingPartsTask::findNonEmptyPatchPartition(zookeeper, table_path, partition_id, parts_root_stat))
             throw Exception(ErrorCodes::CANNOT_FORGET_PARTITION, "Partition {} has patch parts ({} is not empty)", partition_id, *patch);
+        /// A partition with an isolated broken part is not forgotten: it would let a new INSERT reuse the block numbers and the
+        /// directory name of the kept broken part (design phase 2 block 4).
+        Coordination::Stat broken_parent_stat;
+        Strings broken_records;
+        const auto broken_code = zookeeper->tryGetChildren(table_path / "broken_parts" / partition_id, broken_records, &broken_parent_stat);
+        const bool broken_parent_exists = broken_code == Coordination::Error::ZOK;
+        if (broken_code != Coordination::Error::ZOK && broken_code != Coordination::Error::ZNONODE)
+            throw zkutil::KeeperException::fromPath(broken_code, table_path / "broken_parts" / partition_id);
+        if (!broken_records.empty())
+            throw Exception(ErrorCodes::CANNOT_FORGET_PARTITION,
+                "Partition {} has isolated broken parts (e.g. {}), handle them before forgetting the partition",
+                partition_id, broken_records.front());
 
         Coordination::Requests ops;
         /// The version and the cversion of the `parts` root: no patch was published and no patch partition was created since the
         /// check above.
         ops.emplace_back(makeCheckStatRequest(table_path / "parts", parts_root_stat.version, /*czxid=*/ -1, /*ephemeral_owner=*/ -1,
             parts_root_stat.cversion));
+        /// A concurrent detach of a broken part creates a child of `broken_parts/<p>`: it must conflict with this FORGET.
+        if (broken_parent_exists)
+            ops.emplace_back(makeCheckStatRequest(
+                table_path / "broken_parts" / partition_id, /*version=*/ -1, broken_parent_stat.czxid, /*ephemeral_owner=*/ -1, broken_parent_stat.cversion));
+        else
+            zkutil::addCheckNotExistsRequest(ops, *zookeeper, table_path / "broken_parts" / partition_id);
         ops.emplace_back(makeCheckStatRequest(table_path / "parts" / partition_id, -1, partition_stat.czxid));
         ops.emplace_back(zkutil::makeRemoveRequest(table_path / "parts" / partition_id, -1));
         ops.emplace_back(makeCheckStatRequest(table_path / "block_numbers" / partition_id, -1, block_numbers_stat.czxid));

@@ -30,6 +30,47 @@ class QueryStatus;
 /// Whether a failed load of a part may succeed when it is repeated. True also for ABORTED: an interruption is told apart before it.
 bool isRetryableLoadError(std::exception_ptr error);
 
+/// A part whose last load failed, by name, for one record instance. A load that is repeated is offered again only after a
+/// delay; the category of the error decides what the part check thread may do with it (design phase 2 block 4): only a
+/// SuspectedCorrupt part is ever considered for an automatic detach, and only after a full re-read that proves the bytes of
+/// the shared object differ from the recorded checksums. A Missing part is never detached.
+struct LoadFailure
+{
+    enum class Kind : uint8_t { Missing, SuspectedCorrupt, Other };
+
+    int64_t record_czxid = 0;
+    UInt64 attempts = 0;
+    UInt64 backoff_ms = 0;
+    std::chrono::steady_clock::time_point next_attempt;
+    Stopwatch since_first;
+    UInt64 plan_id = 0;   /// The newest plan known to want the part (or to leave its partition undecided): an older one does not drop it.
+    /// The category of the most recent failure. `first_error_code` is the code of the first failure of this record instance
+    /// (kept across the retries; 0 if it could not be told). `missing_since` starts at the first Missing failure and is reset by
+    /// any other kind: only a continuous window of Missing failures counts.
+    Kind kind = Kind::Other;
+    int32_t first_error_code = 0;
+    std::optional<Stopwatch> missing_since;
+};
+
+/// The category of a failed load of a part: the error codes that only *screen* a part as suspected (`CHECKSUM_DOESNT_MATCH`,
+/// `UNEXPECTED_END_OF_FILE`), the codes that mean a file is not there (`NO_SUCH_KEY`, `FILE_DOESNT_EXIST`,
+/// `DIRECTORY_DOESNT_EXIST`, `NO_FILE_IN_DATA_PART`) and everything else. The category does not authorize a detach by itself.
+LoadFailure::Kind classifyLoadError(std::exception_ptr error);
+
+/// Notes the category of the most recent failure of a part and updates the continuous-Missing window (design phase 2 block 4):
+/// `missing_since` starts at the first Missing failure and is reset by any other kind. Exposed for the gtest.
+inline void updateLoadFailureKind(LoadFailure & failure, LoadFailure::Kind kind)
+{
+    failure.kind = kind;
+    if (kind == LoadFailure::Kind::Missing)
+    {
+        if (!failure.missing_since)
+            failure.missing_since.emplace();
+    }
+    else
+        failure.missing_since.reset();
+}
+
 /** Keeps the local parts of a SharedMergeTree replica up to the shared set of parts in Keeper, in two stages (design 5.4):
   *
   * 1. Update the virtual parts: read `{table}/parts`, the stat of every partition, and the records of the partitions whose
@@ -148,6 +189,13 @@ public:
     /// Where a load actually fetches from ("peer" or "disk"; empty while it is only queued). Only of the load of this record
     /// instance: a late load of an older one does not touch the entry of the newer.
     void setFetchSource(const String & name, int64_t record_czxid, const char * source);
+
+    /// A copy of the load failures (design phase 2 block 4: the part check thread and the system table read it, the retries
+    /// still belong to the updater). A synchronous update does not wait for the retry delays.
+    std::map<String, LoadFailure> snapshotLoadFailures() const;
+    /// Drops the failure of the record instance of `part_name` (the part left the active set: it was detached as broken, or a
+    /// newer instance of the partition does not want it any more). Nothing if the entry is of another instance.
+    void clearLoadFailure(const String & part_name, int64_t record_czxid);
 
     /// What the second stage has applied here (design 6.2: the answer about a part this replica does not have).
     struct AppliedState
@@ -294,17 +342,6 @@ private:
     std::condition_variable fetch_finished;
     std::map<String, Fetch> fetches;
 
-    /// A part whose last load failed, by name, for one record instance: the background offers it again only after a delay. A
-    /// synchronous update does not wait for that, it has its own delays.
-    struct LoadFailure
-    {
-        int64_t record_czxid = 0;
-        UInt64 attempts = 0;
-        UInt64 backoff_ms = 0;
-        std::chrono::steady_clock::time_point next_attempt;
-        Stopwatch since_first;
-        UInt64 plan_id = 0;   /// The newest plan known to want the part (or to leave its partition undecided): an older one does not drop it.
-    };
     void logLoadFailure(const String & part_name, const LoadFailure & failure) const;
     /// The background runs again not later than at `deadline`.
     void scheduleLoadRetry(std::chrono::steady_clock::time_point deadline);

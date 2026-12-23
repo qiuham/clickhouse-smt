@@ -67,6 +67,8 @@ namespace ErrorCodes
     extern const int DIRECTORY_DOESNT_EXIST;
     extern const int FILE_DOESNT_EXIST;
     extern const int NO_FILE_IN_DATA_PART;
+    extern const int CHECKSUM_DOESNT_MATCH;
+    extern const int UNEXPECTED_END_OF_FILE;
 }
 
 namespace MergeTreeSetting
@@ -196,6 +198,69 @@ bool isRetryableLoadError(std::exception_ptr error)
     catch (...)
     {
         return false;
+    }
+}
+
+namespace
+{
+/// The code of a failed load (0: it could not be told). As `isRetryableLoadError`, the exception is rethrown to look at it.
+int32_t loadErrorCode(std::exception_ptr error)
+{
+    try
+    {
+        std::rethrow_exception(error);
+    }
+#if USE_AWS_S3
+    catch (const S3Exception & e)
+    {
+        return e.code();
+    }
+#endif
+    catch (const Exception & e)
+    {
+        return e.code();
+    }
+    catch (...)
+    {
+        return 0;
+    }
+}
+}
+
+LoadFailure::Kind classifyLoadError(std::exception_ptr error)
+{
+    try
+    {
+        std::rethrow_exception(error);
+    }
+#if USE_AWS_S3
+    catch (const S3Exception & e)
+    {
+        /// A part that is not in the object storage yet (or any more): a Missing part. The single-replica proof that it is
+        /// gone forever does not exist, so a Missing part is never detached.
+        return e.getS3ErrorCode() == Aws::S3::S3Errors::NO_SUCH_KEY ? LoadFailure::Kind::Missing : LoadFailure::Kind::Other;
+    }
+#endif
+    catch (const Exception & e)
+    {
+        switch (e.code())
+        {
+            /// These two only *screen* the part as suspected: an HTTP interruption also throws UNEXPECTED_END_OF_FILE, and a
+            /// missing checksum entry also throws CHECKSUM_DOESNT_MATCH. Neither authorizes a detach by itself.
+            case ErrorCodes::CHECKSUM_DOESNT_MATCH:
+            case ErrorCodes::UNEXPECTED_END_OF_FILE:
+                return LoadFailure::Kind::SuspectedCorrupt;
+            case ErrorCodes::FILE_DOESNT_EXIST:
+            case ErrorCodes::DIRECTORY_DOESNT_EXIST:
+            case ErrorCodes::NO_FILE_IN_DATA_PART:
+                return LoadFailure::Kind::Missing;
+            default:
+                return LoadFailure::Kind::Other;
+        }
+    }
+    catch (...)
+    {
+        return LoadFailure::Kind::Other;
     }
 }
 
@@ -1248,7 +1313,9 @@ struct SharedMergeTreePartsUpdater::FetchGuard
 
     /// The load failed. Under one lock the registration is removed, the failure noted and the waiters woken, so nobody sees the
     /// part without either. Nothing if the registration is not this one any more: then the failure is not news.
-    std::optional<LoadFailure> fail(const SyncPolicy & policy)
+    /// `error` is the exception of the failed load: it decides the category of the failure (design phase 2 block 4). It is not
+    /// read from the disk and its size is not computed here.
+    std::optional<LoadFailure> fail(const SyncPolicy & policy, std::exception_ptr error)
     {
         std::lock_guard lock(updater.fetches_mutex);
         done = true;
@@ -1264,8 +1331,10 @@ struct SharedMergeTreePartsUpdater::FetchGuard
         {
             failure = LoadFailure();
             failure.record_czxid = record_czxid;
+            failure.first_error_code = loadErrorCode(error);
         }
         ++failure.attempts;
+        updateLoadFailureKind(failure, classifyLoadError(error));
         failure.backoff_ms = std::min(
             nextBackoff(failure.backoff_ms, policy.initial_backoff_ms, policy.max_backoff_ms), MAX_LOAD_POSTPONE_MS);
         failure.next_attempt = std::chrono::steady_clock::now() + std::chrono::milliseconds(failure.backoff_ms);
@@ -1349,11 +1418,26 @@ void SharedMergeTreePartsUpdater::setFetchSource(const String & name, int64_t re
         it->second.source = source;
 }
 
+std::map<String, LoadFailure> SharedMergeTreePartsUpdater::snapshotLoadFailures() const
+{
+    std::lock_guard lock(fetches_mutex);
+    return load_failures;
+}
+
+void SharedMergeTreePartsUpdater::clearLoadFailure(const String & part_name, int64_t record_czxid)
+{
+    std::lock_guard lock(fetches_mutex);
+    if (auto it = load_failures.find(part_name); it != load_failures.end() && it->second.record_czxid == record_czxid)
+        load_failures.erase(it);
+}
+
 void SharedMergeTreePartsUpdater::logLoadFailure(const String & part_name, const LoadFailure & failure) const
 {
-    LOG_WARNING(log, "Cannot load part {} (attempt {}, failing for {} s), next attempt of the background in {} ms. Its partition is not "
-        "updated on this replica until the part is loaded; the part is not detached automatically. {}",
-        part_name, failure.attempts, static_cast<UInt64>(failure.since_first.elapsedSeconds()), failure.backoff_ms,
+    const char * kind = failure.kind == LoadFailure::Kind::SuspectedCorrupt ? "suspected corrupt"
+        : failure.kind == LoadFailure::Kind::Missing ? "missing" : "other error";
+    LOG_WARNING(log, "Cannot load part {} (attempt {}, failing for {} s, {}), next attempt of the background in {} ms. Its partition is not "
+        "updated on this replica until the part is loaded. {}",
+        part_name, failure.attempts, static_cast<UInt64>(failure.since_first.elapsedSeconds()), kind, failure.backoff_ms,
         getCurrentExceptionMessage(/*with_stacktrace=*/ false));
 }
 
@@ -1501,7 +1585,7 @@ SharedMergeTreePartsUpdater::CatchUpResult SharedMergeTreePartsUpdater::schedule
                             nextBackoff(0, policy.initial_backoff_ms, policy.max_backoff_ms), MAX_LOAD_POSTPONE_MS)));
                         return false;
                     }
-                    if (const auto failure = guard->fail(policy))
+                    if (const auto failure = guard->fail(policy, std::current_exception()))
                         logLoadFailure(part.name, *failure);
                     /// Not false: the assignee would sleep up to `task_sleep_seconds_when_no_work_max`. It runs now, finds the
                     /// part postponed and sets the timer.
@@ -1589,7 +1673,7 @@ SharedMergeTreePartsUpdater::UpdateResult SharedMergeTreePartsUpdater::catchUpLo
                         {
                             if (!isQueryCancellation(std::current_exception()) && !isStopping() && !zookeeper->expired())
                             {
-                                if (const auto failure = acquired.guard->fail(getForcedPolicy()))
+                                if (const auto failure = acquired.guard->fail(getForcedPolicy(), std::current_exception()))
                                 {
                                     logLoadFailure(part.name, *failure);
                                     /// This update may give up, and the background may be asleep for long.

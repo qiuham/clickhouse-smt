@@ -124,6 +124,16 @@ void ReduceBlockingPartsTask::cleanupEmptyPartitions()
         if (zookeeper->tryGetChildren(table_path / "block_numbers" / partition_id, locks, &block_numbers_stat) != Coordination::Error::ZOK
             || !locks.empty())
             continue;
+        /// A partition whose last active part was detached as broken keeps its broken_parts records: it must not be cleaned (a
+        /// new INSERT would reuse the block numbers and the directory name of the kept broken part, design phase 2 block 4).
+        Coordination::Stat broken_parent_stat;
+        Strings broken_records;
+        const auto broken_code = zookeeper->tryGetChildren(table_path / "broken_parts" / partition_id, broken_records, &broken_parent_stat);
+        const bool broken_parent_exists = broken_code == Coordination::Error::ZOK;
+        if (broken_code != Coordination::Error::ZOK && broken_code != Coordination::Error::ZNONODE)
+            continue;
+        if (!broken_records.empty())
+            continue;   /// Kept for the broken part; the partition is not reused.
         /// Since when it is empty: the first time this process saw it empty with this Keeper stat (a change of the partition
         /// restarts the time), on the monotonic clock of this server (design 5.7, S5).
         auto & seen = empty_partitions[partition_id];
@@ -155,6 +165,12 @@ void ReduceBlockingPartsTask::cleanupEmptyPartitions()
         Coordination::Requests ops;
         ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(
             table_path / "parts", parts_root_stat.version, /*czxid=*/ -1, /*ephemeral_owner=*/ -1, parts_root_stat.cversion));
+        /// A concurrent detach of a broken part creates a child of `broken_parts/<p>`: it must conflict with this cleanup.
+        if (broken_parent_exists)
+            ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(
+                table_path / "broken_parts" / partition_id, /*version=*/ -1, broken_parent_stat.czxid, /*ephemeral_owner=*/ -1, broken_parent_stat.cversion));
+        else
+            zkutil::addCheckNotExistsRequest(ops, *zookeeper, table_path / "broken_parts" / partition_id);
         ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(table_path / "parts" / partition_id, parts_stat.version, parts_stat.czxid));
         ops.emplace_back(zkutil::makeRemoveRequest(table_path / "parts" / partition_id, -1));   /// A new record: ZNOTEMPTY.
         ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(table_path / "block_numbers" / partition_id, -1, block_numbers_stat.czxid));

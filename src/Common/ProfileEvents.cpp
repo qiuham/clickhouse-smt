@@ -1415,6 +1415,9 @@ The server successfully detected this situation and will download merged part fr
     M(SharedMergeTreeFetchDeduplicated, "Number of part fetches deduplicated because the part was already being fetched or produced by another thread", ValueType::Number) \
     M(SharedMergeTreeTryUpdateDiskMetadataCacheForPartMicroseconds, "Time of tryUpdateDiskMetadataCacheForPart in scheduleDataProcessingJob", ValueType::Number) \
     M(SharedMergeTreeLoadChecksumAndIndexesMicroseconds, "Time of loadColumnsChecksumsIndexes only for SharedMergeTree", ValueType::Number)                                                                                                                                                                                                             \
+    M(SharedMergeTreeBrokenPartsConfirmed, "How many SharedMergeTree parts had their corruption confirmed by a full re-read of the object", ValueType::Number) \
+    M(SharedMergeTreeBrokenDetachDenied, "How many times the automatic detach of SharedMergeTree broken parts was denied by the thresholds", ValueType::Number) \
+    M(SharedMergeTreeBrokenPartsDetached, "How many SharedMergeTree parts were detached as broken (moved to broken_parts)", ValueType::Number) \
     \
     M(SharedMergeTreeBlobRefCounterSharedBlobs, "How many data blobs were path-shared between SharedMergeTree blob-list parts (reference-count increments appended to commit multis)", ValueType::Number) \
     M(SharedMergeTreeSnapshotPartsCleanRequest, "How many times SnapshotCleanerThread decides to clean a part", ValueType::Number) \

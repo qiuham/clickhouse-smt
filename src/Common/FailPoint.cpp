@@ -130,6 +130,7 @@ static struct InitFiu
     REGULAR(smt_mutate_only_second_part) \
     REGULAR(smt_sleep_in_schedule_data_processing_job) \
     REGULAR(smt_simulate_part_removed_during_load) \
+    REGULAR(smt_part_check_short_lost_window) \
     REGULAR(cache_warmer_stall) \
     REGULAR(file_cache_dynamic_resize_fail_to_evict) \
     REGULAR(file_cache_background_eviction_push_fail) \

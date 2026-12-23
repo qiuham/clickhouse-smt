@@ -106,6 +106,18 @@ public:
     static size_t clearOldDeduplicationHashes(
         const zkutil::ZooKeeperPtr & zookeeper, const StorageSharedMergeTree & storage, DeduplicationHashesCache & cache);
 
+    /// Whether the part `info` is covered by a drop range (blocking part) of its partition in Keeper (design 5.6): such a part
+    /// must not be removed by a command that removes one part.
+    static bool coveredByDropRange(
+        const StorageSharedMergeTree & storage, const zkutil::ZooKeeperPtr & zookeeper, const MergeTreePartInfo & info);
+
+    /// The deduplication hashes whose part (the value) is inside `info`, as CheckStat + Remove requests for a multi that
+    /// removes `info` (DROP PART and the detach of a broken part). No range is written that would end a hash left behind, so
+    /// every hash of the partition is read and understood, or the caller changes nothing.
+    static void addHashRemovals(
+        const StorageSharedMergeTree & storage, const zkutil::ZooKeeperPtr & zookeeper, const MergeTreePartInfo & info,
+        Coordination::Requests & ops);
+
 private:
     void run();
     /// One pass over every range of the virtual parts; returns whether anything was removed.
