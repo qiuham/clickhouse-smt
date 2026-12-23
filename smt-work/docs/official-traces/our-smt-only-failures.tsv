@@ -1,0 +1,881 @@
+00029_test_zookeeper_optimize_exception	result differs with reference:	
+00331_final_and_prewhere_condition_ver_column	return code:  62	Code 62: Syntax error: failed at position 227 (ver) (line 7, col 103): ver)
+00502_custom_partitioning_local	result differs with reference:	
+00502_sum_map	result differs with reference:	
+00542_access_to_temporary_table_in_readonly_mode	return code:  80	Code 80: Temporary tables cannot be created with Replicated, Shared or KeeperMap table engines. (INCORRECT_QUERY) (version 26.8.65.1) (from [::1]:33278) (comment: 00542_access_to_temporary_table_in_readonly_mode.sql-test_m5x1r3z2
+00563_shard_insert_into_remote	result differs with reference:	
+00564_versioned_collapsing_merge_tree	return code:  62	Code 62: Syntax error: failed at position 178 (sign): sign, version) order by (date) settings enable_vertical_merge_algorithm = 1, vertical_merge_algorithm_min_rows_to_activate = 1, vertical_merge_algorithm_min_col... Expected on
+00565_enum_order	return code:  62	Code 62: Syntax error: failed at position 639 (date) (line 20, col 5): date,
+00577_replacing_merge_tree_vertical_merge	return code:  62	Code 62: Syntax error: failed at position 160 (version) (line 1, col 160): version) partition by date order by date settings enable_vertical_merge_algorithm = 1,
+00578_merge_trees_without_primary_key	return code:  62	Code 62: Syntax error: failed at position 154 (v): v) ORDER BY tuple();. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNOWN, IS NOT FALSE, 
+00623_truncate_all_tables	return code:  242	Code 242: Table test_m5r6a5j4o3q9.truncate_test_merge_tree (001e3faa-21e0-44f2-a7f9-d2e660dbd135) is in readonly mode. (TABLE_IS_READ_ONLY) (version 26.8.65.1) (from [::1]:42444) (comment: 00623_truncate_all_tables.sql-test_m5r6a5
+00632_aggregation_window_funnel	result differs with reference:	
+00642_cast	result differs with reference:	
+00652_mergetree_mutations	result differs with reference:	
+00660_optimize_final_without_partition	return code:  53	Code 309: Engine definition cannot take the form of a parametric function. (FUNCTION_CANNOT_HAVE_PARAMETERS) (version 26.8.65.1) (from [::1]:47810) (comment: 00660_optimize_final_without_partition.sql-test_o8t0t4z7a6q0) (query 3, 
+00682_empty_parts_merge	return code:  60	Code 62: Syntax error: failed at position 136 (s): s) ORDER BY k SETTINGS remove_empty_parts=0. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS 
+00713_collapsing_merge_tree	return code:  62	Code 62: Syntax error: failed at position 143 (sign) (line 1, col 143): sign)
+00751_default_databasename_for_view	result differs with reference:	
+00804_test_custom_compression_codecs	return code:  122	Code 122: Received from localhost:32000. DB::Exception: Table columns structure in ZooKeeper is different from local table structure. Local columns:
+00808_not_optimize_predicate	return code:  62	Code 62: Syntax error: failed at position 166 (sign): sign) ORDER BY (id, date);. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNOWN, IS NO
+00834_kill_mutation	having stderror:	Code 341: Exception happened during execution of mutation '0000000003' with part '20010101_0_0_0_4' reason: 'Cannot parse string 'b' as UInt32: syntax error at begin of string. Note: there are toUInt32OrZero and toUInt32OrNull fun
+00836_indices_alter	return code:  86	Code 342: Metadata of table test_f1e0u3o9f8r1.minmax_idx2 (bd7dc9d1-b489-4a4b-a514-88958bca7c53) in ZooKeeper differs in skip indexes. Stored in ZooKeeper: idx1 u64 * i32 TYPE minmax GRANULARITY 10, parsed from ZooKeeper: idx1 u64
+00838_system_tables_drop_table_race	having stderror:	sed: -e expression #1, char 67: unknown option to `s'
+00926_adaptive_index_granularity_collapsing_merge_tree	return code:  62	Code 62: Syntax error: failed at position 207 (Sign) (line 7, col 111): Sign) PARTITION BY toYYYYMM(p) ORDER BY k
+00926_adaptive_index_granularity_versioned_collapsing_merge_tree	return code:  62	Code 62: Syntax error: failed at position 243 (Sign) (line 8, col 130): Sign, Version) PARTITION BY toYYYYMM(p) ORDER BY k
+00944_minmax_nan	result differs with reference:	
+00952_part_frozen_info	result differs with reference:	
+00961_check_table	return code:  232	Code 232: No such data part '201801_1_1_2' to check in table 'test_r8r0x7b5k1v1.mt_table'. (NO_SUCH_DATA_PART) (version 26.8.65.1) (from [::1]:32960) (comment: 00961_check_table.sql-test_r8r0x7b5k1v1) (query 22, line 42) (in query
+00961_checksums_in_system_parts_columns_table	result differs with reference:	
+00980_merge_alter_settings	having stderror:	The query succeeded but the server error '472' was expected (query: ALTER TABLE table_for_alter MODIFY SETTING index_granularity=555; -- { serverError READONLY_SETTING }).
+00983_summing_merge_tree_not_an_identifier	return code:  62	Code 62: Syntax error: failed at position 228 ()) (line 9, col 110): )
+01010_low_cardinality_and_native_http	result differs with reference:	
+01011_test_create_as_skip_indices	return code:  253	Code 253: Received from localhost:32000. DB::Exception: Replica /01011/test/create/as/skip/indices/344442/91/replicas/1 already exists. (REPLICA_ALREADY_EXISTS)
+01015_attach_part	return code:  232	Code 232: Detached part 20191001_1_1_0 does not exist. (NO_SUCH_DATA_PART) (version 26.8.65.1) (from [::1]:53608) (comment: 01015_attach_part.sql-test_x3m3i5w1y6f9) (query 7, line 19) (in query: ALTER TABLE table_01 ATTACH PART '2
+01018_ddl_dictionaries_select	result differs with reference:	
+01019_alter_materialized_view_atomic	result differs with reference:	
+01034_JSONCompactEachRow	result differs with reference:	
+01035_enum_conversion_native_format	result differs with reference:	
+01037_zookeeper_check_table_empty_pk	result differs with reference:	
+01042_check_query_and_last_granule_size	result differs with reference:	
+01055_compact_parts_1	return code:  253	Code 253: Received from localhost:32000. DB::Exception: Replica /01055/compact/parts/1/344457/replicas/1 already exists. (REPLICA_ALREADY_EXISTS)
+01055_compact_parts_granularity	result differs with reference:	
+01056_create_table_as_with_sorting_clauses	return code:  253	Code 253: Replica /01056/create/table/as/with/sorting/clauses/344470/replicas/1 already exists. (REPLICA_ALREADY_EXISTS) (version 26.8.65.1) (from [::1]:39348) (comment: 01056_create_table_as_with_sorting_clauses.sql-test_z9i0c8q6
+01069_database_memory	return code:  48	Code 48: Received from localhost:32000. DB::Exception: SharedMergeTree is not supported in databases without table UUIDs (Ordinary). (NOT_IMPLEMENTED)
+01112_check_table_with_index	result differs with reference:	
+01133_begin_commit_race	having exception in stdout:	Code 48: Storage SharedMergeTree (table default.mt (71be9f3c-30ab-4448-9adc-470d2646a39c)) does not support transactions. (NOT_IMPLEMENTED) (version 26.8.65.1) (from [::1]:49524) (comment: 01133_begin_commit_race.sh-default) (que
+01149_zookeeper_mutation_stuck_after_replace_partition	result differs with reference:	
+01161_information_schema	result differs with reference:	
+01168_mutations_isolation	having stderror:	Code 48: Storage SharedMergeTree (table test_u0q2q4u2c3j8.mt (e82444e5-06c4-4c0e-92ab-de8ed76f4223)) does not support transactions. (NOT_IMPLEMENTED) (version 26.8.65.1) (from [::1]:44566) (comment: 01168_mutations_isolation.sh-t
+01168_mutations_isolation_2	Timeout! Killing process group 344520	Processes in process group 344520:
+01169_old_alter_partition_isolation_stress	return code:  48	Code 48: Storage SharedMergeTree (table test_r3n6l8h1y2v0.src (23e614cc-48b9-42a3-92d3-eeb5f6cbb54f)) does not support transactions. (NOT_IMPLEMENTED) (version 26.8.65.1) (from [::1]:55072) (comment: 01169_old_alter_partition_iso
+01170_alter_partition_isolation	having exception in stdout:	Code 48: Storage SharedMergeTree (table default.mt (29a0660d-092a-410a-81a9-8208a68b8f9b)) does not support transactions. (NOT_IMPLEMENTED)
+01172_transaction_counters	return code:  48	Code 48: SharedMergeTree (table test_w8r3s7z6m4g9.txn_counters (a474735d-84e9-4f92-8b0a-f7f75690673c)) does not support transactions. (NOT_IMPLEMENTED) (version 26.8.65.1) (from [::1]:37316) (comment: 01172_transaction_counters.s
+01173_transaction_control_queries	return code:  48	Code 48: Received from localhost:32000. DB::Exception: Storage SharedMergeTree (table test_l5m8s5g3o5f0.mt1 (f461a4a2-c65d-4558-b25b-0546a2273372)) does not support transactions. (NOT_IMPLEMENTED)
+01174_select_insert_isolation	return code:  62	Code 48: Storage SharedMergeTree (table test_f4x7a5e3t0y5.mt (339dfa46-63a9-488e-839c-4e9a18ace5e8)) does not support transactions. (NOT_IMPLEMENTED) (version 26.8.65.1) (from [::1]:38012) (comment: 01174_select_insert_isolation.
+01185_create_or_replace_table	return code:  122	Code 122: Received from localhost:32000. DB::Exception: Table columns structure in ZooKeeper is different from local table structure. Local columns:
+01188_attach_table_from_path	return code:  155	Code 667: Received from localhost:32000. DB::Exception: Table test_e2x2w4t0k0j4.mt (3cec71e2-205a-4d01-9206-9dd55e744f45) has not loaded its parts from Keeper yet (replica /01188/attach/table/from/path/344397/223/replicas/1). (NOT
+01272_suspicious_codecs	return code:  122	Code 122: Received from localhost:32000. DB::Exception: Table columns structure in ZooKeeper is different from local table structure. Local columns:
+01318_parallel_final_stuck	return code:  62	Code 62: Syntax error: failed at position 125 (y): y) order by x settings index_granularity = 8;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, I
+01344_alter_enum_partition_key	result differs with reference:	
+01373_summing_merge_tree_explicit_columns_definition	return code:  62	Code 62: Syntax error: failed at position 170 (() (line 3, col 106): (a, val)) PARTITION BY (a) ORDER BY (d);. Expected one of: token, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, I
+01390_check_table_codec	result differs with reference:	
+01414_freeze_does_not_prevent_alters	result differs with reference:	
+01414_mutations_and_errors	result differs with reference:	
+01448_json_compact_strings_each_row	result differs with reference:	
+01451_detach_drop_part	return code:  232	Code 232: Received from localhost:32000. DB::Exception: No part all_4_4_0 in committed state. (NO_SUCH_DATA_PART)
+01453_fixsed_string_sort	result differs with reference:	
+01509_parallel_quorum_and_merge_long	result differs with reference:	
+01511_alter_version_versioned_collapsing_merge_tree	return code:  62	Code 62: Syntax error: failed at position 214 (sign) (line 8, col 111): sign, version)
+01511_prewhere_with_virtuals	result differs with reference:	
+01517_select_final_distributed	return code:  62	Code 62: Syntax error: failed at position 163 (updated) (line 2, col 85): updated) PARTITION BY tuple() ORDER BY (Timestamp, Id);. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS
+01528_clickhouse_local_prepare_parts	having stderror:	Code 722: Waited job failed: Code: 695. DB::Exception: Load job 'load table local.test' failed: Code: 48. DB::Exception: SharedMergeTree is not supported in databases without table UUIDs (Ordinary): Cannot attach table `local`.`te
+01560_optimize_on_insert_long	return code:  62	Code 62: Syntax error: failed at position 158 (sign): sign) PARTITION BY date ORDER BY key;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNK
+01560_ttl_remove_empty_parts	return code:  62	Code 62: Syntax error: failed at position 75 (/): /01560/ttl/remove/empty/parts/344481/923, 1) ORDER BY tuple() PARTITION BY id SETTINGS old_parts_lifetime = 5, merge_tree_clear_old_parts_interval_seconds = 1, ... Expected one of
+01571_window_functions	result differs with reference:	
+01576_alter_low_cardinality_and_select	having stderror:	Code 236: The table is shut down while waiting. (ABORTED) (version 26.8.65.1) (from [::1]:54208) (comment: 01576_alter_low_cardinality_and_select.sh-test_u0y1n2a4a7p4) (query 1, line 1) (in query: ALTER TABLE alter_table MODIFY CO
+01591_window_functions	result differs with reference:	
+01600_detach_permanently	having stderror:	Code 48: SharedMergeTree is not supported in databases without table UUIDs (Ordinary). (NOT_IMPLEMENTED)
+01606_merge_from_wide_to_compact	result differs with reference:	
+01660_system_parts_smoke	result differs with reference:	
+01679_incorrect_data_on_insert_collapsing	return code:  60	Code 62: Syntax error: failed at position 170 (sign): sign) PARTITION BY date ORDER BY key. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKN
+01686_event_time_microseconds_part_log	return code:  62	Code 62: Syntax error: failed at position 112 (/) (line 6, col 30): /01686/event/time/microseconds/part/log/344465/607, 1)
+01710_normal_projection_format	result differs with reference:	
+01710_order_by_projections_complete	result differs with reference:	
+01710_order_by_projections_incomplete	result differs with reference:	
+01710_projection_part_check	result differs with reference:	
+01710_projection_with_column_transformers	result differs with reference:	
+01710_projection_with_nullable_keys	result differs with reference:	
+01710_projections_order_by_complete	result differs with reference:	
+01710_projections_order_by_incomplete	result differs with reference:	
+01714_alter_drop_version	return code:  62	Code 62: Syntax error: failed at position 169 (ver) (line 7, col 80): ver)
+01716_drop_rename_sign_column	return code:  62	Code 62: Syntax error: failed at position 153 (s) (line 5, col 86): s) ORDER BY k;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNOWN, IS 
+01732_alters_bad_conversions	return code:  122	Code 122: Received from localhost:32000. DB::Exception: Table columns structure in ZooKeeper is different from local table structure. Local columns:
+01739_index_hint	result differs with reference:	
+01764_collapsing_merge_adaptive_granularity	return code:  62	Code 62: Syntax error: failed at position 182 (Sign) (line 7, col 100): Sign)
+01765_move_to_table_overlapping_block_number	result differs with reference:	
+01780_column_sparse	result differs with reference:	
+01780_column_sparse_distinct	result differs with reference:	
+01780_column_sparse_full	result differs with reference:	
+01781_merge_tree_deduplication	result differs with reference:	
+01825_json_type_insert_select	return code:  253	Code 253: Replica /01825/json/type/insert/select/344494/94/replicas/1 already exists. (REPLICA_ALREADY_EXISTS) (version 26.8.65.1) (from [::1]:43732) (comment: 01825_json_type_insert_select.sql-test_a5n6l6t6c1g1) (query 8, line 12
+01846_alter_column_without_type_bugfix	return code:  62	Code 62: Syntax error: failed at position 136 (b): b) ORDER BY a;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNOWN, IS NOT FALSE, IS FAL
+01867_support_datetime64_version_column	return code:  62	Code 62: Syntax error: failed at position 190 (D): D) ORDER BY A;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNOWN, IS NOT FALSE, IS FAL
+01881_aggregate_functions_versioning	result differs with reference:	
+01889_sql_json_functions	result differs with reference:	
+01906_partition_by_multiply_by_zero	return code:  62	Code 62: Syntax error: failed at position 178 (update_ts) (line 7, col 91): update_ts)
+01927_query_views_log_matview_exceptions	result differs with reference:	
+02006_test_positional_arguments	result differs with reference:	
+02012_changed_enum_type_non_replicated	result differs with reference:	
+02015_async_inserts_2	result differs with reference:	
+02020_alter_table_modify_comment	result differs with reference:	
+02131_materialize_column_cast	result differs with reference:	
+02149_read_in_order_fixed_prefix	result differs with reference:	
+02151_hash_table_sizes_stats	having stderror:	Code 253: Replica /02151/hash/table/sizes/stats/344411/191/replicas/1 already exists. (REPLICA_ALREADY_EXISTS) (version 26.8.65.1) (from [::1]:49042) (comment: 02151_hash_table_sizes_stats.sh-test_a2k1l7z3u9j1) (query 1, line 1) (
+02151_hash_table_sizes_stats_distributed	having stderror:	Code 253: Replica /02151/hash/table/sizes/stats/distributed/344402/98/replicas/1 already exists. (REPLICA_ALREADY_EXISTS) (version 26.8.65.1) (from [::1]:54558) (comment: 02151_hash_table_sizes_stats_distributed.sh-test_m1r4s7x0t7
+02184_default_table_engine	result differs with reference:	
+02187_test_final_and_limit_modifier	return code:  62	Code 62: Syntax error: failed at position 149 (id) (line 5, col 91): id)
+02222_allow_experimental_projection_optimization__enable_global_with_statement	return code:  231	Code 999: Received from localhost:32000. Coordination::Exception. Coordination::Exception: Coordination error: Bad arguments, path /02222/allow/experimental/projection/optimization//enable/global/with/statement/344390/966. (KEEPER
+02230_create_table_as_ignore_ttl	result differs with reference:	
+02232_allow_only_replicated_engine	having stderror:	Code 80: Explicit zookeeper_path and replica_name are specified in ReplicatedMergeTree arguments. If you really want to specify it explicitly, then you should use some macros to distinguish different shards and replicas. (INCORRE
+02235_add_part_offset_virtual_column	result differs with reference:	
+02235_check_table_sparse_serialization	result differs with reference:	
+02246_clickhouse_local_drop_database	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS)
+02293_part_log_has_merge_reason	return code:  62	Code 62: Syntax error: failed at position 162 (/) (line 7, col 30): /02293/part/log/has/merge/reason/344475/909, 1)
+02293_selected_rows_and_merges	result differs with reference:	
+02306_part_types_profile_events	result differs with reference:	
+02319_lightweight_delete_on_merge_tree	result differs with reference:	
+02319_lightweight_delete_on_merge_tree_compact_parts	result differs with reference:	
+02335_column_ttl_expired_column_optimization	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS)
+02340_parts_refcnt_mergetree	result differs with reference:	
+02345_implicit_transaction	return code:  48	Code 48: Received from localhost:32000. DB::Exception: Storage SharedMergeTree (table test_f9h6y3t5r4w9.landing (4a29a8bb-9f21-4393-beb6-5e059fb4a6f6)) does not support transactions. (NOT_IMPLEMENTED)
+02346_text_index_add_share_nested_offsets_disabled	result differs with reference:	
+02346_text_index_bug106809	return code:  62	Code 62: Syntax error: failed at position 201 (version) (line 8, col 81): version) ORDER BY id;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS
+02346_text_index_bug47393	result differs with reference:	
+02346_text_index_bug62681	result differs with reference:	
+02346_text_index_collapsingmergetree	return code:  62	Code 62: Syntax error: failed at position 252 (sign) (line 9, col 93): sign)
+02346_text_index_detach_attach	return code:  232	Code 232: No part all_1_1_0 in committed state. (NO_SUCH_DATA_PART) (version 26.8.65.1) (from [::1]:49758) (comment: 02346_text_index_detach_attach.sql-test_g2g8d9k4t1i9) (query 3, line 14) (in query: ALTER TABLE tab DETACH PART '
+02346_text_index_mergeTreeTextIndex	result differs with reference:	
+02346_text_index_multiple_blocks	result differs with reference:	
+02346_text_index_replacingmergetree2	return code:  62	Code 62: Syntax error: failed at position 220 (version) (line 8, col 92): version) ORDER BY id;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS
+02346_text_index_summingmergetree	result differs with reference:	
+02346_text_index_transform_access_replicated_database	return code:  80	Code 80: Received from localhost:32000. DB::Exception: Explicit zookeeper_path and replica_name are specified in ReplicatedMergeTree arguments. If you really want to specify it explicitly, then you should use some macros to disti
+02346_text_index_transform_on_cluster	result differs with reference:	
+02354_vector_search_rescoring	return code:  62	Code 62: Syntax error: failed at position 255 (ver) (line 8, col 85): ver)
+02362_part_log_merge_algorithm	result differs with reference:	
+02363_mapupdate_improve	result differs with reference:	
+02373_datetime64_monotonicity	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS)
+02381_analyzer_join_final	return code:  62	Code 62: Syntax error: failed at position 144 (value) (line 5, col 79): value)
+02399_merge_tree_mutate_in_partition	result differs with reference:	
+02404_lightweight_delete_vertical_merge	result differs with reference:	
+02420_final_setting	result differs with reference:	
+02420_final_setting_analyzer	result differs with reference:	
+02421_json_type_empty_parts	return code:  62	Code 62: Syntax error: failed at position 147 (s): s) ORDER BY id SETTINGS old_parts_lifetime=5, merge_tree_clear_old_parts_interval_seconds = 1, cleanup_delay_period = 1, cleanup_delay_period_random_add = 0, cl... Expected one o
+02421_truncate_isolation_no_merges	return code:  253	Code 253: Replica /02421/truncate/isolation/no/merges/344402/620/replicas/1 already exists. (REPLICA_ALREADY_EXISTS) (version 26.8.65.1) (from [::1]:41114) (comment: 02421_truncate_isolation_no_merges.sh-test_n3p9s1m7l1d5) (query 
+02421_truncate_isolation_with_mutations	return code:  1, result:	Code 48: Storage SharedMergeTree (table default.tt (273449ce-733b-49a0-b28d-53f7b0fa2226)) does not support transactions. (NOT_IMPLEMENTED)
+02422_insert_different_granularity	having stderror:	The query succeeded but the server error '36' was expected (query: ALTER TABLE table_two REPLACE PARTITION 0 FROM table_one; -- { serverError BAD_ARGUMENTS }).
+02445_replicated_db_alter_partition	having stderror:	Code 80: Explicit zookeeper_path and replica_name are specified in ReplicatedMergeTree arguments. If you really want to specify it explicitly, then you should use some macros to distinguish different shards and replicas. (INCORRE
+02454_compressed_marks_in_compact_part	return code:  232	Code 232: No part all_1_1_0 in committed state. (NO_SUCH_DATA_PART) (version 26.8.65.1) (from [::1]:39068) (comment: 02454_compressed_marks_in_compact_part.sql-test_l8s4e8n6d7v3) (query 4, line 4) (in query: alter table cc detach 
+02456_summing_mt_lc	return code:  62	Code 62: Syntax error: failed at position 174 (val) (line 7, col 72): val)
+02460_projections_and_aggregate_null_if_empty	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS), result:
+02467_set_with_lowcardinality_type	result differs with reference:	
+02480_tets_show_full	result differs with reference:	
+02481_prewhere_filtered_rows_div_by_zero	result differs with reference:	
+02490_replacing_merge_tree_is_deleted_column	return code:  62	Code 62: Syntax error: failed at position 165 (version): version) Order by (uid) settings allow_experimental_replacing_merge_with_cleanup=1;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTIN
+02490_replacing_merge_tree_is_deleted_column_transform_opt	return code:  62	Code 62: Syntax error: failed at position 225 (version) (line 7, col 116): version,is_deleted)
+02497_packed_storage_put_requests	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_cache is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:55886) (comment: 02497_packed_storage_put_requests.sql-test_r8c9y3d3
+02497_remote_disk_fat_column	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_cache is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:49562) (comment: 02497_remote_disk_fat_column.sql-test_x8b0e8h4a2b2)
+02497_source_part_is_intact_when_mutation	return code:  48	Code 48: Storage SharedMergeTree (table test_z4z4a4w8t8z6.t_source_part_is_intact (18665615-f067-4a53-a3e4-94d788785bb6)) does not support transactions. (NOT_IMPLEMENTED) (version 26.8.65.1) (from [::1]:57554) (comment: 02497_sou
+02498_analyzer_aggregate_functions_arithmetic_operations_pass_fix	result differs with reference:	
+02520_group_array_last	result differs with reference:	
+02521_merge_over_gap	result differs with reference:	
+02525_different_engines_in_temporary_tables	return code:  80	Code 80: Received from localhost:32000. DB::Exception: Temporary tables cannot be created with Replicated, Shared or KeeperMap table engines. (INCORRECT_QUERY)
+02530_ip_part_id	result differs with reference:	
+02534_default_granularity	result differs with reference:	
+02535_analyzer_group_by_use_nulls	result differs with reference:	
+02539_vertical_merge_compact_parts	result differs with reference:	
+02561_temporary_table_grants	return code:  241	Code 497: user_02561_temporary_table_grants_test_j4k0s1r2z5w1: Not enough privileges. To execute this query, it's necessary to have the grant TABLE ENGINE ON SharedMergeTree. (ACCESS_DENIED) (version 26.8.65.1) (from [::1]:51034) 
+02564_read_in_order_final_desc	return code:  62	Code 62: Syntax error: failed at position 227 (insert_timestamp) (line 7, col 88): insert_timestamp)
+02574_suspicious_low_cardinality_msan	return code:  62	Code 62: Syntax error: failed at position 178 (v): v) PARTITION BY id % 200 ORDER BY id;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNOW
+02581_share_big_sets_between_mutation_tasks	result differs with reference:	
+02581_share_big_sets_between_mutation_tasks_with_storage_set	result differs with reference:	
+02662_sparse_columns_mutations_1	result differs with reference:	
+02668_column_block_number	result differs with reference:	
+02668_column_block_number_vertical_merge	result differs with reference:	
+02668_column_block_number_with_projections	result differs with reference:	
+02669_alter_modify_to_nullable	result differs with reference:	
+02674_trivial_count_analyzer	result differs with reference:	
+02675_profile_events_from_query_log_and_client	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:33850) (comment: 02675_profile_events_from_query_log_and_client.sh-te
+02698_marked_dropped_tables	result differs with reference:	
+02710_allow_suspicious_indices	return code:  36	Code 36: Received from localhost:32000. DB::Exception: Primary key or secondary index contains a duplicate expression. To suppress this exception, rerun the command with setting 'allow_suspicious_indices = 1'. (BAD_ARGUMENTS)
+02714_local_object_storage	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk __tmp_internal_292050051825591011061047569586348685883 is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:56724) (comment: 02714
+02724_delay_mutations	result differs with reference:	
+02730_with_fill_by_sorting_prefix	result differs with reference:	
+02751_text_formats_bad_nullable_parsing	result differs with reference:	
+02766_prql	return code:  80	Code 80: Received from localhost:32000. DB::Exception: Temporary tables cannot be created with Replicated, Shared or KeeperMap table engines. (INCORRECT_QUERY)
+02770_async_buffer_ignore	return code:  62	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_disk is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:49436) (comment: 02770_async_buffer_ignore.sh-test_h4b8o7r4v2k2) (que
+02784_projections_read_in_order_bug	result differs with reference:	
+02790_optimize_skip_unused_shards_join	return code:  62	Code 62: Syntax error: failed at position 198 (version) (line 7, col 93): version)
+02801_backup_native_copy	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_disk is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:34090) (comment: 02801_backup_native_copy.sh-test_z9s2e6a5t7f8) (quer
+02803_backup_tmp_files	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_disk is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:42510) (comment: 02803_backup_tmp_files.sh-test_w6g5m6g5s9t9) (query 
+02808_custom_disk_with_user_defined_name	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk 02808_custom_disk_with_user_defined_name_test_k0v8k2u2m6k8 is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:34144) (comment: 0
+02814_ReplacingMergeTree_fix_select_final_on_single_partition	return code:  62	Code 62: Syntax error: failed at position 208 (_version) (line 7, col 117): _version, _is_deleted)
+02835_packed_parts_metadata_version	return code:  48	Code 48: Packed part shared_merge_tree/31cbc3f0-cc62-4473-872b-8df9d7e89318/1_0_0_0 cannot be hardlinked by files. (NOT_IMPLEMENTED) (version 26.8.65.1) (from [::1]:47906) (comment: 02835_packed_parts_metadata_version.sql-test_b0
+02841_parallel_final_wrong_columns_order	return code:  62	Code 62: Syntax error: failed at position 180 (z): z) PRIMARY KEY (accountCode, id) ORDER BY (accountCode, id, version, l);. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTI
+02843_backup_use_same_password_for_base_backup	having stderror:	Code 253: Replica /02843/backup/use/same/[HIDDEN]/for/base/backup/344519/135/replicas/1 already exists: While creating table test_t6s0m8v0d8d6.data_1. (REPLICA_ALREADY_EXISTS), Stack trace (when copying this message, always includ
+02843_backup_use_same_s3_credentials_for_base_backup	having stderror:	Code 253: Replica /02843/backup/use/same/s3/credentials/for/base/backup/344447/158/replicas/1 already exists: While creating table test_b7t4w8g6t0l4.data_1. (REPLICA_ALREADY_EXISTS), Stack trace (when copying this message, always 
+02844_max_backup_bandwidth_s3	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_disk is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:42274) (comment: 02844_max_backup_bandwidth_s3.sh-test_w4i6g0n2p9h0) 
+02861_alter_replace_partition_do_not_wait_mutations_on_unrelated_partitions	return code:  60	Code 253: Replica /02861/alter/replace/partition/do/not/wait/mutations/on/unrelated/partitions/344442/521/replicas/1 already exists. (REPLICA_ALREADY_EXISTS) (version 26.8.65.1) (from [::1]:53162) (comment: 02861_alter_replace_par
+02861_replacing_merge_tree_with_cleanup	return code:  62	Code 62: Syntax error: failed at position 160 (version) (line 1, col 160): version, is_deleted) Order by (uid) SETTINGS vertical_merge_algorithm_min_rows_to_activate = 1,
+02862_sorted_distinct_sparse_fix	result differs with reference:	
+02863_ignore_foreign_keys_in_tables_definition	return code:  122	Code 122: Received from localhost:32000. DB::Exception: Table columns structure in ZooKeeper is different from local table structure. Local columns:
+02864_statistics_delayed_materialization_in_merge	result differs with reference:	
+02868_no_merge_across_partitions_final_with_lonely	return code:  62	Code 62: Syntax error: failed at position 198 (version) (line 8, col 106): version)
+02868_select_support_from_keywords	return code:  62	Code 62: Syntax error: failed at position 172 (__sign): __sign) PARTITION BY toYYYYMM(date) ORDER BY (date) SETTINGS index_granularity = 8192;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DIST
+02870_move_partition_to_volume_io_throttling	return code:  36	Code 36: SharedMergeTree needs exactly one disk, the storage policy has 2. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:33686) (comment: 02870_move_partition_to_volume_io_throttling.sql-test_y6x7z5r6p8b6) (query 2, line 7) (in
+02880_indexHint__partition_id	return code:  231	Code 999: Received from localhost:32000. Coordination::Exception. Coordination::Exception: Coordination error: Bad arguments, path /02880/indexHint//partition/id/344485/716. (KEEPER_EXCEPTION)
+02882_formatQuery	result differs with reference:	
+02883_read_in_reverse_order_virtual_column	result differs with reference:	
+02884_create_view_with_sql_security_option	return code:  118	Code 253: Replica /02884/create/view/with/sql/security/option/344494/replicas/1 already exists. (REPLICA_ALREADY_EXISTS) (version 26.8.65.1) (from [::1]:51398) (comment: 02884_create_view_with_sql_security_option.sh-test_m0k5c2i7g
+02884_parallel_window_functions_bug	return code:  62	Code 62: Syntax error: failed at position 336 (as_of) (line 10, col 91): as_of)
+02889_parts_columns_filenames	result differs with reference:	
+02900_matview_create_to_errors	result differs with reference:	
+02907_backup_restore_flatten_nested	return code:  134	Code 122: Table columns structure in ZooKeeper is different from local table structure. Local columns:
+02908_alter_column_alias	result differs with reference:	
+02916_addcolumn_nested	result differs with reference:	
+02918_implicit_sign_column_constraints_for_collapsing_engine	return code:  60	Code 62: Syntax error: failed at position 203 (Sign) (line 7, col 114): Sign) ORDER BY Key
+02919_alter_temporary_table_with_nondefault_engine	return code:  80	Code 80: Temporary tables cannot be created with Replicated, Shared or KeeperMap table engines. (INCORRECT_QUERY) (version 26.8.65.1) (from [::1]:60504) (comment: 02919_alter_temporary_table_with_nondefault_engine.sql-test_v5w3l3
+02920_alter_column_of_projections	return code:  5	Code 517: Received from localhost:32000. DB::Exception: Metadata on replica is not up to date with common metadata in Zookeeper. It means that this replica still not applied some of previous alters. Probably too many alters execut
+02920_rename_column_of_skip_indices	return code:  47	Code 47: Unknown expression or function identifier `value11` in scope SELECT * FROM t WHERE value11 = '000' SETTINGS max_rows_to_read = 0. Maybe you meant: ['value1']. (UNKNOWN_IDENTIFIER) (version 26.8.65.1) (from [::1]:60016) (
+02932_parallel_replicas_fuzzer	return code:  62	Code 62: Syntax error: failed at position 233 (sign) (line 2, col 176): sign) PARTITION BY date ORDER BY key SETTINGS allow_nullable_key=1;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINC
+02932_refreshable_materialized_views_1	Timeout! Killing process group 365892	Code 36: This combination doesn't work: refreshable materialized view, no APPEND, non-replicated database, replicated table. Each refresh would replace the replicated table locally, but other replicas wouldn't see it. Refusing to
+02932_refreshable_materialized_views_2	Timeout! Killing process group 389693	Code 36: This combination doesn't work: refreshable materialized view, no APPEND, non-replicated database, replicated table. Each refresh would replace the replicated table locally, but other replicas wouldn't see it. Refusing to
+02932_refreshable_materialized_views_3	return code:  60	Code 36: This combination doesn't work: refreshable materialized view, no APPEND, non-replicated database, replicated table. Each refresh would replace the replicated table locally, but other replicas wouldn't see it. Refusing to
+02933_replicated_database_forbid_create_as_select	having stderror:	Code 344: CREATE AS SELECT is not supported with Replicated databases. Consider using separate CREATE and INSERT queries. (SUPPORT_IS_DISABLED) (version 26.8.65.1) (from [::1]:37732) (comment: 02933_replicated_database_forbid_crea
+02947_dropped_tables_parts	result differs with reference:	
+02947_merge_tree_index_table_1	result differs with reference:	
+02947_merge_tree_index_table_2	result differs with reference:	
+02947_merge_tree_index_table_4	result differs with reference:	
+02950_part_offset_as_primary_key	result differs with reference:	
+02956_clickhouse_local_system_parts	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS), result:
+02960_alter_table_part_query_parameter	return code:  232	Code 232: No part all_1_1_0 in committed state. (NO_SUCH_DATA_PART) (version 26.8.65.1) (from [::1]:38414) (comment: 02960_alter_table_part_query_parameter.sql-test_u1g1n6v3n5r8) (query 5, line 7) (in query: ALTER TABLE data (DETA
+02960_polygon_bound_bug	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS), result:
+02963_remote_read_small_buffer_size_bug	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk [HIDDEN] is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:38916) (comment: 02963_remote_read_small_buffer_size_bug.sh-test_m4a
+02963_test_flexible_disk_configuration	return code:  36	Code 36: Received from localhost:32000. DB::Exception: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk 02963_custom_disk is not. (BAD_ARGUMENTS)
+02968_projection_merge	return code:  62	Code 62: Syntax error: failed at position 241 (sign) (line 12, col 78): sign)
+02972_insert_deduplication_token_hierarchical_inserts	result differs with reference:	
+02972_insert_deduplication_token_hierarchical_inserts_views	result differs with reference:	
+02980_s3_plain_DROP_TABLE_MergeTree	having stderror:	Code 48: Received from localhost:32000. DB::Exception: SharedMergeTree is not supported in databases without table UUIDs (Ordinary). (NOT_IMPLEMENTED)
+02982_create_mv_inner_extra	result differs with reference:	
+02997_fix_datetime64_scale_conversion	result differs with reference:	
+02997_projections_formatting	return code:  80	Code 80: Temporary tables cannot be created with Replicated, Shared or KeeperMap table engines. (INCORRECT_QUERY) (version 26.8.65.1) (from [::1]:50586) (comment: 02997_projections_formatting.sql-test_l1t3e1s4a7a5) (query 1, line
+02998_projection_after_attach_partition	return code:  189	Code 701: Reading in parallel from replicas is enabled but cluster to execute query is not provided. Please set 'cluster_for_parallel_replicas' setting. (CLUSTER_DOESNT_EXIST) (version 26.8.65.1) (from [::1]:56120) (comment: 02998
+03001_backup_matview_after_modify_query	having stderror:	Code 253: Replica /03001/backup/matview/after/modify/query/344465/572/replicas/1 already exists: While creating table test_j1s1q3x1y6p7_2.src. (REPLICA_ALREADY_EXISTS), Stack trace (when copying this message, always include the li
+03001_block_offset_column	result differs with reference:	
+03008_deduplication_cases_from_docs	result differs with reference:	
+03008_deduplication_diagnostics_opt_in	return code:  2	/tmp/smt/work/ClickHouse-official/tests/queries/0_stateless/03008_deduplication_diagnostics_opt_in.shared_engine_replacer_tmp.344432.sh: line 8: syntax error near unexpected token `('
+03008_deduplication_diagnostics_replay	return code:  2	/tmp/smt/work/ClickHouse-official/tests/queries/0_stateless/03008_deduplication_diagnostics_replay.shared_engine_replacer_tmp.344501.sh: line 42: syntax error near unexpected token `('
+03008_deduplication_wrong_mv	result differs with reference:	
+03008_filter_projections_non_deterministoc_functions	result differs with reference:	
+03031_read_in_order_optimization_with_virtual_row	result differs with reference:	
+03032_async_backup_restore	return code:  1, result:	BACKUP_CREATED
+03033_final_undefined_last_mark	return code:  62	Code 62: Syntax error: failed at position 156 (row_ver) (line 6, col 87): row_ver)
+03033_scalars_context_data_race	return code:  253	Code 253: Replica /03033/scalars/context/data/race/344405/639/replicas/1 already exists. (REPLICA_ALREADY_EXISTS) (version 26.8.65.1) (from [::1]:58120) (comment: 03033_scalars_context_data_race.sql-test_y7m3q9t7m6r9) (query 6, li
+03034_recursive_cte_tree_merge_tree	result differs with reference:	
+03037_union_view	return code:  62	Code 62: Syntax error: failed at position 150 (start) (line 6, col 72): start)
+03039_dynamic_collapsing_merge_tree	return code:  60	Code 62: Syntax error: failed at position 142 (sign): sign) order by id settings min_rows_for_wide_part=100000000000, min_bytes_for_wide_part=1000000000000;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AN
+03039_dynamic_summing_merge_tree	return code:  60	Code 62: Syntax error: failed at position 136 (sum): sum) order by id settings min_rows_for_wide_part=100000000000, min_bytes_for_wide_part=1000000000000, vertical_merge_algorithm_min_rows_to_activate=10000000000,... Expected one
+03039_dynamic_versioned_collapsing_merge_tree	return code:  60	Code 62: Syntax error: failed at position 176 (sign): sign, version) order by id settings min_rows_for_wide_part=100000000000, min_bytes_for_wide_part=1000000000000;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracke
+03045_unknown_identifier_alias_substitution	return code:  62	Code 62: Syntax error: failed at position 269 (ts) (line 11, col 99): ts)
+03080_analyzer_prefer_column_name_to_alias__virtual_columns	return code:  231	Code 999: Received from localhost:32000. Coordination::Exception. Coordination::Exception: Coordination error: Bad arguments, path /03080/analyzer/prefer/column/name/to/alias//virtual/columns/344485/575. (KEEPER_EXCEPTION)
+03093_special_column_errors	return code:  62	Code 62: Syntax error: failed at position 154 (ver): ver, is_deleted) ORDER BY key;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNOWN, IS
+03100_lwu_05_basics	result differs with reference:	
+03100_lwu_07_merge_patches	result differs with reference:	
+03100_lwu_07_merge_patches_v1	result differs with reference:	
+03100_lwu_38_replacing	return code:  62	Code 62: Syntax error: failed at position 153 (timestamp) (line 2, col 78): timestamp)
+03129_cte_with_final	return code:  62	Code 62: Syntax error: failed at position 159 (eventTime) (line 7, col 76): eventTime)
+03143_cte_scope	return code:  80	Code 80: Temporary tables cannot be created with Replicated, Shared or KeeperMap table engines. (INCORRECT_QUERY) (version 26.8.65.1) (from [::1]:51080) (comment: 03143_cte_scope.sql-test_c7t6q5b1y7j8) (query 4, line 6) (in query
+03144_alter_column_and_read	return code:  5	Code 517: Metadata on replica is not up to date with common metadata in Zookeeper. It means that this replica still not applied some of previous alters. Probably too many alters executing concurrently (highly not recommended). You
+03148_mutations_virtual_columns	result differs with reference:	
+03150_dynamic_type_mv_insert	result differs with reference:	
+03156_group_concat	result differs with reference:	
+03156_nullable_number_tips	return code:  80	Code 80: Temporary tables cannot be created with Replicated, Shared or KeeperMap table engines. (INCORRECT_QUERY) (version 26.8.65.1) (from [::1]:40536) (comment: 03156_nullable_number_tips.sql-test_y5i6w8e5p6a6) (query 7, line 8
+03161_create_table_as_mv	return code:  253	Code 253: Received from localhost:32000. DB::Exception: Replica /03161/create/table/as/mv/344390/325/replicas/1 already exists. (REPLICA_ALREADY_EXISTS)
+03161_lightweight_delete_projection	result differs with reference:	
+03164_create_as_default	return code:  253	Code 253: Replica /03164/create/as/default/344506/replicas/1 already exists. (REPLICA_ALREADY_EXISTS) (version 26.8.65.1) (from [::1]:42898) (comment: 03164_create_as_default.sql-test_f8u2w6b8p4k5) (query 5, line 14) (in query: CR
+03166_skip_indexes_vertical_merge_1	result differs with reference:	
+03166_skip_indexes_vertical_merge_2	result differs with reference:	
+03168_attach_as_replicated_materialized_view	return code:  48	Code 48: Table engine conversion is not supported for SharedMergeTree: there is no table engine ReplicatedSharedMergeTree. (NOT_IMPLEMENTED) (version 26.8.65.1) (from [::1]:47034) (comment: 03168_attach_as_replicated_materialized
+03174_projection_deduplicate	result differs with reference:	
+03174_split_parts_ranges_into_intersecting_and_non_intersecting_final_and_read-in-order_bug	return code:  62	Code 62: Syntax error: failed at position 203 (v): v) order by x;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNOWN, IS NOT FALSE, IS FAL
+03205_parallel_window_finctions_and_column_sparse_bug	result differs with reference:	
+03209_json_type_horizontal_merges	return code:  243	Code 499: Failed to get object info: No response body.. HTTP response code: 404. (S3_ERROR) (version 26.8.65.1) (from [::1]:38522) (comment: 03209_json_type_horizontal_merges.gen.sql-test_l8o3c0h3i2u4) (query 23, line 32) (in quer
+03209_json_type_merges_small	return code:  243	Code 499: Failed to get object info: No response body.. HTTP response code: 404. (S3_ERROR) (version 26.8.65.1) (from [::1]:32974) (comment: 03209_json_type_merges_small.gen.sql-test_r4p0w1k3a2j1) (query 147, line 172) (in query: 
+03209_json_type_vertical_merges	result differs with reference:	
+03211_nested_json_merges	result differs with reference:	
+03211_nested_json_merges_small	result differs with reference:	
+03212_variant_dynamic_cast_or_default	result differs with reference:	
+03221_merge_profile_events	result differs with reference:	
+03221_mutate_profile_events	result differs with reference:	
+03221_mutation_analyzer_skip_part	result differs with reference:	
+03222_parallel_replicas_final_in_subquery	return code:  62	Code 62: Syntax error: failed at position 212 (sign) (line 9, col 98): sign)
+03227_print_pretty_tuples_create_query	result differs with reference:	
+03228_variant_permutation_issue	return code:  62	Code 62: Syntax error: failed at position 151 (version): version) ORDER BY id;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNOWN, IS NOT 
+03229_json_structure_comparison	return code:  62	Code 62: Syntax error: failed at position 151 (version): version) ORDER BY id;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNOWN, IS NOT 
+03230_show_create_query_identifier_quoting_style	return code:  47	Code 47: Missing columns: 'postcode1' 'postcode2' while processing: 'postcode1, postcode2, date', required columns: 'postcode1' 'postcode2' 'date', available columns: '_block_number' '_row_exists' '_partition_value' '_database' '
+03231_create_with_clone_as	return code:  253	Code 253: Received from localhost:32000. DB::Exception: Replica /03231/create/with/clone/as/344447/replicas/1 already exists. (REPLICA_ALREADY_EXISTS)
+03231_dynamic_incomplete_type_insert_bug	result differs with reference:	
+03236_create_query_ttl_where	result differs with reference:	
+03244_skip_index_in_final_query_with_pk_rescan_no_final_mark	return code:  62	Code 62: Syntax error: failed at position 348 (update_timestamp) (line 10, col 116): update_timestamp)
+03246_skipping_index_70108	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS), result:
+03247_generic_arrayMin_arrayMax_fixes	result differs with reference:	
+03248_max_parts_to_move	having stderror:	The query succeeded but the server error '252' was expected (query: ALTER TABLE t MOVE PARTITION tuple() TO TABLE t2; -- { serverError TOO_MANY_PARTS }).
+03250_avoid_prefetch_empty_parts	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_no_cache is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:60012) (comment: 03250_avoid_prefetch_empty_parts.sql-test_h5b4i5
+03254_trivial_merge_selector	Timeout! Killing process group 437642	Processes in process group 437642:
+03261_delayed_streams_memory	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_cache is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:36328) (comment: 03261_delayed_streams_memory.sql-test_n4x5x4a5w1t2)
+03261_minmax_indices_by_default_table_copy	return code:  253	Code 253: Replica /03261/minmax/indices/by/default/table/copy/344485/583/replicas/1 already exists. (REPLICA_ALREADY_EXISTS) (version 26.8.65.1) (from [::1]:49906) (comment: 03261_minmax_indices_by_default_table_copy.sql-test_b7a9
+03262_const_adaptive_index_granularity	result differs with reference:	
+03271_clickhouse_local_persistency	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS)
+03271_date_to_datetime_saturation	result differs with reference:	
+03275_subcolumns_in_primary_key	result differs with reference:	
+03276_merge_tree_index_lazy_load	result differs with reference:	
+03276_subcolumns_in_skipping_indexes	result differs with reference:	
+03277_json_subcolumns_in_primary_key	result differs with reference:	
+03278_json_subcolumns_in_skipping_indexes	result differs with reference:	
+03279_subcolumns_in_primary_key_select_final	return code:  62	Code 62: Syntax error: failed at position 200 (value): value) order by (a.b.c, a.b.d) settings min_rows_for_wide_part=100000000, min_bytes_for_wide_part=1000000000, index_granularity = 1;. Expected one of: token, DoubleColon, Com
+03280_json_subcolumns_in_primary_key_select_final	return code:  62	Code 62: Syntax error: failed at position 182 (value): value) order by (json.a, json.b) settings min_rows_for_wide_part=100000000, min_bytes_for_wide_part=1000000000, index_granularity = 1;. Expected one of: token, DoubleColon, C
+03283_optimize_on_insert_level	result differs with reference:	
+03285_default_engine_with_settings	result differs with reference:	
+03290_final_collapsing	return code:  62	Code 62: Syntax error: failed at position 139 (sign) (line 6, col 79): sign) ORDER BY key;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKN
+03290_final_sample	return code:  62	Code 62: Syntax error: failed at position 166 (Version) (line 7, col 74): Version)
+03291_collapsing_invalid_sign	return code:  62	Code 62: Syntax error: failed at position 160 (sign) (line 6, col 86): sign)
+03304_fill_virtual_columns	result differs with reference:	
+03305_mutations_counters	result differs with reference:	
+03305_parallel_with	return code:  47	Code 47: Received from localhost:32000. DB::Exception: Missing columns: 'x' while processing: 'x', required columns: 'x', available columns: '_block_number' '_row_exists' '_database' '_distance' '_part_data_version' 'y' '_part_of
+03307_alter_mutations_counter	result differs with reference:	
+03315_join_temporary_table_names	return code:  80	Code 80: Temporary tables cannot be created with Replicated, Shared or KeeperMap table engines. (INCORRECT_QUERY) (version 26.8.65.1) (from [::1]:39640) (comment: 03315_join_temporary_table_names.sql-test_d9t2w2a1c4y4) (query 7, 
+03324_cache_disk_validation_max_size	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk [HIDDEN] is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:33838) (comment: 03324_cache_disk_validation_max_size.sh-test_t4m6b4
+03335_empty_blobs_on_s3	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_disk is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:60158) (comment: 03335_empty_blobs_on_s3.sh-test_c5n0l0u5t2m4) (query
+03340_projections_formatting	return code:  80	Code 80: Temporary tables cannot be created with Replicated, Shared or KeeperMap table engines. (INCORRECT_QUERY) (version 26.8.65.1) (from [::1]:50546) (comment: 03340_projections_formatting.sql-test_p1x3k3e1i5f1) (query 1, line
+03357_replacing_min_age_cleanup	return code:  60	Code 62: Syntax error: failed at position 159 (version): version, deleted) ORDER BY key SETTINGS merge_tree_clear_old_parts_interval_seconds = 1, cleanup_delay_period = 1, cleanup_delay_period_random_add = 0, cleanup_... Expected
+03361_memory_database_deadlock	return code:  48	Code 48: SharedMergeTree is not supported in databases without table UUIDs (Ordinary). (NOT_IMPLEMENTED) (version 26.8.65.1) (from [::1]:47610) (comment: 03361_memory_database_deadlock.sh-test_n4t7w7s9i9y1) (query 4, line 6) (in 
+03362_default_profiles_context	return code:  80	Code 80: Received from localhost:32000. DB::Exception: Temporary tables cannot be created with Replicated, Shared or KeeperMap table engines. (INCORRECT_QUERY)
+03364_ttl_should_recalculate_minmax_index	result differs with reference:	
+03365_json_rollback_bug	return code:  60	Code 62: Syntax error: failed at position 60 (/): /03365/json/rollback/bug/344457/68, 1) order by tuple(). Expected one of: ALL, DISTINCT, token, Comma, ClosingRoundBracket, CAST operator, NOT, INTERVAL, CASE, DATE, TIMESTAMP, tu
+03372_qbit_mergetree_1	result differs with reference:	
+03372_qbit_mergetree_2	return code:  62	Code 62: Syntax error: failed at position 157 (sign): sign) ORDER BY id;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNOWN, IS NOT FALSE,
+03373_named_session_try_recreate_before_timeout	having stderror:	Code 48: Storage SharedMergeTree (table test_n9t7t7a2d0x1.`03373_session_test` (7a2682bb-b722-45c5-a36b-b8fc2c28bcc5)) does not support transactions. (NOT_IMPLEMENTED) (version 26.8.65.1) (from [::1]:43616) (comment: 03373_named_
+03394_filesystem_prefetches_limit	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_cache is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:39452) (comment: 03394_filesystem_prefetches_limit.gen.sql-test_w9l8
+03400_auto_minmax_final_sign_bug	return code:  62	Code 62: Syntax error: failed at position 255 (ver) (line 10, col 88): ver)
+03400_distributed_final	return code:  62	Code 62: Syntax error: failed at position 181 (version) (line 8, col 79): version)
+03400_statistics_time_type_mismatch	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS), result:
+03401_normal_projection_with_part_offset	result differs with reference:	
+03401_normal_projection_with_part_offset_no_sorting	result differs with reference:	
+03402_adding_projection_to_temporary_table	return code:  80	Code 80: Temporary tables cannot be created with Replicated, Shared or KeeperMap table engines. (INCORRECT_QUERY) (version 26.8.65.1) (from [::1]:48312) (comment: 03402_adding_projection_to_temporary_table.sql-test_e7p4v8b4w6n2) 
+03403_truncate_all_tables_like	return code:  242	Code 242: Table test_k4t1a5n5v8y0.truncate_test_merge_tree (0352debc-bf81-478f-819f-4a577f4aef85) is in readonly mode. (TABLE_IS_READ_ONLY) (version 26.8.65.1) (from [::1]:37994) (comment: 03403_truncate_all_tables_like.sql-test_k
+03409_coalescing_merge_tree	return code:  62	Code 62: Syntax error: failed at position 234 (version) (line 9, col 84): version)
+03442_alter_delete_empty_part	result differs with reference:	
+03443_part_starting_offset	result differs with reference:	
+03460_basic_projection_index	result differs with reference:	
+03460_normal_projection_index	return code:  243	Code 499: Immediately after upload: Object stateless-r5all-12222300/whx/nxsyxekdcpxmobmexsrehunomaclv in bucket clickhouse-smt-test suddenly disappeared: No response body. (S3_ERROR) (version 26.8.65.1) (from [::1]:42088) (comment
+03460_normal_projection_index_bug_race_conditions	result differs with reference:	
+03460_projection_part_filtering_and_introspection	result differs with reference:	
+03513_lazy_materialization_projections_fix	result differs with reference:	
+03519_merge_tree_part_info_unpack	result differs with reference:	
+03531_insert_removing_sparse_transform	result differs with reference:	
+03533_skip_index_on_data_reading	result differs with reference:	
+03534_skip_index_bug89691	result differs with reference:	
+03536_not_allowed_types_in_default_and_materialized_expressions	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS), result:
+03546_merge_tree_projection_shared_snapshot	result differs with reference:	
+03546_part_granule_offset	result differs with reference:	
+03550_projection_with_part_offset_ttl	result differs with reference:	
+03552_filesystem_read_prefetches_log	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:50554) (comment: 03552_filesystem_read_prefetches_log.gen.sql-test_o0
+03553_prefetch_buffer_size	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk [HIDDEN] is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:50320) (comment: 03553_prefetch_buffer_size.sh-test_t4z9k1b0s9i5) (q
+03566_inconsistent_formatting_functions_codecs	return code:  80	Code 80: Received from localhost:32000. DB::Exception: Temporary tables cannot be created with Replicated, Shared or KeeperMap table engines. (INCORRECT_QUERY)
+03577_temporary_table_as	result differs with reference:	
+03579_mergeTreeIndex_params	result differs with reference:	
+03580_ephemeral_definers	having stderror:	Code 253: Replica /03580/ephemeral/definers/344442/replicas/1 already exists. (REPLICA_ALREADY_EXISTS) (version 26.8.65.1) (from [::1]:34252) (comment: 03580_ephemeral_definers.sh-test_b8d1n7g7c8k6) (query 4, line 6) (in query: CR
+03581_parallel_replicas_task_size	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_cache is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:37764) (comment: 03581_parallel_replicas_task_size.sql-test_i7m7c9n5
+03581_read_in_order_use_virtual_row_WHERE	result differs with reference:	
+03591_optimize_prewhere_row_policy	result differs with reference:	
+03592_mv_explicit_types	having stderror:	Code 62: Syntax error: failed at position 510 (insertedAt) (line 16, col 79): insertedAt, isDeleted)
+03604_string_with_size_stream	result differs with reference:	
+03611_freeze_partition_parallel_verbose	having stderror:	Code 232: Detached part 5_6_6_0 does not exist. (NO_SUCH_DATA_PART) (version 26.8.65.1) (from [::1]:39612) (comment: 03611_freeze_partition_parallel_verbose.sh-test_z2j4a9s3o8r4) (query 1, line 1) (in query: ALTER TABLE table_for_
+03620_distributed_index_analysis	result differs with reference:	
+03620_mergeTreeAnalyzeIndexes	result differs with reference:	
+03620_mergeTreeAnalyzeIndexesUUID	result differs with reference:	
+03620_mergeTreeAnalyzeIndexes_columns	result differs with reference:	
+03620_mergeTreeAnalyzeIndexes_skip_indexes	result differs with reference:	
+03625_auto_statistics	result differs with reference:	
+03632_temporary_table_not_allowed_columns	return code:  80	Code 80: Received from localhost:32000. DB::Exception: Temporary tables cannot be created with Replicated, Shared or KeeperMap table engines. (INCORRECT_QUERY)
+03633_mv_squash_parallel_inserts	result differs with reference:	
+03636_storage_alias_basic	return code:  86	Code 342: Received from localhost:32000. DB::Exception: Metadata of table test_c2n0t3w6f2f1.source_partitioned (105e052b-1fb0-4280-be57-c45ab810e198) in ZooKeeper differs in partition key expression. Stored in ZooKeeper: , local: 
+03636_storage_alias_metadata_access_rights	having stderror:	Code 342: Metadata of table target_db_03636_storage_alias_metadata_access_rights_test_d5d0b1r4z7u0.target (c9a387b0-841c-49ba-a1a0-94fd1df2ff77) in ZooKeeper differs in partition key expression. Stored in ZooKeeper: id % 2, parsed
+03636_storage_alias_syntax	result differs with reference:	
+03657_merge_tree_disk_support_transaction	return code:  48	Code 48: Received from localhost:32000. DB::Exception: Storage SharedMergeTree (table test_u7m3d4i7v8t5.t (9febcb35-f209-4f33-8430-8cee1a2a5046)) does not support transactions. (NOT_IMPLEMENTED)
+03662_async_insert_dedup_token_partition_bleed	result differs with reference:	
+03664_parameterized_view_restart	return code:  62	Code 62: Syntax error: failed at position 673 (_version) (line 22, col 87): _version)
+03669_min_max_projection_with_reverse_order_key	result differs with reference:	
+03670_aggregate_projection_in_view	result differs with reference:	
+03701_column_ttl_fully_expired	return code:  62	Code 62: Syntax error: failed at position 159 (i): i) order by dt settings index_granularity = 8192, min_bytes_for_wide_part = 0;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS
+03702_alter_codec_index	result differs with reference:	
+03702_alter_codec_pk	result differs with reference:	
+03702_alter_column_modify_secondary_index_drop	result differs with reference:	
+03702_alter_column_modify_secondary_index_rebuild	result differs with reference:	
+03702_alter_column_update_and_delete_secondary_index_general	result differs with reference:	
+03702_alter_column_update_and_delete_with_secondary_index_drop	result differs with reference:	
+03702_alter_column_update_and_delete_with_secondary_index_rebuild	result differs with reference:	
+03702_http_insert_sparse_with_constraint	having exception in stdout:	Code 62: Syntax error: failed at position 69 (/): /03702/http/insert/sparse/with/constraint/344415/756, 1)      ORDER BY c      SETTINGS ratio_of_defaults_for_sparse_serialization=0. Expected one of: ALL, DISTINCT, token, Comma, 
+03704_rmv_logging_internal_queries	return code:  60	Code 36: This combination doesn't work: refreshable materialized view, no APPEND, non-replicated database, replicated table. Each refresh would replace the replicated table locally, but other replicas wouldn't see it. Refusing to
+03707_empty_parts_with_non_empty_projections_merge	result differs with reference:	
+03709_final_prewhere_special_columns	return code:  62	Code 62: Syntax error: failed at position 172 (ver) (line 5, col 94): ver)
+03710_protobuf_oneof_several_values	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS)
+03711_merge_tree_deduplication_with_disk_not_support_writing_with_append	return code:  36	Code 36: Received from localhost:32000. DB::Exception: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_plain_rewritable is not. (BAD_ARGUMENTS)
+03715_projection_settings	result differs with reference:	
+03721_tuple_inside_nullable_array_element_function	result differs with reference:	
+03733_has_function_key_condition	result differs with reference:	
+03733_has_function_key_condition_explain	result differs with reference:	
+03734_async_insert_two_db	having stderror:	Code 253: Replica /03734/async/insert/two/db/344519/665/replicas/1 already exists. (REPLICA_ALREADY_EXISTS) (version 26.8.65.1) (from [::1]:50446) (comment: 03734_async_insert_two_db.sh-test_r2q0a0r3f7e4) (query 1, line 2) (in que
+03734_has_function_key_condition_skip_index	result differs with reference:	
+03734_has_function_key_condition_skip_index_explain	result differs with reference:	
+03742_apply_row_policy_after_final	return code:  62	Code 62: Syntax error: failed at position 144 (version): version) ORDER BY x SETTINGS index_granularity = 8192, index_granularity_bytes = 10485760;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT
+03743_apply_row_policy_after_final_safety	return code:  62	Code 62: Syntax error: failed at position 165 (version) (line 2, col 97): version) ORDER BY x;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS 
+03743_buffers_input_output_format	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS), result:
+03745_system_background_schedule_pool	result differs with reference:	
+03748_async_insert_reset_setting	result differs with reference:	
+03748_default_minmax_indices_alter	result differs with reference:	
+03749_materialized_view_not_supports_parallel_write	result differs with reference:	
+03755_create_merge_tree_with_s3_plain	return code:  36	Code 36: Received from localhost:32000. DB::Exception: SharedMergeTree needs exactly one disk, the storage policy has 2. (BAD_ARGUMENTS)
+03755_distinct_low_cardinality	result differs with reference:	
+03755_enable_sparse_nullable_consistently	result differs with reference:	
+03757_optimize_skip_unused_shards_with_type_cast	return code:  42	Code 42: ORDER BY or PRIMARY KEY clause is missing. Consider using extended storage definition syntax with ORDER BY or PRIMARY KEY clause. With deprecated old syntax (highly not recommended) storage SharedMergeTree requires 5 to 
+03758_positional_argument_agg_projection	return code:  215	Code 215: Received from localhost:32000. DB::Exception: Column '_._.b' is not under aggregate function and not in GROUP BY keys. In query SELECT b, a GROUP BY 1, 2 SETTINGS aggregate_functions_null_for_empty = false, transform_nul
+03762_has_in_function_key_condition_deterministic_function_chain	result differs with reference:	
+03762_has_in_function_key_condition_deterministic_function_chain_explain	result differs with reference:	
+03773_deterministic_functions_key_condition	result differs with reference:	
+03773_deterministic_functions_key_condition_explain	result differs with reference:	
+03775_modulo_legacy_key_condition	result differs with reference:	
+03776_local_object_storage_blob_storage_log	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk __tmp_internal_52013415991175744378618592867276690461 is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:49842) (comment: 03776_
+03778_bool_in_operator_casting	result differs with reference:	
+03778_deterministic_injective_functions_key_condition	result differs with reference:	
+03778_deterministic_injective_functions_key_condition_rewrite_has	result differs with reference:	
+03780_setting_use_primary_key	result differs with reference:	
+03783_part_log_mutation_ids_mt	result differs with reference:	
+03788_statistics_part_pruning	return code:  62	Code 62: Syntax error: failed at position 269 (version) (line 9, col 86): version)
+03789_to_year_week_monotonicity_key_condition	result differs with reference:	
+03794_setting_use_lightweight_primary_key_index_analysis	result differs with reference:	
+03800_assume_not_null_coalesce_if_null_monotonicity_key_condition	result differs with reference:	
+03800_use_const_adaptive_granularity_vertical_merge	result differs with reference:	
+03802_coalescing_merge_tree_tuple_element	return code:  62	Code 62: Syntax error: failed at position 396 (coalesced) (line 12, col 100): coalesced) ORDER BY key
+03802_storage_alias_referential_check	result differs with reference:	
+03802_summing_merge_tree_tuple_sum_and_partition_keys	return code:  62	Code 62: Syntax error: failed at position 352 (data) (line 12, col 109): data) ORDER BY key
+03802_tuple_element_aggregation_settings_validation	having stderror:	Code 62: Syntax error: failed at position 189 (sign): sign) ORDER BY tuple() SETTINGS allow_tuple_element_aggregation = 1;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTIN
+03803_transaction_mutation_race	having exception in stdout:	Code 48: Storage SharedMergeTree (table default.t_txn_mutation_race (4110c556-3738-4645-ab5b-cf09bfda5b91)) does not support transactions. (NOT_IMPLEMENTED) (version 26.8.65.1) (from [::1]:50618) (comment: 03803_transaction_mutat
+03808_inconsistent_formatting_index_ttl_alias	result differs with reference:	
+03809_inconsistent_formatting_constraint_alias	result differs with reference:	
+03810_inconsistent_formatting_column_default_alias	result differs with reference:	
+03811_inconsistent_formatting_storage_alias	result differs with reference:	
+03816_inline_insert_table_function_defaults	result differs with reference:	
+03820_plain_rewritable_over_another_disk_with_same_path	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk __tmp_internal_197759758285418912749753102514121475523 is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:38276) (comment: 03820
+03822_do_not_merge_across_partitions_select_final_behaviour	return code:  62	Code 62: Syntax error: failed at position 210 (version) (line 2, col 164): version) partition by a order by a;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS 
+03823_drop_readd_column_stale_data	return code:  15	Code 15: Cannot add column `value`: column with this name already exists. (DUPLICATE_COLUMN) (version 26.8.65.1) (from [::1]:44102) (comment: 03823_drop_readd_column_stale_data.sql-test_l6c1b7m4k5d8) (query 7, line 20) (in query:
+03823_lazy_load_tables	result differs with reference:	
+03823_optimize_dry_run	return code:  232	Code 232: Received from localhost:32000. DB::Exception: Part all_3_3_0 not found in table test_i9r7g2o8h2t3.t_dry_run (e509c0bb-87d9-4bf7-bc2a-2fab93b25acf). (NO_SUCH_DATA_PART)
+03823_optimize_dry_run_cleanup	return code:  62	Code 62: Syntax error: failed at position 164 (version) (line 2, col 86): version, is_deleted)
+03823_optimize_dry_run_patch_parts	return code:  232	Code 232: Part all_2_2_0 not found in table test_c0l0m3r1x1e4.t_dry_run_patches (45f24f94-19f1-4169-8013-9f65f0392076). (NO_SUCH_DATA_PART) (version 26.8.65.1) (from [::1]:49386) (comment: 03823_optimize_dry_run_patch_parts.sql-te
+03823_optimize_dry_run_projections	return code:  232	Code 232: Part all_3_3_0 not found in table test_d0f5u0u5l0q8.t_dry_run_proj (dd7962d2-31b3-4e4f-ac2d-e333f34a7883). (NO_SUCH_DATA_PART) (version 26.8.65.1) (from [::1]:43166) (comment: 03823_optimize_dry_run_projections.sql-test_
+03823_optimize_dry_run_timeout	return code:  232	Code 232: Received from localhost:32000. DB::Exception: Part all_2_2_0 not found in table test_j9x6i3t2n9n2.t_dry_run_timeout (590fe3a9-03ff-4b44-afa6-9e55c0e71877). (NO_SUCH_DATA_PART)
+03831_backup_archive_to_plain_rewritable_disk	having stderror:	Code 253: Replica /03831/backup/archive/to/plain/rewritable/disk/344426/865/replicas/1 already exists: While creating table test_p3r5i6a5q3s3.t_restore_archive_plain. (REPLICA_ALREADY_EXISTS), Stack trace (when copying this messag
+03837_negative_limit_by	result differs with reference:	
+03904_hardlink_cycle	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_disk is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:56234) (comment: 03904_hardlink_cycle.sql-test_u5k7g2u0g9q0) (query 1
+03904_has_function_partition_pruning_key_condition	result differs with reference:	
+03905_deduplication_log_shutdown_race	return code:  253	Code 253: Replica /03905/deduplication/log/shutdown/race/344519/4/replicas/1 already exists. (REPLICA_ALREADY_EXISTS) (version 26.8.65.1) (from [::1]:40450) (comment: 03905_deduplication_log_shutdown_race.sh-test_z1q9n5c6m4k8) (qu
+03912_clone_as_cross_database	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS)
+03913_partially_materialized_statistics	result differs with reference:	
+03913_tuple_inside_nullable_subcolumns	result differs with reference:	
+03915_auto_statistics_replacing_merge	result differs with reference:	
+03915_row_policy_should_respect_final_by_default	return code:  62	Code 62: Syntax error: failed at position 199 (version): version) order by (a, b, c);. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNOWN, 
+03920_drop_database_does_not_remove_external_tables	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS), result:
+03920_formatting_consistency	return code:  122	Code 122: Table columns structure in ZooKeeper is different from local table structure. Local columns:
+03920_projection_empty_order_by_formatting	result differs with reference:	
+03924_sorting_step_stats	return code:  42	Code 42: ORDER BY or PRIMARY KEY clause is missing. Consider using extended storage definition syntax with ORDER BY or PRIMARY KEY clause. With deprecated old syntax (highly not recommended) storage SharedMergeTree requires 5 to 
+03924_table_readonly_setting	return code:  48	Code 48: Received from localhost:32000. DB::Exception: The `table_readonly` setting is not supported for SharedMergeTree. (NOT_IMPLEMENTED)
+03929_index_hint_final_remove_unused_columns	return code:  62	Code 62: Syntax error: failed at position 264 (insert_timestamp) (line 8, col 100): insert_timestamp)
+03988_lazy_final_replacing_merge_tree	return code:  62	Code 62: Syntax error: failed at position 219 (version) (line 9, col 93): version)
+03988_setting_use_partition_pruning	result differs with reference:	
+03990_lazy_final_index_analysis	return code:  60	Code 62: Syntax error: failed at position 225 (version) (line 8, col 91): version)
+03991_lazy_final_analysis_logging	return code:  60	Code 62: Syntax error: failed at position 178 (version) (line 2, col 93): version) ORDER BY key SETTINGS index_granularity = 64;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS 
+03999_map_change_serialization_version_and_merge	result differs with reference:	
+04001_attach_clone_part_level_reset	return code:  62	Code 62: Syntax error: failed at position 592 (b) (line 6, col 141): b) ORDER BY k;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNOWN, IS
+04002_cast_nullable_read_in_order	result differs with reference:	
+04002_deterministic_filter_chain_partition_pruning_key_condition	result differs with reference:	
+04003_cast_nullable_read_in_order_explain	result differs with reference:	
+04003_deterministic_filter_chain_partition_pruning_key_condition_explain	result differs with reference:	
+04004_alter_modify_column_ttl_without_type	result differs with reference:	
+04004_integral_col_comparison_with_float_key_condition	result differs with reference:	
+04011_detach_rename_attach_column	having stderror:	The query succeeded but the server error '16' was expected (query: SELECT c1 FROM t0 ORDER BY c1; -- { serverError NO_SUCH_COLUMN_IN_TABLE }).
+04024_create_table_empty_comment_as_select_formatting	result differs with reference:	
+04024_drop_column_alias_dependency	return code:  42	Code 42: Received from localhost:32000. DB::Exception: ORDER BY or PRIMARY KEY clause is missing. Consider using extended storage definition syntax with ORDER BY or PRIMARY KEY clause. With deprecated old syntax (highly not recom
+04027_system_start_replicated_view	return code:  62	Code 80: Explicit zookeeper_path and replica_name are specified in ReplicatedMergeTree arguments. If you really want to specify it explicitly, then you should use some macros to distinguish different shards and replicas. (INCORRE
+04032_alter_version_column_nonexistent	return code:  62	Code 62: Syntax error: failed at position 144 (b): b) ORDER BY a;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNOWN, IS NOT FALSE, IS FAL
+04032_commit_order_projection	result differs with reference:	
+04032_fixedstring_prefix_key_condition	result differs with reference:	
+04033_commit_order_projection_replacing_merge	return code:  62	Code 62: Syntax error: failed at position 295 (ver) (line 9, col 101): ver)
+04035_commit_order_projection_mutation	result differs with reference:	
+04035_obfuscator_index_and_codec_types	result differs with reference:	
+04036_backup_partition_transaction_visibility	having exception in stdout:	Code 253: Replica /04036/backup/partition/transaction/visibility/344457/332/replicas/1 already exists: While creating table default.test_backup_txn_partition_restored. (REPLICA_ALREADY_EXISTS)
+04036_parallel_replicas_min_marks_per_task_propagation	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_cache is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:47890) (comment: 04036_parallel_replicas_min_marks_per_task_propagat
+04036_regex_primary_key_optimization	result differs with reference:	
+04038_ascii_cjk_tokenizer	result differs with reference:	
+04038_check_table_sparse_tuple_dynamic	result differs with reference:	
+04039_commit_order_projection_materialize_level0	result differs with reference:	
+04039_count_nullable_tuple_subcolumn	result differs with reference:	
+04039_page_cache_in_local	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS)
+04046_protobuf_format_oneof_empty	return code:  42	Code 42: ORDER BY or PRIMARY KEY clause is missing. Consider using extended storage definition syntax with ORDER BY or PRIMARY KEY clause. With deprecated old syntax (highly not recommended) storage SharedMergeTree requires 5 to 
+04049_tuple_inside_nullable_nullable_subcolumn	result differs with reference:	
+04050_negative_limit_with_ties_offset	result differs with reference:	
+04053_merge_table_large_query_performance	having stderror:	Code 253: Replica /04053/merge/table/large/query/performance/344432/952/replicas/1 already exists. (REPLICA_ALREADY_EXISTS) (version 26.8.65.1) (from [::1]:51120) (comment: 04053_merge_table_large_query_performance.sh-test_w6c7m9v
+04054_ast_json_serialization	return code:  62	Code 62: Syntax error: failed at position 497 (', ') (line 9, col 124): ', '1') ORDER BY a') AS j);. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN
+04054_create_or_replace_materialized_view	return code:  253	Code 253: Received from localhost:32000. DB::Exception: Replica /04054/create/or/replace/materialized/view/344447/replicas/1 already exists. (REPLICA_ALREADY_EXISTS)
+04054_limit_with_ties_offset_syntax	result differs with reference:	
+04054_negative_limit_with_ties_distributed_large_boundary	result differs with reference:	
+04055_min_max_nan_consistent_with_order_by	result differs with reference:	
+04055_optimize_prewhere_final_and_unused_columns	return code:  62	Code 62: Syntax error: failed at position 179 (update_ts) (line 7, col 104): update_ts)
+04055_storage_alias_bake_currentDatabase	result differs with reference:	
+04057_transaction_version_metadata_lifecycle	return code:  48	Code 48: SharedMergeTree (table test_r4s9p0u3w6r0.t (b5ed403b-6e42-432b-a614-08cb23f3f6f7)) does not support transactions. (NOT_IMPLEMENTED) (version 26.8.65.1) (from [::1]:53060) (comment: 04057_transaction_version_metadata_life
+04058_transaction_concurrent_removal	having exception in stdout:	Code 48: Storage SharedMergeTree (table default.t_concurrent_removal (8661c9c6-1e7d-446e-a217-a15b50226b43)) does not support transactions. (NOT_IMPLEMENTED)
+04060_coalescing_merge_tree_array_tuple_with_column_param	return code:  62	Code 62: Syntax error: failed at position 352 (update_column) (line 10, col 114): update_column)
+04060_transaction_snapshot_visibility	return code:  48	Code 48: SharedMergeTree (table test_f7e9h8r5n9w6.t (4e9510ea-bd33-4c6a-82d8-fe780b1282ac)) does not support transactions. (NOT_IMPLEMENTED) (version 26.8.65.1) (from [::1]:37332) (comment: 04060_transaction_snapshot_visibility.s
+04061_protobuf_cache_with_envelope	return code:  253	Code 253: Replica /04061/protobuf/cache/with/envelope/344485/685/replicas/1 already exists. (REPLICA_ALREADY_EXISTS) (version 26.8.65.1) (from [::1]:48278) (comment: 04061_protobuf_cache_with_envelope.sh-test_z5w5h0e7z5d5) (query 
+04062_use_partition_pruning_disable_minmax_count_projection	result differs with reference:	
+04063_read_in_order_through_creating_sets	return code:  62	Code 62: Syntax error: failed at position 225 (reported_at): reported_at) ORDER BY (tenant, date, account_id);. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS 
+04063_table_readonly_on_cluster	return code:  48	Code 48: Received from localhost:32000. DB::Exception: There was an error on [localhost:32000]: Code: 48. DB::Exception: The `table_readonly` setting is not supported for SharedMergeTree. (NOT_IMPLEMENTED) (version 26.8.65.1). (N
+04064_describe_show_create_temporary_table	return code:  47	Code 47: Received from localhost:32000. DB::Exception: Missing columns: 'hello' while processing: 'hello', required columns: 'hello', available columns: '_block_number' '_row_exists' '_database' '_distance' '_part_data_version' '
+04070_truncate_all_tables_skip_views	return code:  242	Code 242: Table test_p9d9e9u7b9o2.truncate_test_data (3fe77d62-51fd-4a4b-a2da-43ed6b8743d7) is in readonly mode. (TABLE_IS_READ_ONLY) (version 26.8.65.1) (from [::1]:34194) (comment: 04070_truncate_all_tables_skip_views.sql-test_p
+04073_divide_intdivide_monotonicity_key_condition	result differs with reference:	
+04077_in_strict_decimal_inside_composites	result differs with reference:	
+04078_key_condition_todatetime_date_monotonicity	result differs with reference:	
+04079_crosstab_window_state_variant_cast	result differs with reference:	
+04079_s3_read_request_histogram_metrics	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_no_cache is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:42938) (comment: 04079_s3_read_request_histogram_metrics.sql-test
+04080_contingency_negative	result differs with reference:	
+04092_lazy_final_is_deleted	return code:  60	Code 62: Syntax error: failed at position 245 (version) (line 9, col 87): version, is_deleted)
+04092_trivial_view_pushdown	return code:  62	Code 62: Syntax error: failed at position 388 (version) (line 5, col 83): version) ORDER BY id;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS
+04093_lazy_final_combined_filtering	return code:  60	Code 62: Syntax error: failed at position 230 (version) (line 8, col 95): version)
+04093_projection_virtuals_in_normal_projection	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:42910) (comment: 04093_projection_virtuals_in_normal_projection.sql-t
+04094_format_schema_source_query_multirow	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS)
+04094_lazy_materialization_final	return code:  62	Code 62: Syntax error: failed at position 198 (version) (line 8, col 88): version)
+04095_lazy_final_with_lazy_materialization	return code:  60	Code 62: Syntax error: failed at position 251 (version) (line 9, col 102): version)
+04097_tuple_inside_nullable_subcolumn_descendants	result differs with reference:	
+04098_asterisk_include_virtual_columns_mergetree	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk local_disk is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:42888) (comment: 04098_asterisk_include_virtual_columns_mergetree.
+04098_tuple_inside_nullable_subcolumn_cache_reads	result differs with reference:	
+04099_alter_string_non_default_serialization	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS), result:
+04099_assume_not_null_key_condition	return code:  243	Code 499: Failed to get object info: No response body.. HTTP response code: 404. (S3_ERROR) (version 26.8.65.1) (from [::1]:43460) (comment: 04099_assume_not_null_key_condition.sql-test_m1p6o1p7o7w0) (query 38, line 70) (in query:
+04099_distinct_aggregate_projection_partial_projection_data	result differs with reference:	
+04099_source_step_with_filter_rp	return code:  62	Code 62: Syntax error: failed at position 259 (inserted_at) (line 10, col 88): inserted_at)
+04099_tuple_inside_nullable_subcolumn_across_blocks	result differs with reference:	
+04100_cache_disk_thread_pool_size	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk 04100_cache_disk_thread_pool_size is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:40952) (comment: 04100_cache_disk_thread_po
+04103_user_network_bandwidth_throttler	return code:  60	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_disk is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:34556) (comment: 04103_user_network_bandwidth_throttler.sh-test_e3z8v
+04104_103049_nullable_and_overflow_filter	result differs with reference:	
+04104_ast_fuzzer_preserves_caller_transaction	return code:  48	Code 48: Received from localhost:32000. DB::Exception: Storage SharedMergeTree (table test_z8m3v4r6f7n1.mt_txn_fuzz (01ee2bf5-3f36-4931-a4f6-f1e9a3a886b2)) does not support transactions. (NOT_IMPLEMENTED)
+04104_negative_limit_by_explain	result differs with reference:	
+04105_blob_storage_log_read_local	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk __tmp_internal_161416274269652309998319744454161878715 is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:49370) (comment: 04105
+04105_distributed_final_replacing	return code:  62	Code 62: Syntax error: failed at position 171 (version): version) ORDER BY pk;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNOWN, IS NOT 
+04105_lazy_final_unordered_expand_pipeline	return code:  62	Code 62: Syntax error: failed at position 183 (version) (line 2, col 98): version) ORDER BY key SETTINGS index_granularity = 64;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS 
+04105_limit_by_into_sort_explain	result differs with reference:	
+04106_limit_by_into_sort	result differs with reference:	
+04106_negative_limit_by_distributed_large_boundary	result differs with reference:	
+04107_negative_limit_by_large_mt	result differs with reference:	
+04109_read_in_order_with_normal_projection	result differs with reference:	
+04117_top_k_optimization_with_final	return code:  62	Code 62: Syntax error: failed at position 257 (version) (line 9, col 91): version)
+04144_database_overlay_attach_detach	return code:  60	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS)
+04146_merge_tree_mutations_cleanup_truncate_drop_partition	result differs with reference:	
+04146_obfuscate_query_known_identifiers	return code:  62	Code 62: Syntax error: failed at position 282 (', ') (line 2, col 145): ', '1') ORDER BY x', 4) LIKE '%UInt64%'    AS keep_uint64,
+04149_restore_settings_coverage	return code:  60	Code 253: Replica /04149/restore/settings/coverage/344485/92/replicas/1 already exists: While creating table test_i2s1p0t9q0w3.t_restore_create. (REPLICA_ALREADY_EXISTS), Stack trace (when copying this message, always include the 
+04161_null_subcolumn_after_metadata_only_nullable_alter	return code:  236	Code 236: The structure of the table changed during the insert; this part was not committed. You can retry this error. (ABORTED) (version 26.8.65.1) (from [::1]:48090) (comment: 04161_null_subcolumn_after_metadata_only_nullable_al
+04165_skip_index_stale_type_after_alter	return code:  130	Code 386: Received from localhost:32000. DB::Exception: There is no supertype for types String, UInt8 because some of them are String/FixedString/Enum and some of them are not: while executing function equals on arguments __table1
+04200_fix_time64_scale_conversion	return code:  243	Code 499: Immediately after upload: Object stateless-r5all-12222300/hlv/iycbqovzhcltitzmdkuijtlytqpnx in bucket clickhouse-smt-test suddenly disappeared: No response body. (S3_ERROR) (version 26.8.65.1) (from [::1]:44702) (comment
+04201_summing_merge_tree_block_offset	result differs with reference:	
+04202_inverse_dictionary_lookup_pruning_key_condition	result differs with reference:	
+04207_lazy_final_prewhere_is_deleted_null_deref	return code:  62	Code 62: Syntax error: failed at position 242 (version) (line 9, col 103): version, is_deleted)
+04217_create_table_as_with_settings	return code:  253	Code 253: Replica /04217/create/table/as/with/settings/344485/replicas/1 already exists. (REPLICA_ALREADY_EXISTS) (version 26.8.65.1) (from [::1]:32984) (comment: 04217_create_table_as_with_settings.sql-test_s3m2p1e6n0g4) (query 4
+04218_refreshable_mv_secondary_create	having stderror:	Code 80: Explicit zookeeper_path and replica_name are specified in ReplicatedMergeTree arguments. If you really want to specify it explicitly, then you should use some macros to distinguish different shards and replicas. (INCORRE
+04221_partition_id_with_minmax_constants_folding	result differs with reference:	
+04222_prewhere_final_replacing_86268	return code:  62	Code 62: Syntax error: failed at position 181 (created_at) (line 7, col 91): created_at, is_deleted)
+04224_special_columns_prewhere_final_91849	return code:  62	Code 62: Syntax error: failed at position 191 (ver) (line 6, col 100): ver) ORDER BY key;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNO
+04225_row_policy_groupby_final_91946	return code:  62	Code 62: Syntax error: failed at position 206 (version) (line 8, col 94): version, deleted)
+04227_create_or_replace_refresh_mv	return code:  36	Code 36: This combination doesn't work: refreshable materialized view, no APPEND, non-replicated database, replicated table. Each refresh would replace the replicated table locally, but other replicas wouldn't see it. Refusing to
+04227_prewhere_parameterized_view_join_102074	return code:  62	Code 62: Syntax error: failed at position 261 (event_created_at) (line 8, col 103): event_created_at, is_deleted)
+04229_defer_partition_pruning_after_final	return code:  62	Code 62: Syntax error: failed at position 207 (version) (line 7, col 97): version)
+04234_partitioned_group_by	result differs with reference:	
+04235_streaming_queries_combinations	Timeout! Killing process group 377582	Processes in process group 377582:
+04235_streaming_queries_distinct_in_order	return code:  239	Code 1007: Storage SharedMergeTree doesn't support STREAM. (ILLEGAL_STREAM) (version 26.8.65.1) (from [::1]:50860) (comment: 04235_streaming_queries_distinct_in_order.sql-test_h8s0g8h6f2s3) (query 11, line 28) (in query: -- DISTINC
+04235_streaming_queries_explain_analyze_stream_read	return code:  239	Code 1007: Storage SharedMergeTree doesn't support STREAM. (ILLEGAL_STREAM) (version 26.8.65.1) (from [::1]:44188) (comment: 04235_streaming_queries_explain_analyze_stream_read.sql-test_q0d0w1w4i3e6) (query 6, line 19) (in query: S
+04235_streaming_queries_finish	having stderror:	Code 1007: Storage SharedMergeTree doesn't support STREAM. (ILLEGAL_STREAM) (version 26.8.65.1) (from [::1]:41692) (comment: 04235_streaming_queries_finish.sh-test_d2q3f9h5r3u3) (query 1, line 1) (in query: SELECT count() FROM (SEL
+04235_streaming_queries_partitioned_merge_tree	Timeout! Killing process group 358165	Processes in process group 358165:
+04235_streaming_queries_replicated_merge_tree	Timeout! Killing process group 344430	Processes in process group 344430:
+04235_streaming_queries_simple_read	Timeout! Killing process group 364723	Processes in process group 364723:
+04235_streaming_queries_sparsity_stream_skips_trivial_count	return code:  239	Code 1007: Storage SharedMergeTree doesn't support STREAM. (ILLEGAL_STREAM) (version 26.8.65.1) (from [::1]:47996) (comment: 04235_streaming_queries_sparsity_stream_skips_trivial_count.sql-test_f7u7g4e0l7t8) (query 7, line 33) (in 
+04235_streaming_queries_text_index_direct_read	return code:  239	Code 1007: Storage SharedMergeTree doesn't support STREAM. (ILLEGAL_STREAM) (version 26.8.65.1) (from [::1]:49430) (comment: 04235_streaming_queries_text_index_direct_read) (query 10, line 24) (in query: SELECT id FROM (SELECT id F
+04235_streaming_queries_virtual_columns_prewhere	having exception in stdout:	Code 1007: Storage SharedMergeTree doesn't support STREAM. (ILLEGAL_STREAM) (version 26.8.65.1) (from [::1]:40068) (comment: 04235_streaming_queries_virtual_columns_prewhere.sh-default) (query 1, line 1) (in query: SELECT a FROM t_
+04237_104840_partition_pruner_floor_null_nullable_key	result differs with reference:	
+04238_kill_mutation_subquery_multi_block	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS), result:
+04238_limit_by_in_pk_order	result differs with reference:	
+04239_storage_alias_missing_target_replicated_database_drop	return code:  80	Code 80: Explicit zookeeper_path and replica_name are specified in ReplicatedMergeTree arguments. If you really want to specify it explicitly, then you should use some macros to distinguish different shards and replicas. (INCORRE
+04240_clear_column_special_merge_required_columns	return code:  62	Code 62: Syntax error: failed at position 197 (version) (line 7, col 104): version)
+04240_detached_tables_uuid_filter_102705	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS)
+04242_projection_implicit_minmax_via_settings	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:49584) (comment: 04242_projection_implicit_minmax_via_settings.sql-te
+04247_104900_refreshable_mv_tmp_table_leak	return code:  60	Code 36: This combination doesn't work: refreshable materialized view, no APPEND, non-replicated database, replicated table. Each refresh would replace the replicated table locally, but other replicas wouldn't see it. Refusing to
+04248_97771_lazy_materialization_alias_invalid_chunk	result differs with reference:	
+04252_clickhouse_local_default_database_persistence_101831	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS)
+04252_packed_skip_indices_setting_change	result differs with reference:	
+04257_multi_stream_limit_by_in_order	result differs with reference:	
+04259_limit_by_array_join_replicated	result differs with reference:	
+04266_mmap_page_cache_compat	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS)
+04266_text_index_tokens_cardinality_order	result differs with reference:	
+04266_trivial_insert_select_table_function_structure_hint	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS)
+04267_clear_column_explicit_summing_columns_to_sum_105782	return code:  62	Code 62: Syntax error: failed at position 203 (c) (line 7, col 111): c)
+04267_on_fly_mutation_lc_passthrough_conversion	result differs with reference:	
+04268_limit_by_explain	result differs with reference:	
+04268_mergeTreeCodecBlockCounts_alter	result differs with reference:	
+04268_on_fly_mutation_delete_modify_chain	result differs with reference:	
+04278_json_minmax_index_mixed_type_array	return code:  36	Code 36: Received from localhost:32000. DB::Exception: JSON data type of column col1 is not allowed in minmax index because the values of that data type can contain values with different data types. Consider using typed subcolumn
+04295_projections_crash_in_local_mode	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS)
+04298_98823_replicated_zero_lag_assertion	having stderror:	Code 80: Received from localhost:32000. DB::Exception: Explicit zookeeper_path and replica_name are specified in ReplicatedMergeTree arguments. If you really want to specify it explicitly, then you should use some macros to disti
+04303_key_condition_ifnull_coalesce_boolean	result differs with reference:	
+04305_adaptive_codec_default_merge	result differs with reference:	
+04307_ast_json_roundtrip_lossless	result differs with reference:	
+04311_system_tables_skipping_indices_types	return code:  80	Code 80: Temporary tables cannot be created with Replicated, Shared or KeeperMap table engines. (INCORRECT_QUERY) (version 26.8.65.1) (from [::1]:36912) (comment: 04311_system_tables_skipping_indices_types.sql-test_a7h9t9c7w4d1) 
+04312_in_order_optimizations_with_collation	result differs with reference:	
+04316_limit_by_in_order_reverse_key	result differs with reference:	
+04319_limit_by_permuted_in_order	result differs with reference:	
+04319_optimize_limit_by_function_keys	result differs with reference:	
+04320_distributed_plan_read_rejects	return code:  62	Code 62: Syntax error: failed at position 145 (v): v) ORDER BY k;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNOWN, IS NOT FALSE, IS FAL
+04320_negative_limit_by_permuted_in_order	result differs with reference:	
+04320_optimize_injective_functions_in_limit_by	result differs with reference:	
+04321_optimize_limit_by_keys_combined	result differs with reference:	
+04321_push_limit_by_into_sort_permuted	result differs with reference:	
+04321_table_readonly_background_merges	having stderror:	Code 48: The `table_readonly` setting is not supported for SharedMergeTree. (NOT_IMPLEMENTED) (version 26.8.65.1) (from [::1]:37698) (comment: 04321_table_readonly_background_merges.sh-test_c8y3s6d0p6u7) (query 1, line 2) (in que
+04322_limit_by_monotonic_desc_key	result differs with reference:	
+04322_optimize_limit_by_variant_dynamic_keys	result differs with reference:	
+04323_limit_by_collapsing_keys	result differs with reference:	
+04323_optimize_limit_by_with_group_by_modifiers	result differs with reference:	
+04324_input_twice_cte_106672_local	return code:  60	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS)
+04324_limit_by_partition_and_in_order	result differs with reference:	
+04324_optimize_function_keys_non_deterministic	result differs with reference:	
+04325_limit_by_in_order_outer_sort	result differs with reference:	
+04326_disks_app_read_checksums	return code:  60	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:33070) (comment: 04326_disks_app_read_checksums.sh-test_t8x4w7d0f7u4)
+04326_negative_limit_redundant_sort	result differs with reference:	
+04327_backup_s3_base_credentials_metadata	return code:  60	Code 253: Replica /04327/backup/s3/base/credentials/metadata/344442/696/replicas/1 already exists: While creating table test_b3w1w8z2x4r2.data_1. (REPLICA_ALREADY_EXISTS), Stack trace (when copying this message, always include the
+04327_wait_timeout_chrono_overflow_pretty_replicated	having stderror:	Code 80: Explicit zookeeper_path and replica_name are specified in ReplicatedMergeTree arguments. If you really want to specify it explicitly, then you should use some macros to distinguish different shards and replicas. (INCORRE
+04328_summing_merge_tree_tuple_array_not_fake_map	return code:  62	Code 62: Syntax error: failed at position 232 (other) (line 7, col 103): other)
+04329_array_tuple_fill_missing_column_bad_cast	return code:  236	Code 236: The structure of the table changed during the insert; this part was not committed. You can retry this error. (ABORTED) (version 26.8.65.1) (from [::1]:49378) (comment: 04329_array_tuple_fill_missing_column_bad_cast.sql-t
+04329_mv_target_view_insert_error	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:50232) (comment: 04329_mv_target_view_insert_error.sh-test_d2q5y9b4m9
+04329_refreshable_mv_depends_on_database_qualification	having stderror:	Code 36: This combination doesn't work: refreshable materialized view, no APPEND, non-replicated database, replicated table. Each refresh would replace the replicated table locally, but other replicas wouldn't see it. Refusing to
+04337_ast_json_typed_child_hardening	result differs with reference:	
+04337_limit_by_permuted_key_gallop_overshoot	result differs with reference:	
+04337_optimize_function_keys_shared_non_deterministic	result differs with reference:	
+04337_rewrite_aggregate_function_with_if_respect_nulls	result differs with reference:	
+04337_top_k_skip_index_lightweight_delete	result differs with reference:	
+04337_tuple_inside_nullable_subcolumn_shared_cache	result differs with reference:	
+04338_negative_limit_by_permuted_key_gallop_overshoot	result differs with reference:	
+04338_on_fly_mutation_read_overwritten_lc_source	return code:  130	Code 386: There is no supertype for types String, UInt8 because some of them are String/FixedString/Enum and some of them are not: while executing function greater on arguments v String String(size = 0), 50_UInt8 UInt8 Const(size 
+04338_tuple_inside_nullable_null_carrying_elements	result differs with reference:	
+04339_implicit_transaction_ast_fuzzer_commit	having exception in stdout:	Code 48: SharedMergeTree (table default.dedup_test (caf3ba18-0981-4b01-97c9-b60dfd6fd035)) does not support transactions. (NOT_IMPLEMENTED)
+04339_system_backups_engine_settings	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_disk is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:53904) (comment: 04339_system_backups_engine_settings.sh-test_z5t6u2a
+04340_cascades_final_read	return code:  62	Code 62: Syntax error: failed at position 123 (v): v) ORDER BY k;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNOWN, IS NOT FALSE, IS FAL
+04341_packed_skip_indices_drop_size_object_storage	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_disk_no_fake_transaction is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:50738) (comment: 04341_packed_skip_indices_drop_s
+04341_reader_executor_long_connections	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_no_cache is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:50800) (comment: 04341_reader_executor_long_connections.sql-test_
+04342_ast_json_create_child_typing	result differs with reference:	
+04344_ast_json_select_child_typing	result differs with reference:	
+04356_distributed_final_pk_layers	return code:  62	Code 62: Syntax error: failed at position 154 (ver) (line 1, col 154): ver) ORDER BY k
+04356_format_window_function_in_codec	result differs with reference:	
+04356_key_condition_ifnull_coalesce_boolean_entry_points	result differs with reference:	
+04356_partition_minmax_for_primary_key_pruning	result differs with reference:	
+04357_distributed_final_do_not_merge_partitions	return code:  62	Code 62: Syntax error: failed at position 173 (ver) (line 1, col 173): ver)
+04358_distributed_final_more_engines	return code:  62	Code 62: Syntax error: failed at position 168 (sign) (line 1, col 168): sign, version)
+04359_distributed_final_modifiers	return code:  62	Code 62: Syntax error: failed at position 141 (ver): ver) ORDER BY k SETTINGS index_granularity = 256;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKN
+04360_distributed_final_non_intersecting	return code:  62	Code 62: Syntax error: failed at position 151 (ver): ver) ORDER BY k SETTINGS index_granularity = 64, merge_max_block_size = 8192;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, I
+04365_create_as_select_cluster_function_replicated_db	return code:  88	Code 344: CREATE AS SELECT is not supported with Replicated databases. Consider using separate CREATE and INSERT queries. (SUPPORT_IS_DISABLED) (version 26.8.65.1) (from [::1]:47926) (comment: 04365_create_as_select_cluster_functi
+04401_mutate_all_columns_preserve_skip_index_checksums	result differs with reference:	
+04401_refreshable_mv_alter_depends_on_temp_shadow	having stderror:	Code 36: This combination doesn't work: refreshable materialized view, no APPEND, non-replicated database, replicated table. Each refresh would replace the replicated table locally, but other replicas wouldn't see it. Refusing to
+04402_packed_replace_partition_metadata_version	return code:  48	Code 48: Packed part shared_merge_tree/e4bfd532-7aa9-4d8c-9714-f99ba5eeb2d5/0_0_0_0 cannot be hardlinked by files. (NOT_IMPLEMENTED) (version 26.8.65.1) (from [::1]:42110) (comment: 04402_packed_replace_partition_metadata_version
+04408_create_or_replace_refresh_mv_to_target	return code:  36	Code 36: Received from localhost:32000. DB::Exception: This combination doesn't work: refreshable materialized view, no APPEND, non-replicated database, replicated table. Each refresh would replace the replicated table locally, b
+04408_truncate_skips_uncommitted_part	having exception in stdout:	Code 48: Storage SharedMergeTree (table default.t_truncate_uncommitted (26990ba5-b86b-4db1-b206-759af90b232d)) does not support transactions. (NOT_IMPLEMENTED)
+04409_filesystem_cache_reserve_granularity	return code:  62	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk [HIDDEN] is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:54576) (comment: 04409_filesystem_cache_reserve_granularity.sh-test_
+04410_system_backups_restore_engine_settings	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_disk is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:41580) (comment: 04410_system_backups_restore_engine_settings.sh-test
+04410_system_tables_restricted_user_database_skip	return code:  253	Code 253: Replica /04410/system/tables/restricted/user/database/skip/344532/350/replicas/1 already exists. (REPLICA_ALREADY_EXISTS) (version 26.8.65.1) (from [::1]:38668) (comment: 04410_system_tables_restricted_user_database_skip
+04411_block_number_wide_part_mutations	result differs with reference:	
+04411_distinct_partitions_independently	return code:  62	Code 62: Syntax error: failed at position 147 (ver): ver) ORDER BY a PARTITION BY a % 8;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNOW
+04411_system_backups_incremental_engine_settings	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_disk is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:33392) (comment: 04411_system_backups_incremental_engine_settings.sh-
+04412_distinct_partition_and_in_order	result differs with reference:	
+04413_partition_disjointness_propagation	result differs with reference:	
+04414_distinct_partitions_independently_heuristic	return code:  62	Code 62: Syntax error: failed at position 152 (ver): ver) ORDER BY a PARTITION BY a % 16;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNO
+04489_analyzer_final_join_prewhere_pushdown	return code:  62	Code 62: Syntax error: failed at position 155 (ver): ver) ORDER BY id;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNOWN, IS NOT FALSE, I
+04489_create_table_as_inherit_engine_and_settings	return code:  62	Code 62: Syntax error: failed at position 173 (ver) (line 7, col 101): ver)
+04489_information_schema_mysql_compat_columns	result differs with reference:	
+04490_table_readonly_partition_commands	return code:  48	Code 48: Received from localhost:32000. DB::Exception: The `table_readonly` setting is not supported for SharedMergeTree. (NOT_IMPLEMENTED)
+04491_table_readonly_move_partition_to_table	return code:  48	Code 48: Received from localhost:32000. DB::Exception: The `table_readonly` setting is not supported for SharedMergeTree. (NOT_IMPLEMENTED)
+04493_key_condition_wide_type_exact_range	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS)
+04493_lazy_final_prewhere_derived_filter_column	return code:  62	Code 62: Syntax error: failed at position 182 (update_ts) (line 7, col 101): update_ts)
+04494_aggregating_dimensions_in_sorting_key	return code:  62	Code 62: Syntax error: failed at position 360 (value) (line 4, col 97): value) ORDER BY key;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UN
+04494_backup_metadata_round_trip	having stderror:	Code 253: Replica /04494/backup/metadata/round/trip/344426/261/replicas/1 already exists: While creating table test_o4l5l2z6i1q3.src_from_full. (REPLICA_ALREADY_EXISTS), Stack trace (when copying this message, always include the l
+04500_hypothesis_index_no_longer_supported	having stderror:	Code 242: Table is in readonly mode: replica_path=/04500/hypothesis/index/no/longer/supported/344540/412/replicas/1. (TABLE_IS_READ_ONLY) (version 26.8.65.1) (from [::1]:50216) (comment: 04500_hypothesis_index_no_longer_supported.
+04501_group_by_ttl_block_number_offset	result differs with reference:	
+04501_max_insert_threads_no_dedup_fans_out	result differs with reference:	
+04502_group_by_ttl_materialized_column	result differs with reference:	
+04508_mergeTreeCodecBlockCounts_patch_parts	result differs with reference:	
+04508_reader_executor_encrypted	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_no_cache_encrypted is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:51146) (comment: 04508_reader_executor_encrypted.sql-te
+04508_shared_part_schema_metadata	result differs with reference:	
+04509_cascades_distributed_final_lanes	return code:  62	Code 62: Syntax error: failed at position 154 (ver) (line 1, col 154): ver) ORDER BY k
+04509_icu_tokenizer	result differs with reference:	
+04509_multipoint_type	result differs with reference:	
+04509_not_has_function	result differs with reference:	
+04509_reverse_key_no_final_mark_pruning	result differs with reference:	
+04509_s3_disk_external_id_hardening	return code:  60	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_external_id_disk_test_e8s4l8r0e6b1_literal is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:42616) (comment: 04509_s3_disk_
+04510_distributed_final_many_partitions	return code:  60	Code 62: Syntax error: failed at position 175 (ver) (line 1, col 175): ver)
+04510_not_has_function_explain	result differs with reference:	
+04510_reader_executor_encrypted_layers	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_no_cache_encrypted_double is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:40858) (comment: 04510_reader_executor_encrypted
+04512_max_insert_threads_mv_dedup_fanout	result differs with reference:	
+04512_native_string_with_size_stream	return code:  60	Code 253: Replica /04512/native/string/with/size/stream/344447/960/replicas/1 already exists. (REPLICA_ALREADY_EXISTS) (version 26.8.65.1) (from [::1]:55628) (comment: 04512_native_string_with_size_stream.sh-test_i3p1i6a0k7b9) (qu
+04516_scalar_subquery_as_table_function_argument	return code:  157	Code 669: There is no named collection `s3_url`. (NAMED_COLLECTION_DOESNT_EXIST) (version 26.8.65.1) (from [::1]:38130) (comment: 04516_scalar_subquery_as_table_function_argument.sql-test_a4o7o6w6p4s7) (query 9, line 23) (in query
+04516_user_query_log_local	result differs with reference:	
+04517_lazy_final_join_with_statistics	return code:  62	Code 62: Syntax error: failed at position 159 (version) (line 2, col 93): version) ORDER BY id
+04533_ie_join_encoded_keys	return code:  253	Code 253: Replica /04533/ie/join/encoded/keys/344405/762/replicas/1 already exists. (REPLICA_ALREADY_EXISTS) (version 26.8.65.1) (from [::1]:44716) (comment: 04533_ie_join_encoded_keys.sql-test_j0m1p9y8h8o9) (query 7, line 46) (in
+04535_restore_huge_read_buffer_size	return code:  60	Code 253: Replica /04535/restore/huge/read/buffer/size/344452/313/replicas/1 already exists: While creating table test_s0b1t1h5k8p6.test2. (REPLICA_ALREADY_EXISTS), Stack trace (when copying this message, always include the lines 
+04538_final_read_in_order_limit_no_layers	return code:  62	Code 62: Syntax error: failed at position 166 (ver) (line 2, col 97): ver, is_del) ORDER BY k
+04538_lwu_alter_sorting_key_column_type	return code:  236	Code 236: Received from localhost:32000. DB::Exception: The structure of the table changed during the insert; this part was not committed. You can retry this error. (ABORTED)
+04540_lazy_materialization_final_limit_no_order	return code:  62	Code 62: Syntax error: failed at position 287 (ver) (line 3, col 103): ver, is_del) ORDER BY k;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS
+04545_streaming_queries_bounded	return code:  239	Code 1007: Storage SharedMergeTree doesn't support STREAM. (ILLEGAL_STREAM) (version 26.8.65.1) (from [::1]:51202) (comment: 04545_streaming_queries_bounded.sql-test_h3s8o9j2u0w4) (query 6, line 19) (in query: -- Empty table: a bou
+04545_streaming_queries_row_policy_multi_partition	return code:  239	Code 1007: Storage SharedMergeTree doesn't support STREAM. (ILLEGAL_STREAM) (version 26.8.65.1) (from [::1]:51994) (comment: 04545_streaming_queries_row_policy_multi_partition.sh-test_a8n4q5y2y3u2) (query 1, line 1) (in query: SELE
+04546_ie_join_type_extremes	return code:  253	Code 253: Replica /04546/ie/join/type/extremes/344442/491/replicas/1 already exists. (REPLICA_ALREADY_EXISTS) (version 26.8.65.1) (from [::1]:59792) (comment: 04546_ie_join_type_extremes.sql-test_k6r2l4s2c6h2) (query 6, line 14) (
+04546_remote_fs_prefetch_huge_read_buffer_size	return code:  60	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk __tmp_internal_86975279313052174630338876229700624744 is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:35478) (comment: 04546_
+04548_compact_multi_codec_dedup	result differs with reference:	
+04550_user_query_log_pushdown	having stderror:	Code 60: Unknown table expression identifier 'system.query_log' in scope SELECT read_rows >= 1 FROM system.query_log WHERE (type = 'QueryFinish') AND (query_kind = 'Select') AND (current_database = currentDatabase()) AND (log_com
+04561_iceberg_nested_tuple_field_names	having stderror:	Code 253: Replica /04561/iceberg/nested/tuple/field/names/344410/96/replicas/1 already exists. (REPLICA_ALREADY_EXISTS) (version 26.8.65.1) (from [::1]:40876) (comment: 04561_iceberg_nested_tuple_field_names.sh-test_t7p0a8q4r6y5) 
+04602_max_insert_threads_mv_alias_hidden_dedup	having stderror:	Code 499: Failed to get object info: No response body.. HTTP response code: 404. (S3_ERROR) (version 26.8.65.1) (from [::1]:54410) (comment: 04602_max_insert_threads_mv_alias_hidden_dedup.sh-test_x8u8y6i6y9x1) (query 1, line 1) (i
+04603_projection_part_type_ignores_base_quantize_codec	result differs with reference:	
+04610_filesystem_cache_huge_prefetch_buffer_size	return code:  60	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk 04610_filesystem_cache_huge_prefetch_buffer_size_test_j1g3p8g8b8i1 is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:39232) (co
+04611_streaming_queries_max_streams_clamp	return code:  239	Code 1007: Storage SharedMergeTree doesn't support STREAM. (ILLEGAL_STREAM) (version 26.8.65.1) (from [::1]:40698) (comment: 04611_streaming_queries_max_streams_clamp.sql-test_n3o5e1v6y1o3) (query 7, line 26) (in query: SELECT coun
+04612_ast_json_projection_where	result differs with reference:	
+04612_reverse_key_index_analysis	result differs with reference:	
+04613_column_ttl_fully_expired_single_column	result differs with reference:	
+04613_deduplication_alias_hop_row_drift	result differs with reference:	
+04613_remote_database_engine_access	having stderror:	Code 253: Replica /04613/remote/database/engine/access/344405/replicas/1 already exists. (REPLICA_ALREADY_EXISTS) (version 26.8.65.1) (from [::1]:56070) (comment: 04613_remote_database_engine_access.sh-test_s5x8w2h9c0h0) (query 1,
+04616_pr_plan_based_view_non_replicated_optin	result differs with reference:	
+04617_ast_json_auto_increment_result_type_pk_slots	return code:  62	Code 62: Syntax error: failed at position 285 (', ') (line 2, col 160): ', '1') ORDER BY tuple()');. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN
+04617_experimental_codec_attach_full_definition	having stderror:	Code 242: Table is in readonly mode: replica_path=/04617/experimental/codec/attach/full/definition/344470/967/replicas/1. (TABLE_IS_READ_ONLY) (version 26.8.65.1) (from [::1]:38900) (comment: 04617_experimental_codec_attach_full_d
+04617_pr_plan_based_materialized_view	return code:  36	Code 36: This combination doesn't work: refreshable materialized view, no APPEND, non-replicated database, replicated table. Each refresh would replace the replicated table locally, but other replicas wouldn't see it. Refusing to
+04617_read_in_order_virtual_row_front_source_limit	result differs with reference:	
+04619_streaming_queries_shared_snapshot_strip_race	return code:  239	Code 1007: Received from localhost:32000. DB::Exception: Storage SharedMergeTree doesn't support STREAM: While executing MergeTreeAnalyzeIndexes. (ILLEGAL_STREAM)
+04621_deduplication_alias_hop_partitioned_target	having stderror:	Code 48: Cannot filter 1 of 2 deduplicated blocks out of the insert: the deduplication info describes 800 rows, but the block has 200 rows because a materialized view with a row-count-changing inner query was processed before a t
+04627_analyzer_compatibility_final_all_joined_tables	return code:  62	Code 62: Syntax error: failed at position 167 (ver): ver) ORDER BY id;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNOWN, IS NOT FALSE, I
+04627_prewhere_final_sorting_key_not_projected	return code:  62	Code 62: Syntax error: failed at position 163 (v) (line 2, col 102): v) ORDER BY k SETTINGS optimize_on_insert = 0;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM
+04627_streaming_queries_unordered	return code:  239	Code 1007: Storage SharedMergeTree doesn't support STREAM. (ILLEGAL_STREAM) (version 26.8.65.1) (from [::1]:48610) (comment: 04627_streaming_queries_unordered.sql-test_b4q8c1b3w9z3) (query 8, line 22) (in query: -- BOUNDED UNORDERE
+04630_ast_json_projection_index_expression_list	return code:  62	Code 62: Syntax error: failed at position 426 (', ') (line 5, col 174): ', '1') ORDER BY a'),
+04630_default_over_virtual_column	return code:  48	Code 48: Received from localhost:32000. DB::Exception: SharedMergeTree is not supported in databases without table UUIDs (Ordinary). (NOT_IMPLEMENTED)
+04630_text_index_serialization_version_compatibility	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS)
+04635_deduplication_alias_hop_deduplicating_inner	result differs with reference:	
+04638_deduplication_alias_hop_insert_into_mv	result differs with reference:	
+04639_deduplication_alias_hop_regular_table_root	result differs with reference:	
+04641_ast_json_projection_order_by_shape	return code:  62	Code 62: Syntax error: failed at position 271 (', ') (line 3, col 163): ', '1') ORDER BY a'),
+04645_deduplication_alias_hop_partitioned_no_dedup	having stderror:	Code 48: Cannot filter 1 of 2 deduplicated blocks out of the insert: the deduplication info describes 800 rows, but the block has 200 rows because a materialized view with a row-count-changing inner query was processed before a t
+04647_nullable_tuple_null_carrying_shared_cache_offsets	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS)
+04647_pr_plan_based_final	return code:  62	Code 62: Syntax error: failed at position 128 (v): v) ORDER BY a;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNOWN, IS NOT FALSE, IS FAL
+04651_nullable_tuple_lowcardinality_subcolumn_shared_cache	result differs with reference:	
+04652_iceberg_mv_target_stale_schema_write	return code:  60	Code 122: Received from localhost:32000. DB::Exception: Table columns structure in ZooKeeper is different from local table structure. Local columns:
+04652_lazy_materialization_replace_node_header_order	return code:  62	Code 62: Syntax error: failed at position 171 (ver) (line 2, col 108): ver) ORDER BY k
+04652_prewhere_final_move_skipped_when_deferred	return code:  62	Code 62: Syntax error: failed at position 171 (v): v) ORDER BY k;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNOWN, IS NOT FALSE, IS FAL
+04653_adaptive_aggregator_admission	return code:  62	Code 62: Syntax error: failed at position 172 (version) (line 2, col 91): version, is_deleted) ORDER BY k;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT 
+04653_ast_json_codec_and_statistics_shape	return code:  62	Code 62: Syntax error: failed at position 284 (', ') (line 3, col 139): ', '1') ORDER BY a'),
+04653_mutation_rewrite_stale_part_column_type	return code:  232	Code 232: No part all_1_1_0 in committed state. (NO_SUCH_DATA_PART) (version 26.8.65.1) (from [::1]:52724) (comment: 04653_mutation_rewrite_stale_part_column_type.sql-test_p1q5q3c5b4c5) (query 15, line 39) (in query: ALTER TABLE t
+04653_nullable_tuple_element_subcolumn_nullable_tuple_setting	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS), result:
+04653_pr_plan_based_join_broadcast_side_local_table	result differs with reference:	
+04653_remote_database_engine_replace_race	having stderror:	Code 253: Replica /04653/remote/database/engine/replace/race/344447/141/replicas/1 already exists. (REPLICA_ALREADY_EXISTS) (version 26.8.65.1) (from [::1]:41034) (comment: 04653_remote_database_engine_replace_race.sh-test_f6g1p2m
+04653_text_index_prewhere_deferred_after_final	return code:  62	Code 62: Syntax error: failed at position 235 (v) (line 8, col 102): v)
+04654_adaptive_aggregator_profile_events	return code:  62	Code 62: Syntax error: failed at position 177 (version) (line 2, col 96): version, is_deleted) ORDER BY k;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT 
+04654_bloom_filter_array_fixed_string_constant	result differs with reference:	
+04655_table_name_length_underflow_drop	having stderror:	Code 36: This combination doesn't work: refreshable materialized view, no APPEND, non-replicated database, replicated table. Each refresh would replace the replicated table locally, but other replicas wouldn't see it. Refusing to
+04658_aggregate_function_version_preserves_custom_type_names	return code:  60	Code 122: Table columns structure in ZooKeeper is different from local table structure. Local columns:
+04658_deduplication_mv_row_drift_partitioned	result differs with reference:	
+04658_streaming_queries_pipeline_teardown_use_after_free	return code:  239	Code 1007: Storage SharedMergeTree doesn't support STREAM. (ILLEGAL_STREAM) (version 26.8.65.1) (from [::1]:49444) (comment: 04658_streaming_queries_pipeline_teardown_use_after_free.sql-test_f0p5e1i5e0c3) (query 7, line 26) (in que
+04658_streaming_queries_watermark_query_parameters	return code:  239	Code 1007: Received from localhost:32000. DB::Exception: Storage SharedMergeTree doesn't support STREAM. (ILLEGAL_STREAM)
+04660_column_comment_after_modifiers	result differs with reference:	
+04661_vector_search_quantize_pq_codebook_mark_range	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk __tmp_internal_250608186788229853940485218772742579147 is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:40316) (comment: 04661
+04669_creating_set_partitions_independently	return code:  62	Code 62: Syntax error: failed at position 154 (ver): ver) ORDER BY a PARTITION BY a % 8;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNOW
+04669_window_partitions_independently	return code:  62	Code 62: Syntax error: failed at position 158 (ver): ver) ORDER BY (a, b) PARTITION BY a % 8;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS U
+04670_cascades_streaming_queries_gating	return code:  239	Code 1007: Received from localhost:32000. DB::Exception: Storage SharedMergeTree doesn't support STREAM. (ILLEGAL_STREAM)
+04680_share_sets_between_mutation_tasks_index_analysis	result differs with reference:	
+04692_insert_dedup_json_path_names	result differs with reference:	
+04693_hive_text_output_round_trip	result differs with reference:	
+04697_custom_type_name_shared_part_metadata	result differs with reference:	
+04700_rename_database_name_length_gate	having stderror:	Code 253: Replica /04700/rename/database/name/length/gate/344519/549/replicas/1 already exists. (REPLICA_ALREADY_EXISTS) (version 26.8.65.1) (from [::1]:34096) (comment: 04700_rename_database_name_length_gate.sh-test_y9s4h7m7n3o4)
+04724_parallel_replicas_right_join_materialized_left_storages	result differs with reference:	
+04728_autopr_input_bytes_estimation_partially_read_array	result differs with reference:	
+04757_streaming_queries_parallel_replicas	return code:  239	Code 1007: Received from localhost:32000. DB::Exception: Storage SharedMergeTree doesn't support STREAM. (ILLEGAL_STREAM)
+04773_dotted_nested_null_subcolumn_metadata_alter	return code:  47	Code 47: Unknown expression identifier `arr.n.null` in scope SELECT `arr.n`, `arr.n`.`null` FROM t_dotted_null_wide. (UNKNOWN_IDENTIFIER) (version 26.8.65.1) (from [::1]:35826) (comment: 04773_dotted_nested_null_subcolumn_metadat
+04774_backup_destination_source_grants	having stderror:	Code 60: Unknown table expression identifier 'test_c9o4y1m0p2s0.r2' in scope SELECT x FROM test_c9o4y1m0p2s0.r2. (UNKNOWN_TABLE) (version 26.8.65.1) (from [::1]:49364) (comment: 04774_backup_destination_source_grants.sh-test_c9o4
+04775_backup_disk_source_grants_object_storage	having stderror:	Code 60: Unknown table expression identifier 'test_w0r9p4v3c4t4.r3' in scope SELECT x FROM test_w0r9p4v3c4t4.r3. (UNKNOWN_TABLE) (version 26.8.65.1) (from [::1]:43366) (comment: 04775_backup_disk_source_grants_object_storage.sh-t
+04776_backup_disk_source_grants	having stderror:	Code 60: Unknown table expression identifier 'test_r7v0c6w9r3t0.rd2' in scope SELECT x FROM test_r7v0c6w9r3t0.rd2. (UNKNOWN_TABLE) (version 26.8.65.1) (from [::1]:52996) (comment: 04776_backup_disk_source_grants.sh-test_r7v0c6w9r
+04790_ttl_drop_merge_text_index	having stderror:	Code 242: Table is in readonly mode: replica_path=/04790/ttl/drop/merge/text/index/344532/242/replicas/1. (TABLE_IS_READ_ONLY) (version 26.8.65.1) (from [::1]:33780) (comment: 04790_ttl_drop_merge_text_index.sh-test_y6r7d4e1o1k0) 
+04812_filesystem_cache_boundary_alignment_for_disk_read	return code:  60	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk 04812_filesystem_cache_boundary_alignment_for_disk_read_test_h4z7f0w9g3h7 is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:391
+04812_nested_member_subcolumn_unrewritten_part	return code:  47	Code 47: Unknown expression identifier `arr.n.null` in scope SELECT `arr.n`.`null` FROM t_nested_unrewritten. (UNKNOWN_IDENTIFIER) (version 26.8.65.1) (from [::1]:39820) (comment: 04812_nested_member_subcolumn_unrewritten_part.sq
+04812_prewhere_fragmented_ranges_s3_read_requests	return code:  60	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_disk is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:49442) (comment: 04812_prewhere_fragmented_ranges_s3_read_requests.sh
+04813_allow_statistics_blocks_column_declaration	result differs with reference:	
+04813_merge_temporary_database_restore	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS)
+04814_atomic_populate_materialized_view_replicated_database	having stderror:	Code 80: Explicit zookeeper_path and replica_name are specified in ReplicatedMergeTree arguments. If you really want to specify it explicitly, then you should use some macros to distinguish different shards and replicas. (INCORRE
+04820_hive_text_null_representation_round_trip	result differs with reference:	
+04825_cached_read_buffer_no_per_read_log_storm	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk [HIDDEN] is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:47970) (comment: 04825_cached_read_buffer_no_per_read_log_storm.sh-t
+04833_injective_plus_minus_type_gate	result differs with reference:	
+04834_aggregation_in_order_partial_key_state_leak	having exception in stdout:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS)
+04835_refreshable_mv_cancelled_temp_table_drop	having stderror:	Code 36: This combination doesn't work: refreshable materialized view, no APPEND, non-replicated database, replicated table. Each refresh would replace the replicated table locally, but other replicas wouldn't see it. Refusing to
+04836_bloom_filter_map_fixed_string_constant	result differs with reference:	
+04836_parenthesized_definitions_attach_partition_from	return code:  253	Code 253: Received from localhost:32000. DB::Exception: Replica /04836/parenthesized/definitions/attach/partition/from/344405/replicas/1 already exists. (REPLICA_ALREADY_EXISTS)
+04838_alter_column_referenced_by_key_or_ttl	return code:  62	Code 62: Syntax error: failed at position 210 (s) (line 2, col 147): s) ORDER BY (a, s);. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNOW
+04839_alter_column_referenced_by_key_or_ttl_messages	result differs with reference:	
+04842_type_evolution_matrix_nullable	return code:  47	Code 47: Unknown expression identifier `arr.n.null` in scope SELECT `arr.n`.`null` FROM t_matrix_nullable_dotted_compact SETTINGS max_threads = 1. (UNKNOWN_IDENTIFIER) (version 26.8.65.1) (from [::1]:41980) (comment: 04842_type_e
+04843_type_evolution_matrix_tuple_dynamic	return code:  47	Code 47: Unknown expression identifier `arr.n.x` in scope SELECT `arr.n`.x FROM t_matrix_tuple_dotted_compact SETTINGS max_threads = 1. Maybe you meant: ['arr.n']. (UNKNOWN_IDENTIFIER) (version 26.8.65.1) (from [::1]:52930) (comm
+04844_type_evolution_matrix_widen	return code:  47	Code 47: Unknown expression identifier `arr.n.null` in scope SELECT `arr.n`.`null` FROM t_matrix_widen_null_dotted_compact SETTINGS max_threads = 1. (UNKNOWN_IDENTIFIER) (version 26.8.65.1) (from [::1]:34604) (comment: 04844_type
+04845_type_evolution_matrix_nested_multi	return code:  5	Code 517: Metadata on replica is not up to date with common metadata in Zookeeper. It means that this replica still not applied some of previous alters. Probably too many alters executing concurrently (highly not recommended). You
+04846_bloom_filter_map_keys_values_array_spellings	result differs with reference:	
+04846_streaming_queries_join_unknown_estimate	return code:  239	Code 1007: Storage SharedMergeTree doesn't support STREAM. (ILLEGAL_STREAM) (version 26.8.65.1) (from [::1]:42114) (comment: 04846_streaming_queries_join_unknown_estimate.sql-test_m3y3v2x6f3r9) (query 14, line 25) (in query: -- The
+04846_tounixtimestamp_datetime64_key_pruning	result differs with reference:	
+04847_bloom_filter_map_has_low_cardinality_key	result differs with reference:	
+04869_lazy_final_hash_table_stats_cache	having stderror:	Code 62: Syntax error: failed at position 185 (version) (line 2, col 99): version) ORDER BY key;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, I
+04869_skip_index_stale_type_absent_column	return code:  130	Code 386: There is no supertype for types String, UInt8 because some of them are String/FixedString/Enum and some of them are not: while executing function equals on arguments __table1.c String String(size = 0), 150_UInt8 UInt8 Co
+04870_skip_index_stale_type_metadata_only_alter	result differs with reference:	
+04871_skip_index_stale_type_subcolumns	return code:  130	Code 386: There is no supertype for types Date, UInt16 because some of them are Date/Date32/DateTime/DateTime64/Time/Time64 and some of them are not: In scope SELECT count() FROM t_keep_lc_arr WHERE has(v, 18264). (NO_COMMON_TYPE)
+04872_bloom_filter_array_fixed_string_pruning	result differs with reference:	
+04881_low_cardinality_default_value_needle	result differs with reference:	
+04884_clickhouse_local_overlay_table_name_length	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS)
+04887_refreshable_mv_cleanup_drop_not_ignored	having stderror:	Code 36: This combination doesn't work: refreshable materialized view, no APPEND, non-replicated database, replicated table. Each refresh would replace the replicated table locally, but other replicas wouldn't see it. Refusing to
+04891_streaming_queries_watermark_simple	return code:  239	Code 1007: Storage SharedMergeTree doesn't support STREAM. (ILLEGAL_STREAM) (version 26.8.65.1) (from [::1]:48696) (comment: 04891_streaming_queries_watermark_simple.sql-test_c3c2y3b3v3j5) (query 7, line 13) (in query: -- Bounded r
+04903_not_has_secondary_index	result differs with reference:	
+04904_low_cardinality_missing_column_read	return code:  5	Code 517: Metadata on replica is not up to date with common metadata in Zookeeper. It means that this replica still not applied some of previous alters. Probably too many alters executing concurrently (highly not recommended). You
+04906_final_prewhere_special_columns_kept_positions	return code:  62	Code 62: Syntax error: failed at position 225 (ver) (line 7, col 109): ver, is_deleted) ORDER BY key;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNO
+04909_final_split_layers_duplicate_header_columns	return code:  62	Code 62: Syntax error: failed at position 251 (version) (line 10, col 104): version)
+04913_drop_refreshable_mv_not_ignored	return code:  36	Code 36: This combination doesn't work: refreshable materialized view, no APPEND, non-replicated database, replicated table. Each refresh would replace the replicated table locally, but other replicas wouldn't see it. Refusing to
+04931_query_condition_cache_disk_name_move	return code:  36	Code 36: SharedMergeTree needs exactly one disk, the storage policy has 2. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:51670) (comment: 04931_query_condition_cache_disk_name_move.sql-test_f3f0y5g8v3c8) (query 3, line 8) (in q
+04935_text_index_lazy_alter_conversion	return code:  236	Code 236: The structure of the table changed during the insert; this part was not committed. You can retry this error. (ABORTED) (version 26.8.65.1) (from [::1]:55832) (comment: 04935_text_index_lazy_alter_conversion.sql-test_s6x7
+04952_projection_argumentless_function_json	having stderror:	Code 62: Syntax error: failed at position 180 (', '): ', '1') ORDER BY x') FORMAT TSVRaw. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNOW
+05019_time_series_recent_samples_table	result differs with reference:	
+05027_restore_rename_keeps_table_alias	having stderror:	Code 253: Replica /05027/restore/rename/keeps/table/alias/344506/921/replicas/1 already exists: While creating table test_a1u2m1y8p7l1_renamed.t2. (REPLICA_ALREADY_EXISTS), Stack trace (when copying this message, always include th
+05045_merge_tree_analyze_indexes_unknown_optimization	result differs with reference:	
+05045_nullable_tuple_subcolumn_of_dynamic_variant_from_part	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS), result:
+05053_injective_plus_minus_type_gate_sets_shards_windows	result differs with reference:	
+05054_injective_plus_minus_type_gate_plan_shape	result differs with reference:	
+05057_json_part_truncated_shared_data	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS)
+05059_mergeTreeCodecBlockCounts_access	return code:  192	Code 122: Table columns structure in ZooKeeper is different from local table structure. Local columns:
+05139_dwarf_format_header_types	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS)
+05141_create_as_external_engine_requires_select	result differs with reference:	
+05154_json_shared_data_legacy_bucketed_map	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS), result:
+05175_trim_empty_chars_is_a_function_call	result differs with reference:	
+05212_custom_disk_local_paths_confined	return code:  36	Code 36: Received from localhost:32000. DB::Exception: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk 05212_custom_disk_local_paths_confined_test_s5o1w9d2k8p1_inside is not. (BAD_ARGUMENTS)
+05217_custom_disk_local_path_alter	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk 05217_ok_test_x4q4t0e1v5x7 is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:50588) (comment: 05217_custom_disk_local_path_alte
+05233_lazy_load_tables_cast_storage	result differs with reference:	
+05238_create_as_on_cluster_inherits_credentials	result differs with reference:	
+05293_cluster_table_function_forwarded_query	return code:  107	Code 107: File /tmp/smt/stateless-d/var/lib/clickhouse/user_files/default_05293.tsv doesn't exist. (FILE_DOESNT_EXIST) (version 26.8.65.1) (from [::ffff:127.0.0.1]:48000) (comment: 05293_cluster_table_function_forwarded_query.sql-
+05315_plain_rewritable_part_removal_without_copies	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_plain_rewritable is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:41612) (comment: 05315_plain_rewritable_part_removal_with
+05325_read_in_order_final_virtual_row	return code:  62	Code 62: Syntax error: failed at position 144 (ver): ver) ORDER BY k;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNOWN, IS NOT FALSE, IS
+05330_refreshable_view_sql_security_parallel_replicas	return code:  60	Code 36: This combination doesn't work: refreshable materialized view, no APPEND, non-replicated database, replicated table. Each refresh would replace the replicated table locally, but other replicas wouldn't see it. Refusing to
+05331_columns_substreams_column_mismatch	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS)
+05332_create_as_secret_key_requires_select	result differs with reference:	
+05395_vertical_merge_packed_part_empty_result	return code:  62	Code 62: Syntax error: failed at position 237 (sign) (line 8, col 102): sign) ORDER BY id
+05422_bloom_filter_text_index_total_size_attach	return code:  242	Code 242: Received from localhost:32000. DB::Exception: Table test_b7p8p8w0u5d6.t_bf_total_size_attach (3c8f66ca-b78c-4b7d-b5ec-839ef8cefd51) is in readonly mode. (TABLE_IS_READ_ONLY)
+05441_restore_into_existing_table_unknown_storage_policy	return code:  1	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk extra is not. (BAD_ARGUMENTS)
+05443_async_insert_mv_dedup_empty_partition_block	result differs with reference:	
+05483_replicated_database_ddl_during_restore_replica	result differs with reference:	
+05493_skip_index_archive_newer_format_version	return code:  1	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS), result:
+05494_custom_disk_identity_without_credentials_marker	having stderror:	sed: can't read /tmp/smt/stateless-d/tmp/ct-r5all/0_stateless/test_h4c9i7l7t9l1/test_h4c9i7l7t9l1_created_before_26_7/data/store/*/*/a.sql: No such file or directory
+05496_dynamic_disk_wrapper_of_server_credentials_disk	having stderror:	Code 60: Table test_k1i4y1z0h4u9_1.t_policy does not exist. (UNKNOWN_TABLE) (version 26.8.65.1) (from [::1]:48154) (comment: 05496_dynamic_disk_wrapper_of_server_credentials_disk.sh-test_k1i4y1z0h4u9) (query 1, line 1) (in query:
+05507_mv_source_merge_loop_executable_crash	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS), result:
+05617_incremental_refreshable_mv_projection_block_number	result differs with reference:	
+05620_read_in_order_virtual_row_fixed_key	return code:  62	Code 62: Syntax error: failed at position 161 (ver): ver) ORDER BY (a, b) SETTINGS index_granularity = 8;. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT U
+05632_compact_mutation_reads_in_file_order	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_no_cache is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:33360) (comment: 05632_compact_mutation_reads_in_file_order.gen.s
+05813_encrypted_disk_prefetch_not_cancelled	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_no_cache_encrypted is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:53888) (comment: 05813_encrypted_disk_prefetch_not_canc
+05828_minmax_count_projection_state_leak	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS)
+05871_encrypted_disk_s3_requests_like_plain	return code:  36	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk s3_no_cache is not. (BAD_ARGUMENTS) (version 26.8.65.1) (from [::1]:52990) (comment: 05871_encrypted_disk_s3_requests_like_plain.sql-
+05876_backup_on_cluster_finish_uses_normal_keeper_retries	return code:  60	Code 253: Got error from host localhost:32000. DB::Exception: Replica /05876/backup/on/cluster/finish/uses/normal/keeper/retries/344330/99/replicas/1 already exists: While creating table test_y5j6c0v9k0u8.t_restored. Stack trace:
+05877_lightweight_update_requires_block_columns_in_definition	having stderror:	Code 36: SharedMergeTree needs a disk with its metadata in Keeper (type 's3_with_keeper'), disk default is not. (BAD_ARGUMENTS)
+05996_block_column_settings_engine_arguments_and_index	having stderror:	Code 62: Syntax error: failed at position 196 (ver): ver);. Expected one of: token, DoubleColon, Comma, ClosingRoundBracket, OR, AND, IS NOT DISTINCT FROM, IS DISTINCT FROM, IS NOT UNKNOWN, IS UNKNOWN, IS NOT FALSE, IS FALSE, IS 
+06069_backup_async_partition_subquery_after_http_request	having exception in stdout:	Code 253: Replica /06069/backup/async/partition/subquery/after/http/request/344397/780/replicas/1 already exists: While creating table default.t_restored_10. (REPLICA_ALREADY_EXISTS), Stack trace (when copying this message, always
+06155_create_as_masked_definition_row_policy	result differs with reference:	

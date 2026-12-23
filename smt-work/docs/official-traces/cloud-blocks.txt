@@ -1,0 +1,202 @@
+CMakeLists.txt:26:set (CLICKHOUSE_CLOUD 0)
+ci/jobs/check_style.py:1254:    `CLICKHOUSE_CLOUD` and `ENABLE_DISTRIBUTED_CACHE`, which come from CMake files and config
+ci/jobs/check_style.py:1280:    # defaults switch on compile definitions such as `CLICKHOUSE_CLOUD` and
+ci/tests/test_settings_history_source_gate.py:79:    # Compile definitions such as `CLICKHOUSE_CLOUD` and `ENABLE_DISTRIBUTED_CACHE` select
+contrib/aws-cmake/CMakeLists.txt:155:if(CLICKHOUSE_CLOUD)
+contrib/azure-cmake/CMakeLists.txt:34:if (CLICKHOUSE_CLOUD)
+contrib/google-cloud-cpp-cmake/CMakeLists.txt:6:if(CLICKHOUSE_CLOUD)
+programs/client/Client.cpp:971:#if not CLICKHOUSE_CLOUD
+programs/main.cpp:100:#if CLICKHOUSE_CLOUD
+programs/main.cpp:188:#if CLICKHOUSE_CLOUD
+src/Access/ContextAccess.cpp:484:#if CLICKHOUSE_CLOUD
+src/Access/ContextAccess.cpp:604:#if CLICKHOUSE_CLOUD
+src/Access/ContextAccess.h:59:#if CLICKHOUSE_CLOUD
+src/Access/ContextAccess.h:228:#if CLICKHOUSE_CLOUD
+src/Access/ContextAccess.h:267:#if CLICKHOUSE_CLOUD
+src/Backups/BackupCoordinationReplicatedTables.cpp:4:#if CLICKHOUSE_CLOUD
+src/Backups/BackupEntriesCollector.cpp:32:#if CLICKHOUSE_CLOUD
+src/Backups/BackupEntriesCollector.cpp:442:#if CLICKHOUSE_CLOUD
+src/Backups/BackupFactory.h:12:#if CLICKHOUSE_CLOUD
+src/Backups/BackupFactory.h:64:#if CLICKHOUSE_CLOUD
+src/Backups/BackupIO_AzureBlobStorage.cpp:78:#if CLICKHOUSE_CLOUD
+src/Backups/BackupIO_AzureBlobStorage.cpp:125:#if CLICKHOUSE_CLOUD
+src/Backups/BackupIO_AzureBlobStorage.h:13:#if CLICKHOUSE_CLOUD
+src/Backups/BackupImpl.cpp:32:#if CLICKHOUSE_CLOUD && USE_SSL
+src/Backups/BackupImpl.cpp:250:#if CLICKHOUSE_CLOUD && USE_SSL
+src/Backups/BackupImpl.cpp:278:#if CLICKHOUSE_CLOUD
+src/Backups/BackupImpl.cpp:485:#if CLICKHOUSE_CLOUD
+src/Backups/BackupImpl.cpp:502:#if CLICKHOUSE_CLOUD
+src/Backups/BackupImpl.cpp:621:#if CLICKHOUSE_CLOUD && USE_SSL
+src/Backups/BackupImpl.cpp:629:#if CLICKHOUSE_CLOUD
+src/Backups/BackupImpl.cpp:928:#if CLICKHOUSE_CLOUD && USE_SSL
+src/Backups/BackupImpl.cpp:955:#if CLICKHOUSE_CLOUD && USE_SSL
+src/Backups/BackupImpl.cpp:994:#if CLICKHOUSE_CLOUD
+src/Backups/BackupImpl.cpp:1008:#if CLICKHOUSE_CLOUD
+src/Backups/BackupImpl.cpp:1379:#if CLICKHOUSE_CLOUD
+src/Backups/BackupImpl.cpp:1556:#if CLICKHOUSE_CLOUD
+src/Backups/BackupImpl.cpp:1657:#if CLICKHOUSE_CLOUD && USE_SSL
+src/Backups/BackupImpl.cpp:1661:#if CLICKHOUSE_CLOUD
+src/Backups/BackupImpl.cpp:1669:#if CLICKHOUSE_CLOUD && USE_SSL
+src/Backups/BackupImpl.cpp:1675:#if CLICKHOUSE_CLOUD
+src/Backups/BackupImpl.cpp:1691:#if CLICKHOUSE_CLOUD && USE_SSL
+src/Backups/BackupImpl.cpp:1779:#if CLICKHOUSE_CLOUD && USE_SSL
+src/Backups/BackupImpl.h:23:#if CLICKHOUSE_CLOUD && USE_SSL
+src/Backups/BackupImpl.h:33:#if CLICKHOUSE_CLOUD
+src/Backups/BackupImpl.h:38:#if CLICKHOUSE_CLOUD && USE_SSL
+src/Backups/BackupImpl.h:106:#if CLICKHOUSE_CLOUD && USE_SSL
+src/Backups/BackupImpl.h:125:#if CLICKHOUSE_CLOUD
+src/Backups/BackupImpl.h:131:#if CLICKHOUSE_CLOUD
+src/Backups/BackupImpl.h:215:#if CLICKHOUSE_CLOUD && USE_SSL
+src/Backups/BackupSettings.cpp:22:#if CLICKHOUSE_CLOUD
+src/Backups/BackupSettings.cpp:101:#if CLICKHOUSE_CLOUD
+src/Backups/BackupSettings.h:116:#if CLICKHOUSE_CLOUD
+src/Backups/BackupsWorker.cpp:20:#if CLICKHOUSE_CLOUD
+src/Backups/BackupsWorker.cpp:724:#if CLICKHOUSE_CLOUD
+src/Backups/BackupsWorker.cpp:812:#if CLICKHOUSE_CLOUD
+src/Backups/BackupsWorker.h:78:#if CLICKHOUSE_CLOUD
+src/Backups/BackupsWorker.h:115:#if CLICKHOUSE_CLOUD
+src/Backups/IBackup.h:116:#if CLICKHOUSE_CLOUD
+src/Backups/IBackup.h:117:    /// Methods guarded by CLICKHOUSE_CLOUD are deliberately not pure: they do not exist in the public
+src/Backups/IBackup.h:156:#if CLICKHOUSE_CLOUD
+src/Backups/RestorerFromBackup.cpp:48:#if CLICKHOUSE_CLOUD
+src/Backups/RestorerFromBackup.cpp:576:#if CLICKHOUSE_CLOUD
+src/Backups/RestorerFromBackup.cpp:611:#if CLICKHOUSE_CLOUD
+src/Backups/RestorerFromBackup.cpp:808:#if CLICKHOUSE_CLOUD
+src/Backups/RestorerFromBackup.cpp:823:#if CLICKHOUSE_CLOUD
+src/Backups/RestorerFromBackup.cpp:829:#if CLICKHOUSE_CLOUD
+src/Backups/RestorerFromBackup.cpp:925:#if CLICKHOUSE_CLOUD
+src/Backups/registerBackupEngineAzureBlobStorage.cpp:307:#if CLICKHOUSE_CLOUD
+src/Common/NamedCollections/NamedCollectionsMetadataStorage.cpp:23:#if CLICKHOUSE_CLOUD
+src/Common/SystemLogBase.cpp:23:#if CLICKHOUSE_CLOUD
+src/Common/SystemLogBase.cpp:363:#if CLICKHOUSE_CLOUD
+src/Common/SystemLogBase.cpp:370:#if CLICKHOUSE_CLOUD
+src/Common/config.h.in:6:#cmakedefine01 CLICKHOUSE_CLOUD
+src/Core/Settings.cpp:38:#if !CLICKHOUSE_CLOUD
+src/Databases/DataLake/DatabaseDataLake.cpp:458:#if CLICKHOUSE_CLOUD
+src/Databases/DataLake/RestCatalog.cpp:1077:#if CLICKHOUSE_CLOUD
+src/Databases/DatabaseFactory.cpp:7:#if CLICKHOUSE_CLOUD
+src/Databases/DatabasesCommon.cpp:33:#if CLICKHOUSE_CLOUD
+src/Databases/DatabasesCommon.cpp:396:#if CLICKHOUSE_CLOUD
+src/Databases/MySQL/DatabaseMySQL.cpp:45:#if CLICKHOUSE_CLOUD
+src/Databases/MySQL/DatabaseMySQL.cpp:144:#if CLICKHOUSE_CLOUD
+src/Databases/registerDatabases.cpp:17:#if CLICKHOUSE_CLOUD
+src/Databases/registerDatabases.cpp:62:#if CLICKHOUSE_CLOUD
+src/Disks/DiskEncrypted.cpp:21:#if CLICKHOUSE_CLOUD
+src/Disks/DiskEncrypted.cpp:92:#if CLICKHOUSE_CLOUD
+src/Disks/DiskFromAST.cpp:172:#if !CLICKHOUSE_CLOUD
+src/Disks/DiskFromAST.cpp:202:#if !CLICKHOUSE_CLOUD
+src/Disks/DiskFromAST.cpp:424:#if !CLICKHOUSE_CLOUD
+src/Disks/DiskObjectStorage/DiskObjectStorage.cpp:34:#if CLICKHOUSE_CLOUD
+src/Disks/DiskObjectStorage/MetadataStorages/MetadataStorageFactory.cpp:5:#if CLICKHOUSE_CLOUD
+src/Disks/DiskObjectStorage/MetadataStorages/MetadataStorageFactory.cpp:151:#if CLICKHOUSE_CLOUD
+src/Disks/DiskObjectStorage/MetadataStorages/MetadataStorageFactory.cpp:264:#if CLICKHOUSE_CLOUD
+src/Disks/getDiskConfigurationFromAST.cpp:293:#if !CLICKHOUSE_CLOUD
+src/Disks/getDiskConfigurationFromAST.cpp:468:#if !CLICKHOUSE_CLOUD
+src/Functions/FunctionsMergeTreePartInfo.cpp:4:#if CLICKHOUSE_CLOUD
+src/IO/S3/Credentials.cpp:1355:#if CLICKHOUSE_CLOUD
+src/Interpreters/ActionsVisitor.cpp:40:#if CLICKHOUSE_CLOUD
+src/Interpreters/ActionsVisitor.cpp:1845:#if CLICKHOUSE_CLOUD
+src/Interpreters/ClusterProxy/executeQuery.cpp:26:#if CLICKHOUSE_CLOUD
+src/Interpreters/ClusterProxy/executeQuery.cpp:824:#if CLICKHOUSE_CLOUD
+src/Interpreters/DatabaseCatalog.cpp:44:#if CLICKHOUSE_CLOUD
+src/Interpreters/DatabaseCatalog.cpp:750:#if CLICKHOUSE_CLOUD
+src/Interpreters/DatabaseCatalog.cpp:1227:#if CLICKHOUSE_CLOUD
+src/Interpreters/InterpreterAlterQuery.cpp:56:#if CLICKHOUSE_CLOUD
+src/Interpreters/InterpreterAlterQuery.cpp:632:#if CLICKHOUSE_CLOUD
+src/Interpreters/InterpreterAlterQuery.cpp:646:#if CLICKHOUSE_CLOUD
+src/Interpreters/InterpreterAlterQuery.cpp:713:#if CLICKHOUSE_CLOUD
+src/Interpreters/InterpreterCreateQuery.h:150:#if CLICKHOUSE_CLOUD
+src/Interpreters/InterpreterCreateQuery.h:220:#if CLICKHOUSE_CLOUD
+src/Interpreters/InterpreterSystemQuery.cpp:2883:#if CLICKHOUSE_CLOUD
+src/Interpreters/InterpreterUndropQuery.cpp:9:#if CLICKHOUSE_CLOUD
+src/Interpreters/InterpreterUndropQuery.cpp:70:#if CLICKHOUSE_CLOUD
+src/Interpreters/ServerAsynchronousMetrics.cpp:41:#if CLICKHOUSE_CLOUD
+src/Interpreters/SystemLog.cpp:72:#if CLICKHOUSE_CLOUD
+src/Interpreters/SystemLog.cpp:360:    #if CLICKHOUSE_CLOUD
+src/Interpreters/SystemLog.cpp:455:        #if CLICKHOUSE_CLOUD
+src/Interpreters/SystemLog.cpp:474:    #if CLICKHOUSE_CLOUD
+src/Interpreters/SystemLog.cpp:552:        #if CLICKHOUSE_CLOUD
+src/Interpreters/SystemLog.cpp:1314:#if CLICKHOUSE_CLOUD
+src/Interpreters/SystemLog.h:143:#if CLICKHOUSE_CLOUD
+src/Interpreters/SystemLog.h:171:    #if CLICKHOUSE_CLOUD
+src/Interpreters/executeDDLQueryOnCluster.cpp:24:#if CLICKHOUSE_CLOUD
+src/Interpreters/executeQuery.cpp:100:#if CLICKHOUSE_CLOUD
+src/Interpreters/tests/gtest_filecache.cpp:30:#if CLICKHOUSE_CLOUD
+src/Planner/CollectSets.cpp:6:#if CLICKHOUSE_CLOUD
+src/Planner/CollectSets.cpp:120:#if CLICKHOUSE_CLOUD
+src/Processors/QueryPlan/Optimizations/makeDistributed.cpp:3:#if CLICKHOUSE_CLOUD
+src/Processors/QueryPlan/Optimizations/makeDistributed.cpp:812:#if CLICKHOUSE_CLOUD
+src/Processors/QueryPlan/Optimizations/makeDistributed.cpp:1202:#if CLICKHOUSE_CLOUD
+src/Processors/QueryPlan/Optimizations/makeDistributed.cpp:1498:#if CLICKHOUSE_CLOUD
+src/Processors/QueryPlan/Optimizations/optimizeDirectReadFromTextIndex.cpp:196:#if CLICKHOUSE_CLOUD
+src/Processors/QueryPlan/ReadFromMergeTree.cpp:1454:#if CLICKHOUSE_CLOUD
+src/Processors/QueryPlan/ReadFromMergeTree.cpp:6573:#if CLICKHOUSE_CLOUD
+src/Processors/QueryPlan/ReadFromObjectStorageStep.cpp:252:#if CLICKHOUSE_CLOUD
+src/Processors/QueryPlan/ReadFromObjectStorageStep.h:46:#if CLICKHOUSE_CLOUD
+src/Processors/QueryPlan/ReadFromObjectStorageStep.h:90:#if CLICKHOUSE_CLOUD
+src/QueryPipeline/DistributedPlanExecutor.cpp:19:#if CLICKHOUSE_CLOUD
+src/QueryPipeline/DistributedPlanExecutor.cpp:1196:#if CLICKHOUSE_CLOUD
+src/QueryPipeline/DistributedPlanExecutor.cpp:1213:#if CLICKHOUSE_CLOUD
+src/QueryPipeline/DistributedPlanExecutor.h:14:#if CLICKHOUSE_CLOUD
+src/QueryPipeline/DistributedPlanExecutor.h:68:#if CLICKHOUSE_CLOUD
+src/Server/HTTPHandlerFactory.cpp:16:#if CLICKHOUSE_CLOUD
+src/Server/HTTPHandlerFactory.cpp:372:#if CLICKHOUSE_CLOUD
+src/Server/HTTPHandlerFactory.cpp:456:#if CLICKHOUSE_CLOUD
+src/Storages/AlterCommands.cpp:62:#if CLICKHOUSE_CLOUD
+src/Storages/AlterCommands.cpp:1139:#if CLICKHOUSE_CLOUD
+src/Storages/MergeTree/AsyncBlockIDsCache.cpp:4:#if CLICKHOUSE_CLOUD
+src/Storages/MergeTree/AsyncBlockIDsCache.cpp:161:#if CLICKHOUSE_CLOUD
+src/Storages/MergeTree/DataPartStorageOnDiskFull.h:50:#if CLICKHOUSE_CLOUD
+src/Storages/MergeTree/DataPartStorageOnDiskPacked.cpp:569:#if CLICKHOUSE_CLOUD
+src/Storages/MergeTree/DataPartStorageOnDiskPacked.cpp:1145:#if CLICKHOUSE_CLOUD
+src/Storages/MergeTree/DataPartStorageOnDiskPacked.h:90:#if CLICKHOUSE_CLOUD
+src/Storages/MergeTree/DataPartStorageOnDiskPacked.h:114:#if CLICKHOUSE_CLOUD
+src/Storages/MergeTree/MergeFromLogEntryTask.cpp:411:#if CLICKHOUSE_CLOUD
+src/Storages/MergeTree/MergeTask.cpp:75:#if CLICKHOUSE_CLOUD
+src/Storages/MergeTree/MergeTask.cpp:729:#if CLICKHOUSE_CLOUD
+src/Storages/MergeTree/MergeTask.cpp:961:#if CLICKHOUSE_CLOUD
+src/Storages/MergeTree/MergeTreeData.cpp:17:#if CLICKHOUSE_CLOUD
+src/Storages/MergeTree/MergeTreeData.cpp:7533:#if CLICKHOUSE_CLOUD
+src/Storages/MergeTree/MergeTreeData.cpp:12333:#if CLICKHOUSE_CLOUD
+src/Storages/MergeTree/MergeTreeData.cpp:12343:#if CLICKHOUSE_CLOUD
+src/Storages/MergeTree/MergeTreeData.cpp:12369:#if CLICKHOUSE_CLOUD
+src/Storages/MergeTree/MergeTreeData.h:1342:#if CLICKHOUSE_CLOUD
+src/Storages/MergeTree/MergeTreeData.h:1347:#if CLICKHOUSE_CLOUD
+src/Storages/MergeTree/MergeTreeDataSelectExecutor.cpp:1180:#if CLICKHOUSE_CLOUD
+src/Storages/MergeTree/MergeTreeReadPoolBase.cpp:221:#if CLICKHOUSE_CLOUD
+src/Storages/MergeTree/MergeTreeSettings.cpp:36:#if !CLICKHOUSE_CLOUD
+src/Storages/MergeTree/MutateFromLogEntryTask.cpp:307:#if CLICKHOUSE_CLOUD
+src/Storages/MergeTree/MutatePlainMergeTreeTask.cpp:119:#if CLICKHOUSE_CLOUD
+src/Storages/MergeTree/MutateTask.cpp:4106:#if CLICKHOUSE_CLOUD
+src/Storages/MergeTree/ReplicatedMergeTreeSink.cpp:746:#if CLICKHOUSE_CLOUD
+src/Storages/MergeTree/WhatIfEmpiricalEstimator.cpp:137:#if CLICKHOUSE_CLOUD
+src/Storages/ObjectStorage/DataLakes/Iceberg/Compaction.cpp:39:#if USE_AVRO && !CLICKHOUSE_CLOUD
+src/Storages/ObjectStorage/DataLakes/Iceberg/Compaction.h:12:#if USE_AVRO && !CLICKHOUSE_CLOUD
+src/Storages/ObjectStorage/DataLakes/Iceberg/IcebergMetadata.cpp:474:#if CLICKHOUSE_CLOUD
+src/Storages/ObjectStorage/DataLakes/Iceberg/tests/gtest_iceberg_snapshot_summary.cpp:10:#if !CLICKHOUSE_CLOUD
+src/Storages/ObjectStorage/DataLakes/Iceberg/tests/gtest_iceberg_snapshot_summary.cpp:474:#if !CLICKHOUSE_CLOUD
+src/Storages/ObjectStorage/S3/Configuration.h:10:#if CLICKHOUSE_CLOUD
+src/Storages/ObjectStorageQueue/registerQueueStorage.cpp:10:#if CLICKHOUSE_CLOUD
+src/Storages/ObjectStorageQueue/registerQueueStorage.cpp:188:#if CLICKHOUSE_CLOUD
+src/Storages/StorageDictionary.cpp:21:#if CLICKHOUSE_CLOUD
+src/Storages/StorageDictionary.cpp:165:#if CLICKHOUSE_CLOUD
+src/Storages/StorageDictionary.cpp:177:#if CLICKHOUSE_CLOUD
+src/Storages/StorageKeeperMap.cpp:79:#if CLICKHOUSE_CLOUD
+src/Storages/StorageKeeperMap.cpp:1164:#if CLICKHOUSE_CLOUD
+src/Storages/StorageKeeperMap.cpp:1950:#if CLICKHOUSE_CLOUD
+src/Storages/StorageMongoDB.cpp:132:#if CLICKHOUSE_CLOUD
+src/Storages/StorageTimeSeries.h:112:#if CLICKHOUSE_CLOUD
+src/Storages/System/StorageSystemBuildOptions.cpp.in:76:    "CLICKHOUSE_CLOUD", "@CLICKHOUSE_CLOUD@",
+src/Storages/System/StorageSystemClusters.cpp:13:#if CLICKHOUSE_CLOUD
+src/Storages/System/StorageSystemClusters.cpp:79:#if CLICKHOUSE_CLOUD
+src/Storages/System/StorageSystemDroppedTables.cpp:11:#if CLICKHOUSE_CLOUD
+src/Storages/System/StorageSystemReplicas.h:14:#if CLICKHOUSE_CLOUD
+src/Storages/System/StorageSystemReplicas.h:23:#if CLICKHOUSE_CLOUD
+src/Storages/System/StorageSystemTables.cpp:9:#if CLICKHOUSE_CLOUD
+tests/integration/test_storage_delta_shuffles/test.py:299:    # only implements `isSerializable` under `CLICKHOUSE_CLOUD` (see
+tests/integration/test_storage_iceberg_no_spark/test_iceberg_history_missing_optional_summary_metrics.py:96:        "SELECT value FROM system.build_options WHERE name = 'CLICKHOUSE_CLOUD'"
+tests/queries/0_stateless/03999_stateless_settings_history.sh:47:                (SELECT value FROM system.build_options WHERE name = 'CLICKHOUSE_CLOUD') = '1',
+tests/queries/0_stateless/04499_system_cluster_access_types.sh:83:is_cloud=$(${CLICKHOUSE_CLIENT} --query "SELECT value FROM system.build_options WHERE name = 'CLICKHOUSE_CLOUD'")
+tests/queries/0_stateless/04513_iceberg_optimize_orc_position_delete_88123.sh:52:IS_CLOUD=$(${CLICKHOUSE_CLIENT} --query "SELECT value FROM system.build_options WHERE name = 'CLICKHOUSE_CLOUD'")
+tests/queries/0_stateless/04815_iceberg_optimize_position_delete_row_count_113745.sh:33:IS_CLOUD=$(${CLICKHOUSE_CLIENT} --query "SELECT value FROM system.build_options WHERE name = 'CLICKHOUSE_CLOUD'")
+tests/queries/0_stateless/04836_system_cache_on_cluster_access_types.sh:142:    "SELECT value FROM system.build_options WHERE name = 'CLICKHOUSE_CLOUD'")"

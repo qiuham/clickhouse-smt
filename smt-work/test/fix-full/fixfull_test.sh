@@ -75,13 +75,13 @@ for i in 0 2 4; do q1 "INSERT INTO d.f $S VALUES ($i, $i)"; done
 q1 "INSERT INTO d.f $S VALUES (1, 1)"
 q1 "UPDATE d.f SET v = v + 100 WHERE k % 2 = 0 SETTINGS enable_lightweight_update = 1"
 check "patch partition of partition 0" "1" "$(q1 "SELECT count() > 0 FROM system.zookeeper WHERE path = '$Z/parts' AND name LIKE 'patch-%-0'")"
-q1 "SYSTEM STOP CLEANUP d.f"; q2 "SYSTEM STOP CLEANUP d.f"
+for q in q1 q2; do $q "ALTER TABLE d.f MODIFY SETTING remove_unused_patch_parts = 0"; done
 for p in $(q1 "SELECT name FROM system.parts WHERE database = 'd' AND table = 'f' AND active AND partition_id = '0'"); do q1 "ALTER TABLE d.f DROP PART '$p'"; done
 check "partition 0 has no data part" "0" "$(wait_eq 9601 "SELECT count() FROM system.parts WHERE database = 'd' AND table = 'f' AND active AND partition_id = '0'" 0 30)"
 R=""; for _ in $(seq 1 30); do R=$(q1 "ALTER TABLE d.f FORGET PARTITION 0" 2>&1); echo "$R" | grep -q 'has patch parts' && break; sleep 1; done
 check "forget refused while a patch is left (CANNOT_FORGET_PARTITION)" "1|1" "$(echo "$R" | grep -c 'CANNOT_FORGET_PARTITION')|$(echo "$R" | grep -c 'has patch parts')"
 check "block numbers of partition 0 kept" "1" "$(q1 "SELECT count() FROM system.zookeeper WHERE path = '$Z/block_numbers' AND name = '0'")"
-q1 "SYSTEM START CLEANUP d.f"; q2 "SYSTEM START CLEANUP d.f"
+for q in q1 q2; do $q "ALTER TABLE d.f MODIFY SETTING remove_unused_patch_parts = 1"; done
 R=""; for _ in $(seq 1 60); do R=$(q1 "ALTER TABLE d.f FORGET PARTITION 0" 2>&1); [ -z "$R" ] && break; sleep 1; done
 check "forget after the patches went through outdated_parts" "" "$R"
 q1 "INSERT INTO d.f $S VALUES (6, 6)"
@@ -119,6 +119,25 @@ for r in 1 2 3; do
     wait $DP
 done
 check "RESTART REPLICAS never failed" "0" "$ERR"
+
+echo "== traces of the official tests: the level of adopted parts (03283), the text of OPTIMIZE (00029), no old syntax"
+n=$((n+1)); LU=$(printf "77777777-0000-4000-8000-%012d" $n)
+q1 "CREATE TABLE d.lv UUID '$LU' (a UInt64, b UInt64) ENGINE = SharedReplacingMergeTree ORDER BY a"
+q1 "SYSTEM STOP MERGES d.lv"
+q1 "INSERT INTO d.lv SETTINGS async_insert = 0, optimize_on_insert = 1 VALUES (1, 1) (1, 2) (2, 3)"
+q1 "INSERT INTO d.lv SETTINGS async_insert = 0, optimize_on_insert = 1 VALUES (4, 3) (5, 4)"
+q1 "ALTER TABLE d.lv DETACH PARTITION tuple()"; q1 "ALTER TABLE d.lv ATTACH PARTITION tuple()"
+levels() { q1 "SELECT groupArray(level) FROM (SELECT level FROM system.parts WHERE database = 'd' AND table = '$1' AND active ORDER BY name)"; }
+check "ATTACH keeps the level of a collapsed part" "[1,1]" "$(levels lv)"
+q1 "CREATE TABLE d.lv2 UUID '77777777-0000-4000-8000-8888888888f2' (a UInt64, b UInt64) ENGINE = SharedReplacingMergeTree ORDER BY a"; q1 "SYSTEM STOP MERGES d.lv2"
+q1 "ALTER TABLE d.lv2 REPLACE PARTITION tuple() FROM d.lv"
+check "REPLACE PARTITION keeps the level" "[1,1]" "$(levels lv2)"
+q1 "CREATE TABLE d.lv3 UUID '77777777-0000-4000-8000-8888888888f3' (a UInt64, b UInt64) ENGINE = SharedMergeTree ORDER BY a"; q1 "SYSTEM STOP MERGES d.lv3"
+q1 "INSERT INTO d.lv3 $S VALUES (1, 1)"
+NOOP=$(q1 "OPTIMIZE TABLE d.lv3 PARTITION ID 'nosuch' FINAL SETTINGS optimize_throw_if_noop = 1")
+check "the noop text of OPTIMIZE" "yes" "$(case "$NOOP" in *"Cannot select parts for optimization"*) echo yes;; *) echo "$NOOP" | head -c 400;; esac)"
+OLDS=$(q1 "CREATE TABLE d.old UUID '77777777-0000-4000-8000-8888888888f4' (d Date, k UInt64) ENGINE = SharedMergeTree(d, k, 8192) SETTINGS allow_deprecated_syntax_for_merge_tree = 1")
+check "the old syntax is refused, no table" "yes|0" "$(case "$OLDS" in *Exception*) echo yes;; *) echo "[$OLDS]";; esac)|$(q1 "SELECT count() FROM system.tables WHERE database = 'd' AND name = 'old'")"
 
 echo "== F2. a SharedMergeTree table of a lazy_load_tables database (StorageTableProxy)"
 q1 "CREATE DATABASE dl ENGINE = Atomic SETTINGS lazy_load_tables = 1"
@@ -248,7 +267,6 @@ sleep 10
 check "B gone: pooled table still writes (pool on A)" "ok" "$(ins 5)"
 check "rows 3, 4, 5 once each (row 2 was not written)" "0|1|1|1" "$(q1 "SELECT countIf(k = 2), countIf(k = 3), countIf(k = 4), countIf(k = 5) FROM d.p1" | tr '\t' '|')"
 
-STRUCTURE_ABORTED='The structure of the table changed during the insert; this part was not committed. You can retry this error'
 kc() { timeout 30 "$CH" keeper-client --host 127.0.0.1 --port 9681 -q "$1" 2>&1 < /dev/null; }
 
 echo "== F9-M12/window 1. an unfinished MODIFY plus a later ADD does not block INSERT into a new partition"
@@ -266,7 +284,7 @@ check "the old and new partitions both convert" "2|3|18|UInt32" "$(wait_eq 9601 
 check "the new partition converts on s2 too" "1|9" "$(wait_eq 9602 "SELECT concat(toString(n), '|', toString(w)) FROM d.m12 WHERE k = 1" "1|9" 60)"
 
 echo "== F9 window 1. a detached v0 part ATTACH-ed after FORGET uses table-wide RENAME/DROP conversions, not the old partition instance"
-mk w1 "$FAST, shared_merge_tree_enable_coordinated_merges = 0, merge_selecting_sleep_ms = 100, finished_mutations_to_keep = 1, shared_merge_tree_inactive_replica_cutoff_seconds = 1" "(k UInt64, v String DEFAULT 'old', n UInt64 DEFAULT k, a String DEFAULT 'old-a')" "PARTITION BY k % 2 ORDER BY k"
+mk w1 "$FAST, shared_merge_tree_enable_coordinated_merges = 0, merge_selecting_sleep_ms = 100, finished_mutations_to_keep = 10, shared_merge_tree_inactive_replica_cutoff_seconds = 1" "(k UInt64, v String DEFAULT 'old', n UInt64 DEFAULT k, a String DEFAULT 'old-a')" "PARTITION BY k % 2 ORDER BY k"
 q1 "INSERT INTO d.w1 $S VALUES (1, 'sentinel', 1, 'old-a')"
 q1 "ALTER TABLE d.w1 DETACH PARTITION 1"
 stop_pid $T/s2.pid
@@ -276,14 +294,14 @@ q1 "ALTER TABLE d.w1 ADD COLUMN a Int32 DEFAULT 42 SETTINGS alter_sync = 1, muta
 q1 "ALTER TABLE d.w1 MODIFY COLUMN n UInt32 SETTINGS alter_sync = 1, mutations_sync = 1"
 q1 "ALTER TABLE d.w1 FORGET PARTITION 1"
 sleep 8
-check "the offline v0 replica keeps the ALTER history before ATTACH" "1" "$(q1 "SELECT count() >= 2 FROM system.zookeeper WHERE path = '$Z/mutations'")"
+check "the ALTER history is kept before ATTACH" "1" "$(q1 "SELECT count() >= 2 FROM system.zookeeper WHERE path = '$Z/mutations'")"
 q1 "ALTER TABLE d.w1 ATTACH PARTITION 1"
 check "the v0 record is really attached into the new partition instance" "1" "$(q1 "SELECT countIf(value LIKE '%metadata_version: 0%') FROM system.zookeeper WHERE path = '$Z/parts/1'")"
 check "RENAME and DROP + same-name ADD convert the attached old part" "1|sentinel|42|UInt32" "$(q1 "SELECT count() FROM d.w1")|$(q1 "SELECT v2 FROM d.w1")|$(q1 "SELECT a FROM d.w1")|$(q1 "SELECT type FROM system.columns WHERE database = 'd' AND table = 'w1' AND name = 'n'")"
 start_server 2 || exit 1
 check "the returning replica reads the same converted values" "4|sentinel|42|UInt32" "$(wait_eq 9601 "SELECT value FROM system.zookeeper WHERE path = '$Z/replicas/s2' AND name = 'metadata_version'" 4 60)|$(wait_eq 9602 "SELECT v2 FROM d.w1" sentinel 60)|$(q2 "SELECT a FROM d.w1")|$(q2 "SELECT type FROM system.columns WHERE database = 'd' AND table = 'w1' AND name = 'n'")"
 
-echo "== F9 ordinary guard. a part made with v0 is refused after this replica advances to v1; the same token retries once"
+echo "== F9 v4. a part made with v0 is published after this replica advances to v1"
 mk w9 "$FAST" "(k UInt64, v String)" "ORDER BY k"
 q1 "SYSTEM ENABLE FAILPOINT smt_add_part_sleep_after_add_before_commit"
 ( timeout 30 "$CH" client --port 9601 -q "INSERT INTO d.w9 SETTINGS async_insert = 0, insert_keeper_max_retries = 0, insert_deduplication_token = 'f9-window1' VALUES (1, 'a')" > $T/f9-w1.out 2>&1 < /dev/null; echo $? > $T/f9-w1.rc ) & WP=$!
@@ -292,12 +310,58 @@ q2 "ALTER TABLE d.w9 ADD COLUMN z UInt32 DEFAULT 7 SETTINGS alter_sync = 0"
 check "s1 advances while the v0 part is waiting" "1" "$(wait_eq 9601 "SELECT value FROM system.zookeeper WHERE path = '$Z/replicas/s1' AND name = 'metadata_version'" 1 15)"
 wait $WP
 q1 "SYSTEM DISABLE FAILPOINT smt_add_part_sleep_after_add_before_commit"
-check "only the exact structure ABORTED" "1|1" "$(grep -c ABORTED $T/f9-w1.out)|$(grep -Fc "$STRUCTURE_ABORTED" $T/f9-w1.out)"
-check "the refused part was not committed" "0" "$(q1 "SELECT count() FROM d.w9")"
-q1 "INSERT INTO d.w9 (k, v) SETTINGS async_insert = 0, insert_keeper_max_retries = 0, insert_deduplication_token = 'f9-window1' VALUES (1, 'a')"
-check "retry with the same token has the row once with the new default" "1|7" "$(q1 "SELECT count() FROM d.w9")|$(q1 "SELECT z FROM d.w9")"
+check "the INSERT succeeds" "0|" "$(cat $T/f9-w1.rc)|$(cat $T/f9-w1.out)"
+check "both replicas read it with the new structure" "1	a	7|1	a	7" "$(q1 "SELECT * FROM d.w9")|$(wait_eq 9602 "SELECT * FROM d.w9" "1	a	7" 30)"
 
-echo "== F9 window 2. a patch made with v0 is removed and aborted when this replica advances before publish"
+echo "== F9 v4. a part made with v0 gets its block number after ADD, RENAME, DROP and MODIFY: reads, merges, a new session"
+slow() {  # slow <table> <columns> <expressions> <seconds>: the structure is taken at the start, the part is written at the end
+    ( timeout 90 "$CH" client --port 9601 -q "INSERT INTO d.$1 ($2) SELECT $3 FROM numbers($4) WHERE NOT ignore(sleepEachRow(1)) SETTINGS async_insert = 0, max_threads = 1, max_block_size = 100, function_sleep_max_microseconds_per_block = 100000000" > $T/slow-$1.out 2>&1 < /dev/null; echo $? > $T/slow-$1.rc ) & SLOW=$!; sleep 1; }
+mk h9 "$FAST, merge_selecting_sleep_ms = 100, shared_merge_tree_enable_coordinated_merges = 0" "(k UInt64, v String, n UInt64, old UInt64)" "ORDER BY k"
+q1 "INSERT INTO d.h9 $S VALUES (100, 'a', 1100, 2100)"
+slow h9 "k, v, n, old" "number, 'x', number + 1000, number + 2000" 16
+q2 "ALTER TABLE d.h9 ADD COLUMN z UInt32 DEFAULT 7 SETTINGS alter_sync = 2"
+q2 "ALTER TABLE d.h9 RENAME COLUMN old TO renamed SETTINGS alter_sync = 2"
+q2 "ALTER TABLE d.h9 DROP COLUMN v SETTINGS alter_sync = 2"
+q2 "ALTER TABLE d.h9 MODIFY COLUMN n UInt32 SETTINGS alter_sync = 2"
+check "h9: the ALTERs do not wait for the INSERT" "0" "$(q1 "SELECT count() - 1 FROM d.h9")"
+wait $SLOW
+check "h9: the INSERT succeeds" "0|" "$(cat $T/slow-h9.rc)|$(cat $T/slow-h9.out)"
+H9="SELECT count(), sum(k), sum(n), sum(renamed), sum(z), any(toTypeName(n)) FROM d.h9"; H9R="17	220	17220	34220	119	UInt32"
+check "h9: both replicas read the old part" "$H9R|$H9R" "$(q1 "$H9")|$(wait_eq 9602 "$H9" "$H9R" 30)"
+q1 "OPTIMIZE TABLE d.h9 FINAL"
+check "h9: the same after the merge" "$H9R|$H9R" "$(q1 "$H9")|$(wait_eq 9602 "$H9" "$H9R" 30)"
+check "h9: the old column is gone from the part" "0" "$(q1 "SELECT countIf(column IN ('old', 'v')) FROM system.parts_columns WHERE database = 'd' AND table = 'h9' AND active")"
+
+echo "== F9 v4. the ALTER entries a waiting INSERT needs are removed: the INSERT is refused, nothing is left"
+mk h10 "$FAST, merge_selecting_sleep_ms = 100, shared_merge_tree_enable_coordinated_merges = 0, finished_mutations_to_keep = 1" "(k UInt64, a UInt64)" "ORDER BY k"
+slow h10 "k, a" "number, number" 14
+q1 "ALTER TABLE d.h10 RENAME COLUMN a TO b SETTINGS alter_sync = 2"
+q1 "ALTER TABLE d.h10 RENAME COLUMN b TO c SETTINGS alter_sync = 2"
+q1 "ALTER TABLE d.h10 RENAME COLUMN c TO e SETTINGS alter_sync = 2"
+check "h10: two entries are removed" "1" "$(wait_eq 9601 "SELECT count() FROM system.zookeeper WHERE path = '$Z/mutations'" 1 10)"
+check "h10: the history says so" "closed: 2 removed: 2" "$(kc "get '$Z/alter_history'" | tr '\n' ' ' | grep -o 'closed: [0-9]* removed: [0-9]*')"
+wait $SLOW
+check "h10: refused as too old" "1|1" "$(grep -c ABORTED $T/slow-h10.out)|$(grep -c 'are not kept any more' $T/slow-h10.out)"
+check "h10: no row, no lock" "0|0" "$(q1 "SELECT count() FROM d.h10")|$(q1 "SELECT count() FROM system.zookeeper WHERE path = '$Z/block_numbers/all' AND name LIKE 'block-%'")"
+check "h10: a new INSERT is accepted" "|1" "$(q1 "INSERT INTO d.h10 $S VALUES (1, 1)")|$(q1 "SELECT count() FROM d.h10")"
+
+echo "== a merge of patches keeps their structure version: a RENAME made after them is still applied on another replica"
+mk pmv "$FAST, enable_block_number_column = 1, enable_block_offset_column = 1, patch_parts_version = 'v2', max_bytes_to_merge_at_max_space_in_pool = 1" "(id UInt64, a UInt64)" "ORDER BY id"
+q1 "INSERT INTO d.pmv $S VALUES (1, 0), (2, 0)"
+q1 "UPDATE d.pmv SET a = 11 WHERE id = 1 SETTINGS enable_lightweight_update = 1"
+q1 "UPDATE d.pmv SET a = 22 WHERE id = 2 SETTINGS enable_lightweight_update = 1"
+kc "create '$Z/block_numbers/all/block-0' ''" >/dev/null   # holds the data stage of the ALTER
+q1 "ALTER TABLE d.pmv RENAME COLUMN a TO b SETTINGS alter_sync = 0"
+wait_eq 9601 "SELECT count() FROM system.columns WHERE database = 'd' AND table = 'pmv' AND name = 'b'" 1 20 >/dev/null
+PMP=$(q1 "SELECT DISTINCT partition_id FROM system.parts WHERE database = 'd' AND table = 'pmv' AND active AND name LIKE 'patch-%'")
+q1 "OPTIMIZE TABLE d.pmv PARTITION ID '$PMP' FINAL" | head -c 300
+echo "info: patches after OPTIMIZE: $(q1 "SELECT groupArray(name) FROM system.parts WHERE database = 'd' AND table = 'pmv' AND active AND name LIKE 'patch-%'")"
+q2 "DETACH TABLE d.pmv"; q2 "ATTACH TABLE d.pmv"
+check "pmv: both replicas read the updates by the new name" "11,22|11,22" "$(q1 "SELECT arrayStringConcat(groupArray(toString(b)), ',') FROM (SELECT b FROM d.pmv ORDER BY id)")|$(wait_eq 9602 "SELECT arrayStringConcat(groupArray(toString(b)), ',') FROM (SELECT b FROM d.pmv ORDER BY id)" "11,22" 30)"
+kc "rm '$Z/block_numbers/all/block-0'" >/dev/null
+check "pmv: the same after the ALTER is done" "1|11,22" "$(wait_eq 9601 "SELECT min(is_done) FROM system.mutations WHERE database = 'd' AND table = 'pmv'" 1 60)|$(q2 "SELECT arrayStringConcat(groupArray(toString(b)), ',') FROM (SELECT b FROM d.pmv ORDER BY id)")"
+
+echo "== F9 window 2. an UPDATE whose replica advances before the publish is computed again with the new structure"
 LWS="enable_block_number_column = 1, enable_block_offset_column = 1, patch_parts_version = 'v2'"
 mk p9 "$FAST, $LWS" "(id UInt64, c1 UInt64)" "ORDER BY id"
 q1 "INSERT INTO d.p9 $S VALUES (1, 1)"
@@ -305,32 +369,18 @@ q1 "SYSTEM ENABLE FAILPOINT smt_add_part_sleep_after_add_before_commit"
 ( timeout 30 "$CH" client --port 9601 -q "UPDATE d.p9 SET c1 = c1 + 1 WHERE 1 SETTINGS enable_lightweight_update = 1, insert_keeper_max_retries = 1" > $T/f9-w2.out 2>&1 < /dev/null; echo $? > $T/f9-w2.rc ) & PP=$!
 sleep 1
 PD=$(q1 "SELECT value FROM system.zookeeper WHERE path = '$Z' AND name = 'path_on_disk'"); SP="/$SMT_RUN/${PD%/}"
-check "the pause is after the patch disk commit" "1" "$(q1 "SELECT count() > 0 FROM system.zookeeper WHERE path = '$SP' AND name LIKE 'patch-%'")"
+check "the patch files are not on the disk before the publish" "0" "$(q1 "SELECT count() > 0 FROM system.zookeeper WHERE path = '$SP' AND name LIKE 'patch-%'")"
 check "the paused patch is not published yet" "0" "$(q1 "SELECT count() FROM system.zookeeper WHERE path = '$Z/parts' AND name LIKE 'patch-%'")"
 q2 "ALTER TABLE d.p9 ADD COLUMN z UInt32 DEFAULT 9 SETTINGS alter_sync = 0"
 check "s1 advances while the v0 patch is waiting" "1" "$(wait_eq 9601 "SELECT value FROM system.zookeeper WHERE path = '$Z/replicas/s1' AND name = 'metadata_version'" 1 15)"
 wait $PP
 q1 "SYSTEM DISABLE FAILPOINT smt_add_part_sleep_after_add_before_commit"
-check "the patch gets only the exact structure ABORTED" "1|1" "$(grep -c ABORTED $T/f9-w2.out)|$(grep -Fc "$STRUCTURE_ABORTED" $T/f9-w2.out)"
-check "the rejected UPDATE was not recomputed or published" "1|0" "$(q1 "SELECT c1 FROM d.p9")|$(q1 "SELECT count() FROM system.zookeeper WHERE path = '$Z/parts' AND name LIKE 'patch-%'")"
-check "no rejected patch object is left on the shared disk" "0" "$(q1 "SELECT count() FROM system.zookeeper WHERE path = '$SP' AND name LIKE 'patch-%'")"
-q1 "UPDATE d.p9 SET c1 = c1 + 1 WHERE 1 SETTINGS enable_lightweight_update = 1, insert_keeper_max_retries = 1"
-check "a fresh UPDATE after the abort succeeds" "2|9" "$(q1 "SELECT c1 FROM d.p9 SETTINGS apply_patch_parts = 1")|$(q1 "SELECT z FROM d.p9")"
+check "the UPDATE succeeds" "0|" "$(cat $T/f9-w2.rc)|$(cat $T/f9-w2.out)"
+check "applied once, on both replicas" "2	9|2	9" "$(q1 "SELECT c1, z FROM d.p9 SETTINGS apply_patch_parts = 1")|$(wait_eq 9602 "SELECT c1, z FROM d.p9 SETTINGS apply_patch_parts = 1" "2	9" 30)"
+check "one patch on the shared disk, none left of the first attempt" "1" "$(q1 "SELECT count() FROM system.zookeeper WHERE path = '$SP' AND name LIKE 'patch-%'")"
+check "its record has the new structure version" "1" "$(q1 "SELECT countIf(value LIKE '%metadata_version: 1%') FROM system.zookeeper WHERE path IN (SELECT '$Z/parts/' || name FROM system.zookeeper WHERE path = '$Z/parts' AND name LIKE 'patch-%')")"
 
-echo "== F9 M4. ordinary INSERT with one retry still returns only the structure ABORTED and leaves no partial row"
-mk w9r "$FAST" "(k UInt64, v String)" "ORDER BY k"
-q1 "SYSTEM ENABLE FAILPOINT smt_add_part_sleep_after_add_before_commit"
-( timeout 30 "$CH" client --port 9601 -q "INSERT INTO d.w9r SETTINGS async_insert = 0, insert_keeper_max_retries = 1, insert_deduplication_token = 'f9-w9r' VALUES (2, 'b')" > $T/f9-w9r.out 2>&1 < /dev/null; echo $? > $T/f9-w9r.rc ) & WR=$!
-sleep 1
-q2 "ALTER TABLE d.w9r ADD COLUMN z UInt32 DEFAULT 8 SETTINGS alter_sync = 0"
-wait_eq 9601 "SELECT value FROM system.zookeeper WHERE path = '$Z/replicas/s1' AND name = 'metadata_version'" 1 15 >/dev/null
-wait $WR
-q1 "SYSTEM DISABLE FAILPOINT smt_add_part_sleep_after_add_before_commit"
-check "w9r: exact ABORTED, no partial row or lock" "1|1|0|0" "$(grep -c ABORTED $T/f9-w9r.out)|$(grep -Fc "$STRUCTURE_ABORTED" $T/f9-w9r.out)|$(q1 "SELECT count() FROM d.w9r")|$(q1 "SELECT count() FROM system.zookeeper WHERE path = '$Z/block_numbers/all' AND name LIKE 'block-%'")"
-q1 "INSERT INTO d.w9r (k, v) SETTINGS async_insert = 0, insert_keeper_max_retries = 1, insert_deduplication_token = 'f9-w9r' VALUES (2, 'b')"
-check "w9r: same-token retry writes once" "1|8" "$(q1 "SELECT count() FROM d.w9r")|$(q1 "SELECT z FROM d.w9r")"
-
-echo "== F9 M4. patch with zero retries is still classified by the new value and leaves no object or lock"
+echo "== F9 M4. an UPDATE with zero Keeper retries is computed again too and leaves no lock"
 mk p9z "$FAST, $LWS" "(id UInt64, c1 UInt64)" "ORDER BY id"
 q1 "INSERT INTO d.p9z $S VALUES (1, 1)"
 q1 "SYSTEM ENABLE FAILPOINT smt_add_part_sleep_after_add_before_commit"
@@ -340,12 +390,12 @@ q2 "ALTER TABLE d.p9z ADD COLUMN z UInt32 DEFAULT 5 SETTINGS alter_sync = 0"
 wait_eq 9601 "SELECT value FROM system.zookeeper WHERE path = '$Z/replicas/s1' AND name = 'metadata_version'" 1 15 >/dev/null
 wait $PZ
 q1 "SYSTEM DISABLE FAILPOINT smt_add_part_sleep_after_add_before_commit"
-check "p9z: exact ABORTED and old value under a zero budget" "1|1|1" "$(grep -c ABORTED $T/f9-p9z.out)|$(grep -Fc "$STRUCTURE_ABORTED" $T/f9-p9z.out)|$(q1 "SELECT c1 FROM d.p9z")"
-check "p9z: no patch record or block lock is left" "0|0|0" "$(q1 "SELECT count() FROM system.zookeeper WHERE path = '$Z/parts' AND name LIKE 'patch-%'")|$(q1 "SELECT count() FROM system.zookeeper WHERE path = '$Z/block_numbers/all' AND name LIKE 'block-%'")|$(q1 "SELECT count() FROM system.zookeeper WHERE path IN (SELECT '$Z/block_numbers/' || name FROM system.zookeeper WHERE path = '$Z/block_numbers' AND name LIKE 'patch-%') AND name LIKE 'block-%'")"
+check "p9z: the UPDATE succeeds" "|2" "$(cat $T/f9-p9z.out)|$(q1 "SELECT c1 FROM d.p9z")"
+check "p9z: no block lock is left" "0|0" "$(q1 "SELECT count() FROM system.zookeeper WHERE path = '$Z/block_numbers/all' AND name LIKE 'block-%'")|$(q1 "SELECT count() FROM system.zookeeper WHERE path IN (SELECT '$Z/block_numbers/' || name FROM system.zookeeper WHERE path = '$Z/block_numbers' AND name LIKE 'patch-%') AND name LIKE 'block-%'")"
 q1 "UPDATE d.p9z SET c1 = c1 + 1 WHERE 1 SETTINGS enable_lightweight_update = 1, insert_keeper_max_retries = 0"
-check "p9z: a fresh update succeeds" "2|5" "$(q1 "SELECT c1 FROM d.p9z SETTINGS apply_patch_parts = 1")|$(q1 "SELECT z FROM d.p9z")"
+check "p9z: another update succeeds" "3|5" "$(q1 "SELECT c1 FROM d.p9z SETTINGS apply_patch_parts = 1")|$(q1 "SELECT z FROM d.p9z")"
 
-echo "== F9 truncation. an offline replica beyond the cutoff keeps every ALTER entry it still needs"
+echo "== F9 v4 truncation. an offline replica beyond the cutoff does not hold the ALTER entries"
 mk off9 "$FAST, shared_merge_tree_enable_coordinated_merges = 0, merge_selecting_sleep_ms = 100, finished_mutations_to_keep = 1, shared_merge_tree_inactive_replica_cutoff_seconds = 1" "(k UInt64, n UInt64 DEFAULT k)" "ORDER BY k"
 q1 "INSERT INTO d.off9 $S VALUES (1, 1)"
 stop_pid $T/s2.pid
@@ -354,9 +404,41 @@ q1 "ALTER TABLE d.off9 MODIFY COLUMN n UInt16 SETTINGS alter_sync = 1, mutations
 q1 "ALTER TABLE d.off9 MODIFY COLUMN n UInt64 SETTINGS alter_sync = 1, mutations_sync = 1"
 sleep 8
 check "the offline replica is still at v0" "0" "$(q1 "SELECT value FROM system.zookeeper WHERE path = '$Z/replicas/s2' AND name = 'metadata_version'")"
-check "finished_mutations_to_keep=1 does not cut the three needed ALTERs" "3" "$(q1 "SELECT count() FROM system.zookeeper WHERE path = '$Z/mutations'")"
+check "the finished entries are removed" "1" "$(wait_eq 9601 "SELECT count() FROM system.zookeeper WHERE path = '$Z/mutations'" 1 30)"
 start_server 2 || exit 1
 check "the returning replica reaches v3 and reads the round-tripped value" "3|UInt64|1" "$(wait_eq 9601 "SELECT value FROM system.zookeeper WHERE path = '$Z/replicas/s2' AND name = 'metadata_version'" 3 60)|$(wait_eq 9602 "SELECT type FROM system.columns WHERE database = 'd' AND table = 'off9' AND name = 'n'" UInt64 60)|$(q2 "SELECT n FROM d.off9")"
+
+echo "== a replica paused for longer than the cutoff: its old parts, the ALTERs it did not see, a partition created again"
+AW="$FAST, shared_merge_tree_enable_coordinated_merges = 0, merge_selecting_sleep_ms = 100, finished_mutations_to_keep = 1, shared_merge_tree_inactive_replica_cutoff_seconds = 1"
+mk aw1 "$AW" "(k UInt64, a UInt64)" "ORDER BY k"; ZA1=$Z
+q1 "INSERT INTO d.aw1 $S SELECT number, number + 1000 FROM numbers(10)"
+mk aw2 "$AW" "(p UInt8, v String)" "PARTITION BY p ORDER BY v"; ZA2=$Z
+q1 "INSERT INTO d.aw2 $S VALUES (1, 'old1'), (2, 'old2')"
+q2 "INSERT INTO d.aw2 $S VALUES (3, 'old3')"   # a part this replica committed itself
+check "s2 has the parts" "10|3" "$(wait_eq 9602 "SELECT count() FROM d.aw1" 10 30)|$(wait_eq 9602 "SELECT count() FROM d.aw2" 3 30)"
+AWPID=$(cat $T/s2.pid); kill -STOP $AWPID
+check "s2 is inactive" "0" "$(wait_eq 9601 "SELECT count() FROM system.zookeeper WHERE path = '$ZA1/replicas/s2' AND name = 'is_active'" 0 60)"
+q1 "ALTER TABLE d.aw1 RENAME COLUMN a TO b SETTINGS alter_sync = 1, mutations_sync = 1"
+q1 "ALTER TABLE d.aw1 RENAME COLUMN b TO c SETTINGS alter_sync = 1, mutations_sync = 1"
+q1 "ALTER TABLE d.aw1 RENAME COLUMN c TO e SETTINGS alter_sync = 1, mutations_sync = 1"
+check "the entries s2 did not see are removed" "1" "$(wait_eq 9601 "SELECT count() FROM system.zookeeper WHERE path = '$ZA1/mutations'" 1 60)"
+for x in 1 3; do q1 "ALTER TABLE d.aw2 DROP PARTITION $x"; done
+for x in 1 3; do R=x; for _ in $(seq 1 60); do R=$(q1 "ALTER TABLE d.aw2 FORGET PARTITION $x" 2>&1); [ -z "$R" ] && break; sleep 1; done; check "FORGET PARTITION $x" "" "$R"; done
+AWD=$(q1 "SELECT value FROM system.zookeeper WHERE path = '$ZA2' AND name = 'path_on_disk'"); AWD="/$SMT_RUN/${AWD%/}"
+check "the old directories are removed" "0" "$(wait_eq 9601 "SELECT count() FROM system.zookeeper WHERE path = '$AWD' AND match(name, '^[13]_')" 0 90)"
+for x in 1 3; do q1 "INSERT INTO d.aw2 $S VALUES ($x, 'new$x')"; done
+check "the new parts have the names of the old ones" "1_0_0_0,3_0_0_0" "$(q1 "SELECT arrayStringConcat(groupArray(name), ',') FROM (SELECT name FROM system.parts WHERE database = 'd' AND table = 'aw2' AND active AND partition_id != '2' ORDER BY name)")"
+kill -CONT $AWPID
+BADR=0; GOODR=0; ERRR=0
+for _ in $(seq 1 60); do
+    R=$(timeout 20 "$CH" client --port 9602 -q "SELECT sum(e), count() FROM d.aw1" 2>&1 < /dev/null)
+    case "$R" in "10045	10") GOODR=$((GOODR + 1)); [ $GOODR -ge 8 ] && break;; *Exception*) ERRR=$((ERRR + 1));; *) BADR=$((BADR + 1)); echo "info: wrong read: $R";; esac
+    sleep 0.2
+done
+echo "info: reads of the returning replica: $GOODR right, $ERRR refused, $BADR wrong"
+check "no wrong read, and it reads again" "0|1" "$BADR|$([ $GOODR -ge 8 ] && echo 1 || echo 0)"
+check "the partitions created again are read, not the old parts of the same names" "new1,new3,old2" "$(wait_eq 9602 "SELECT arrayStringConcat(groupArray(v), ',') FROM (SELECT v FROM d.aw2 ORDER BY v)" "new1,new3,old2" 60)"
+check "writes of the returning replica" "|11" "$(q2 "INSERT INTO d.aw1 $S VALUES (100, 1)")|$(q2 "SELECT count() FROM d.aw1")"
 
 echo "== F9 crash recovery. a pure structure .sql already at v1 is matched to the latest pair, not left falsely at v0"
 mk pc9 "$FAST" "(k UInt64, v String)" "ORDER BY k"
@@ -450,13 +532,7 @@ sleep 0.2
 q2 "ALTER TABLE d.mp9 ADD COLUMN z UInt32 DEFAULT 8 SETTINGS alter_sync = 0"
 wait $MP
 MPRC=$(cat $T/f9-mp.rc)
-if [ "$MPRC" != 0 ]; then
-    check "multi-part failure is only the structure ABORTED" "1|1" "$(grep -c ABORTED $T/f9-mp.out)|$(grep -Fc "$STRUCTURE_ABORTED" $T/f9-mp.out)"
-    timeout 60 "$CH" client --port 9601 -q "$MP9SQL" > $T/f9-mp-retry.out 2>&1 < /dev/null
-    check "same-token retry succeeds" "0" "$?"
-else
-    check "multi-part success has no error output" "0" "$(grep -c . $T/f9-mp.out)"
-fi
+check "the INSERT of many parts succeeds" "0|0" "$MPRC|$(grep -c . $T/f9-mp.out)"
 check "all 100 keys exactly once on both replicas" "100|100|100|8" "$(wait_eq 9601 "SELECT count() FROM d.mp9" 100 60)|$(wait_eq 9602 "SELECT count() FROM d.mp9" 100 60)|$(q1 "SELECT count(DISTINCT k) FROM d.mp9")|$(q1 "SELECT min(z) FROM d.mp9")"
 
 echo "== F9 first registration. an ALTER after strict validation prevents a stale replica registration"

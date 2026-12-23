@@ -77,10 +77,10 @@ check "merged part is blobs.list" "1" "$(haslist "$PDON/$M")"
 check "old directories removed" "2" "$(wait_eq 9601 "SELECT count() FROM system.zookeeper WHERE path = '/$SMT_RUN/$PDON' AND match(name, '^[01]_')" 2 90)"
 
 echo "== 3. mutation: unchanged columns are shared (refcount), then released"
-# The sources of the mutation hold the shared objects until they are removed: the cleanup (OutdatedPartsQuorumThread) is stopped
-# on both replicas while the refcount nodes are looked at, so they are not released before the check (the outdated parts live
-# 1 s here); START CLEANUP below lets them go. The cleanup round that was already running is waited out before the baseline.
-for t in off on; do q1 "SYSTEM STOP CLEANUP d.$t"; q2 "SYSTEM STOP CLEANUP d.$t"; done
+# The sources of the mutation hold the shared objects until they are removed: the outdated parts are not confirmed
+# (shared_merge_tree_enable_outdated_parts_check = 0) on both replicas while the refcount nodes are looked at, so they are not released before the check (the outdated parts live
+# 1 s here); the setting below lets them go. The cleanup round that was already running is waited out before the baseline.
+for t in off on; do for q in q1 q2; do $q "ALTER TABLE d.$t MODIFY SETTING shared_merge_tree_enable_outdated_parts_check = 0"; done; done
 sleep 3
 SB0=$(evs SharedMergeTreeBlobRefCounterSharedBlobs); RC0=$(refcounts)
 for t in off on; do check "alter update $t" "" "$(q1 "ALTER TABLE d.$t UPDATE v = concat(v, 'x') WHERE k % 3 = 0 SETTINGS mutations_sync = 2")"; done
@@ -88,7 +88,7 @@ RC1=$(refcounts)
 check "refcount nodes appeared" "1" "$([ "$RC1" -gt "$RC0" ] && echo 1 || echo "$RC0 -> $RC1")"
 check "same data after mutation" "$(hash 9601 off)" "$(hash 9601 on)"
 check "shared-blobs event" "1" "$([ $(( $(evs SharedMergeTreeBlobRefCounterSharedBlobs) - SB0 )) -gt 0 ] && echo 1 || echo 0)"
-for t in off on; do q1 "SYSTEM START CLEANUP d.$t"; q2 "SYSTEM START CLEANUP d.$t"; done
+for t in off on; do for q in q1 q2; do $q "ALTER TABLE d.$t MODIFY SETTING shared_merge_tree_enable_outdated_parts_check = 1"; done; done
 check "mutated part is blobs.list" "1" "$(haslist "$PDON/$(active on | cut -d' ' -f1)")"
 check "projection still read after the mutation (hard-linked projection directory)" "$(q1 "SELECT count() FROM d.off WHERE w = 5")" "$(q1 "SELECT count() FROM d.on WHERE w = 5 SETTINGS optimize_use_projections = 1, force_optimize_projection = 1")"
 check "refcount nodes released when the sources go" "$RC0" "$(wait_eq 9601 "SELECT count() FROM system.zookeeper WHERE path = '/$SMT_RUN/_blob_manager/refcount'" "$RC0" 90)"

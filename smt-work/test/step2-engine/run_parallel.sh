@@ -9,7 +9,7 @@ ALL="step2 step3 step4 step5 step6 step7 step8 fix1 step9 step10 step11 step12 s
 NAMES="${*:-$ALL}"
 SECRETS=${SMT_TEST_CONFIG:-/tmp/smt/work/test-config-cloud}
 mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd); STAMP=$(date +%m%d%H%M%S)
-i=0
+i=${START_IDX:-0}   # 几次同时跑时错开端口
 one() {  # <组名> <序号>
     local name=$1 idx=$2 script=${1%-blobs} T=$OUT/work/$1
     rm -rf "$T"; mkdir -p "$T/cfg"

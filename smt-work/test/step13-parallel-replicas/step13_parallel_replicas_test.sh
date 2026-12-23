@@ -82,7 +82,7 @@ check "the missing part is now loaded on s2" "120000" "$(waitrows dp 120000)"
 check "no extra reference to the on-demand loaded part" "1" "$(q2 "SELECT uniqExact(refcount) = 1 FROM system.parts WHERE database = 'd' AND table = 'dp' AND active")"
 q2 "SYSTEM START VIRTUAL PARTS UPDATE d.dp"
 
-echo "== 7. SYSTEM STOP FETCHES: s2 stops loading new parts, removals still apply; START loads them"
+echo "== 7. SYSTEM STOP FETCHES does not stop SharedMergeTree (01013: impossible to stop fetches)"
 q1 "CREATE TABLE d.sf UUID '15151515-0000-4000-8000-0000000000f1' (k UInt64, v UInt64) ENGINE = SharedMergeTree PARTITION BY k >= 1000 ORDER BY k SETTINGS $NOBG"
 q2 "CREATE TABLE d.sf UUID '15151515-0000-4000-8000-0000000000f1' (k UInt64, v UInt64) ENGINE = SharedMergeTree PARTITION BY k >= 1000 ORDER BY k SETTINGS $NOBG"
 q1 "INSERT INTO d.sf $S SELECT number, 1 FROM numbers(1000)"
@@ -90,12 +90,10 @@ waitrows sf 1000 >/dev/null
 q2 "SYSTEM STOP FETCHES d.sf"
 q1 "INSERT INTO d.sf $S SELECT number, 1 FROM numbers(1000, 500)"
 check "s1 sees the new part" "1500" "$(wait_eq 9601 "SELECT count() FROM d.sf" 1500)"
-sleep 5
-check "s2 does not load the new part while fetches are stopped" "1000" "$(q2 "SELECT count() FROM d.sf")"
+check "s2 loads the new part" "1500" "$(waitrows sf 1500)"
 q1 "ALTER TABLE d.sf DROP PARTITION 0"
-check "s2 still applies the removal of the old partition" "0" "$(waitrows sf 0)"
+check "s2 applies the removal of the old partition" "500" "$(waitrows sf 500)"
 q2 "SYSTEM START FETCHES d.sf"
-check "s2 loads the new part after START FETCHES" "500" "$(waitrows sf 500)"
 
 echo "PASS=$PASS FAIL=$FAIL"
 stop_all

@@ -199,5 +199,22 @@ else
     check "DETACH done: no patch for the detached source" "0" "$(q1 "SELECT count() FROM system.parts WHERE database = 'd' AND table = 'zc' AND active AND name LIKE 'patch-%'")"
 fi
 
+echo "== 22. the files of the patch parts are published by the same multi as their records"
+mk om "$WAYA, $LWS" "(id UInt64, a UInt64)" "PARTITION BY id % 2 ORDER BY id"; ZOM=$Z
+PDOM=$(q1 "SELECT value FROM system.zookeeper WHERE path = '$ZOM' AND name = 'path_on_disk'"); PDOM=${PDOM%/}
+for i in 0 1 2 3; do q1 "INSERT INTO d.om (id, a) $S VALUES ($i, $i)"; done
+dirs() { q1 "SELECT count() FROM system.zookeeper WHERE path = '/$SMT_RUN/$PDOM' AND name LIKE 'patch-%'"; }
+q1 "SYSTEM ENABLE FAILPOINT smt_add_part_sleep_after_add_before_commit"
+q1 "UPDATE d.om SET a = a + 1 WHERE 1 $LU" > $T/om.out & UP=$!
+SEEN=0; for _ in $(seq 1 8); do sleep 0.4; [ "$(dirs)" = 0 ] || SEEN=1; kill -0 $UP 2>/dev/null || break; done
+wait $UP
+q1 "SYSTEM DISABLE FAILPOINT smt_add_part_sleep_after_add_before_commit"
+check "no patch directory before the publish, both after it" "0||2" "$SEEN|$(cat $T/om.out)|$(dirs)"
+check "both partitions updated" "4" "$(q1 "SELECT countIf(a = id + 1) FROM d.om SETTINGS apply_patch_parts = 1")"
+q1 "SYSTEM ENABLE FAILPOINT smt_commit_write_zk_fail_after_op"
+R=$(q1 "UPDATE d.om SET a = a + 1 WHERE 1 $LU")
+q1 "SYSTEM DISABLE FAILPOINT smt_commit_write_zk_fail_after_op"
+check "a lost answer of the publish is decided by the memo id" "|4" "$R|$(q1 "SELECT countIf(a = id + 2) FROM d.om SETTINGS apply_patch_parts = 1")"
+
 echo "info: LOGICAL_ERROR in logs: $(cat $T/s1/server.err.log $T/s2/server.err.log | grep -c LOGICAL_ERROR)"
 echo "PASS=$PASS FAIL=$FAIL"

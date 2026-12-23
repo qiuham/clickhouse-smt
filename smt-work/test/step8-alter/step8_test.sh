@@ -145,7 +145,7 @@ check "the other partition stays" "9" "$(q1 "SELECT sum(k) FROM d.e")"
 
 echo "== 14. ALTER ADD / MODIFY COLUMN while both replicas insert: only the structure ABORTED may be retried with the same token"
 mk c "$WAYA" "(k UInt64, v String DEFAULT 'c', n UInt32 DEFAULT 1)"; ZC=$Z
-STRUCTURE_ABORTED='The structure of the table changed during the insert; this part was not committed. You can retry this error'
+STRUCTURE_ABORTED='The structure of the table changed during the insert'
 structure_writer() {  # structure_writer <table> <port> <from> <count> <token prefix>
     local table=$1 port=$2 from=$3 count=$4 tag=$5
     local errors=$T/${tag}_other_errors aborts=$T/${tag}_aborted
@@ -172,7 +172,7 @@ q1 "ALTER TABLE d.c MODIFY COLUMN n UInt64 $A1"
 q1 "ALTER TABLE d.c RENAME COLUMN v TO v2 $A1"
 wait $W1 $W2
 check "no error other than the retried structure ABORTED" "0" "$(cat $T/step8-c-s1_other_errors $T/step8-c-s2_other_errors | grep -c .)"
-echo "info: section 14 retried structure ABORTED: $(cat $T/step8-c-s1_aborted $T/step8-c-s2_aborted | grep -c .)"
+check "no INSERT was refused because of the ALTERs" "0" "$(cat $T/step8-c-s1_aborted $T/step8-c-s2_aborted | grep -c .)"
 check "all rows and keys exactly once on both" "400|400|639800|400" "$(wait_eq 9601 "SELECT count() FROM d.c" 400 60)|$(wait_eq 9602 "SELECT count() FROM d.c" 400 60)|$(q1 "SELECT sum(k) FROM d.c")|$(q1 "SELECT count(DISTINCT k) FROM d.c")"
 check "the new structure reads" "2000|400|UInt64" "$(q1 "SELECT sum(w) FROM d.c")|$(q1 "SELECT countIf(v2 = 'c') FROM d.c")|$(q1 "SELECT type FROM system.columns WHERE database = 'd' AND table = 'c' AND name = 'n'")"
 
@@ -253,9 +253,16 @@ mk f1 "$WAYA"; fill f1
 check "mutations_sync = 1 reports the failure" "1" "$(q1 "ALTER TABLE d.f1 UPDATE v = toUInt64(v) WHERE 1 $M1" | grep -c Exception)"
 check "the failure is shown in system.mutations" "1" "$(q1 "SELECT latest_fail_reason != '' FROM system.mutations WHERE database = 'd' AND table = 'f1'")"
 
-echo "== 23. table_readonly is refused (S7)"
+echo "== 23. table_readonly: no modifications, the setting can be turned off again"
 mk tr "$WAYA"; fill tr
-check "MODIFY SETTING table_readonly refused" "1" "$(q1 "ALTER TABLE d.tr MODIFY SETTING table_readonly = 1" 2>&1 | grep -c NOT_IMPLEMENTED)"
+check "MODIFY SETTING table_readonly" "" "$(q1 "ALTER TABLE d.tr MODIFY SETTING table_readonly = 1" 2>&1)"
+TR=$(q1 "SELECT count() FROM d.tr")
+for c in "INSERT INTO d.tr (k) VALUES (1)" "OPTIMIZE TABLE d.tr FINAL" "ALTER TABLE d.tr DELETE WHERE 1" "ALTER TABLE d.tr ADD COLUMN zz UInt8" "ALTER TABLE d.tr DROP PARTITION ID '0'" "TRUNCATE TABLE d.tr"; do
+  check "refused: $c" "1" "$(q1 "$c" 2>&1 | grep -c TABLE_IS_PERMANENTLY_READ_ONLY)"
+done
+check "the data is still there" "$TR" "$(q1 "SELECT count() FROM d.tr")"
+check "MODIFY SETTING table_readonly = 0" "" "$(q1 "ALTER TABLE d.tr MODIFY SETTING table_readonly = 0" 2>&1)"
+check "writable again" "" "$(q1 "INSERT INTO d.tr (k) VALUES (1)" 2>&1)"
 
 echo "== 24. way B: ALTER with data (incomplete) then a second ALTER"
 mk m2b "$WAYB" "(k UInt64, v String, n UInt64 DEFAULT k)"; ZM2B=$Z; fill m2b

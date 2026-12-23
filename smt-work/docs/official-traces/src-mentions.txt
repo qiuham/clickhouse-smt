@@ -1,0 +1,657 @@
+programs/main.cpp:101:int mainEntryClickHouseSharedCatalogUtil(int argc, char ** argv);
+programs/main.cpp:105:int mainEntryClickHouseSharedMergeTreeGarbageCleaner(int argc, char ** argv);
+programs/main.cpp:189:    {"shared-merge-tree-garbage-cleaner", mainEntryClickHouseSharedMergeTreeGarbageCleaner},
+programs/main.cpp:191:    {"shared-catalog-util", mainEntryClickHouseSharedCatalogUtil},
+programs/server/config.xml:1796:         Note: ClickHouse Cloud https://clickhouse.com/cloud has a SharedMergeTree engine that does not require fine-tuning.
+src/Backups/BackupCoordinationReplicatedTables.cpp:5:    #include <Storages/SharedMergeTree/SharedMergeTreeMutationEntry.h>
+src/Backups/BackupEntriesCollector.cpp:33:#include <Interpreters/SharedDatabaseCatalog.h>
+src/Backups/BackupEntriesCollector.cpp:443:    if (database_name == SharedDatabaseCatalog::INTERNAL_DATABASE_TO_DROP)
+src/Backups/BackupSettings.h:90:    /// Only use in SharedMergeTree. Lightweight backup will only copy the meta and object keys of the files from parts.
+src/Backups/BackupUtils.cpp:186:    /// `ReplicatedMergeTree` table in a mode that refuses them, a `SharedMergeTree` table sees only the parts in Keeper,
+src/Backups/IRestoreCoordination.h:55:    virtual bool acquireCreatingSharedDatabase(const String & database_name) = 0;
+src/Backups/RestoreCoordinationLocal.cpp:25:bool RestoreCoordinationLocal::acquireCreatingSharedDatabase(const String & database_name)
+src/Backups/RestoreCoordinationLocal.h:35:    bool acquireCreatingSharedDatabase(const String & database_name) override;
+src/Backups/RestoreCoordinationOnCluster.cpp:139:bool RestoreCoordinationOnCluster::acquireCreatingSharedDatabase(const String & database_name)
+src/Backups/RestoreCoordinationOnCluster.h:47:    bool acquireCreatingSharedDatabase(const String & database_name) override;
+src/Backups/RestorerFromBackup.cpp:50:#include <Interpreters/SharedDatabaseCatalog.h>
+src/Backups/RestorerFromBackup.cpp:62:    extern const SettingsBool restore_replicated_merge_tree_to_shared_merge_tree;
+src/Backups/RestorerFromBackup.cpp:577:        bool shared_catalog  = SharedDatabaseCatalog::initialized();
+src/Backups/RestorerFromBackup.cpp:612:        if (shared_catalog && SharedDatabaseCatalog::instance().shouldRestoreDatabase(create_database_query))
+src/Backups/RestorerFromBackup.cpp:614:            SharedDatabaseCatalog::instance().createDatabaseRestoredFromBackup(
+src/Backups/RestorerFromBackup.cpp:881:        if (context->getSettingsRef()[Setting::restore_replicated_merge_tree_to_shared_merge_tree])
+src/Backups/RestorerFromBackup.cpp:883:            LOG_INFO(log, "`restore_replicated_merge_tree_to_shared_merge_tree` enabled, will try to replace Replicated engine with Shared");
+src/Backups/RestorerFromBackup.cpp:984:            !context->getSettingsRef()[Setting::restore_replicated_merge_tree_to_shared_merge_tree])
+src/Client/BuzzHouse/Generator/FuzzConfig.cpp:439:        {"set_smt_disk", [&](const JSONObjectType & value) { set_smt_disk = value.getBool(); }},
+src/Client/BuzzHouse/Generator/FuzzConfig.cpp:1360:                "'SharedCatalogDropDetachLocalTablesErrors')"
+src/Client/BuzzHouse/Generator/FuzzConfig.cpp:1382:               "shared catalog replica(s) needing recovery",
+src/Client/BuzzHouse/Generator/FuzzConfig.cpp:1383:               "shared catalog drop/detach error(s)",
+src/Client/BuzzHouse/Generator/FuzzConfig.h:361:    bool set_smt_disk = true;
+src/Client/BuzzHouse/Generator/SQLCatalog.cpp:41:bool SQLDatabase::isSharedDatabase() const
+src/Client/BuzzHouse/Generator/SQLCatalog.cpp:61:bool SQLDatabase::isReplicatedOrSharedDatabase() const
+src/Client/BuzzHouse/Generator/SQLCatalog.cpp:63:    return isReplicatedDatabase() || isSharedDatabase();
+src/Client/BuzzHouse/Generator/SQLCatalog.cpp:192:bool SQLBase::isSharedMergeTree(const bool as_alias) const
+src/Client/BuzzHouse/Generator/SQLCatalog.cpp:204:bool SQLBase::isReplicatedOrSharedMergeTree(const bool as_alias) const
+src/Client/BuzzHouse/Generator/SQLCatalog.cpp:206:    return isReplicatedMergeTree(as_alias) || isSharedMergeTree(as_alias);
+src/Client/BuzzHouse/Generator/SQLCatalog.h:181:    bool isSharedDatabase() const;
+src/Client/BuzzHouse/Generator/SQLCatalog.h:189:    bool isReplicatedOrSharedDatabase() const;
+src/Client/BuzzHouse/Generator/SQLCatalog.h:296:    bool isSharedMergeTree(bool as_alias = false) const;
+src/Client/BuzzHouse/Generator/SQLCatalog.h:300:    bool isReplicatedOrSharedMergeTree(bool as_alias = false) const;
+src/Client/BuzzHouse/Generator/SQLTable.cpp:1054:        if (te->has_engine() && b.isReplicatedOrSharedMergeTree() && rg.nextSmallNumber() < 8)
+src/Client/BuzzHouse/Generator/SQLTable.cpp:1121:    /// Don't use on CLUSTER with ReplicatedMergeTrees or SharedMergeTrees
+src/Client/BuzzHouse/Generator/SQLTable.cpp:1122:    if (!fc.clusters.empty() && !b.isShared() && (!b.db || !b.db->isSharedDatabase()) && (b.db || !supports_cloud_features)
+src/Client/BuzzHouse/Generator/SQLTable.cpp:1589:        const bool smt_disk = (b.isShared() && fc.set_smt_disk);
+src/Client/BuzzHouse/Generator/SQLTable.cpp:1593:        if ((b.isMergeTreeFamily() || b.isLogFamily() || smt_disk) && (smt_disk || rg.nextSmallNumber() < 3)
+src/Client/BuzzHouse/Generator/SQLTable.cpp:2703:    if (!next.isShared() && (!next.db || !next.db->isSharedDatabase()) && (next.db || !supports_cloud_features) && rg.nextSmallNumber() < 2)
+src/Client/BuzzHouse/Generator/SQLTable.cpp:3028:    if (!next.isShared() && (!next.db || !next.db->isSharedDatabase()) && (next.db || !supports_cloud_features) && rg.nextSmallNumber() < 2)
+src/Client/BuzzHouse/Generator/SQLTable.cpp:3381:    if (!next.isSharedDatabase() && rg.nextSmallNumber() < 2)
+src/Client/BuzzHouse/Generator/SQLTable.cpp:3385:    if (!next.isSharedDatabase() && !fc.clusters.empty() && rg.nextSmallNumber() < 4)
+src/Client/BuzzHouse/Generator/SQLTable.cpp:3411:    if (!next.isReplicatedOrSharedDatabase() && !next.isDataLakeCatalogDatabase() && rg.nextSmallNumber() < 4)
+src/Client/BuzzHouse/Generator/SessionSettings.cpp:868:    {"distributed_index_analysis_for_non_shared_merge_tree", trueOrFalseSetting},
+src/Client/BuzzHouse/Generator/SessionSettings.cpp:1620:    {"restore_replicated_merge_tree_to_shared_merge_tree", trueOrFalseSettingNoOracle},
+src/Client/BuzzHouse/Generator/SessionSettings.cpp:1680:    {"shared_merge_tree_sequential_consistency_initial_parts_update_backoff_ms",
+src/Client/BuzzHouse/Generator/SessionSettings.cpp:1683:    {"shared_merge_tree_sequential_consistency_max_parts_update_backoff_ms",
+src/Client/BuzzHouse/Generator/SessionSettings.cpp:1688:    {"shared_merge_tree_sequential_consistency_parts_update_max_retries",
+src/Client/BuzzHouse/Generator/SessionSettings.cpp:1691:    {"shared_merge_tree_sync_parts_on_partition_operations", trueOrFalseSettingNoOracle},
+src/Client/BuzzHouse/Generator/StatementGenerator.cpp:720:    if (!next.isShared() && (!next.db || !next.db->isSharedDatabase()) && (next.db || !supports_cloud_features) && rg.nextSmallNumber() < 2)
+src/Client/BuzzHouse/Generator/StatementGenerator.h:908:        const bool has_table_uuid = t.db ? (!t.db->isOrdinaryDatabase() && !t.db->isSharedDatabase()) : !cloud;
+src/Client/BuzzHouse/Generator/TableSettings.cpp:574:    {"shared_merge_tree_activate_coordinated_merges_tasks", trueOrFalseSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:575:    {"shared_merge_tree_create_per_replica_metadata_nodes", trueOrFalseSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:576:    {"shared_merge_tree_disable_merges_and_mutations_assignment", trueOrFalseSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:577:    {"shared_merge_tree_empty_partition_lifetime", highRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:578:    {"shared_merge_tree_enable_automatic_empty_partitions_cleanup", trueOrFalseSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:579:    {"shared_merge_tree_enable_coordinated_merges", trueOrFalseSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:580:    {"shared_merge_tree_enable_keeper_parts_extra_data", trueOrFalseSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:581:    {"shared_merge_tree_enable_outdated_parts_check", trueOrFalseSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:582:    {"shared_merge_tree_idle_parts_update_seconds", highRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:583:    {"shared_merge_tree_inactive_replica_cutoff_seconds", highRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:584:    {"shared_merge_tree_initial_parts_update_backoff_ms", highRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:585:    {"shared_merge_tree_interserver_http_connection_timeout_ms", highRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:586:    {"shared_merge_tree_interserver_http_timeout_ms", highRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:587:    {"shared_merge_tree_leader_update_period_random_add_seconds", highRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:588:    {"shared_merge_tree_leader_update_period_seconds", highRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:589:    {"shared_merge_tree_max_outdated_parts_to_process_at_once", highRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:590:    {"shared_merge_tree_max_parts_update_backoff_ms", highRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:591:    {"shared_merge_tree_max_parts_update_leaders_in_total", highRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:592:    {"shared_merge_tree_max_parts_update_leaders_per_az", highRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:593:    {"shared_merge_tree_max_replicas_for_parts_deletion", highRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:594:    {"shared_merge_tree_max_replicas_to_merge_parts_for_each_parts_range", highRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:595:    {"shared_merge_tree_max_suspicious_broken_parts", rowsRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:596:    {"shared_merge_tree_max_suspicious_broken_parts_bytes", bytesRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:597:    {"shared_merge_tree_memo_ids_remove_timeout_seconds", highRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:598:    {"shared_merge_tree_merge_coordinator_distribution_algorithm",
+src/Client/BuzzHouse/Generator/TableSettings.cpp:603:    {"shared_merge_tree_merge_coordinator_election_check_period_ms", highRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:604:    {"shared_merge_tree_merge_coordinator_factor", highRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:605:    {"shared_merge_tree_merge_coordinator_fetch_fresh_metadata_period_ms", highRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:606:    {"shared_merge_tree_merge_coordinator_max_merge_request_size", highRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:607:    {"shared_merge_tree_merge_coordinator_max_period_ms", highRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:608:    {"shared_merge_tree_merge_coordinator_merges_prepare_count", highRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:609:    {"shared_merge_tree_merge_coordinator_min_period_ms", highRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:610:    {"shared_merge_tree_merge_worker_fast_timeout_ms", highRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:611:    {"shared_merge_tree_merge_worker_regular_timeout_ms", highRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:612:    {"shared_merge_tree_outdated_parts_group_size", rowsRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:613:    {"shared_merge_tree_partitions_hint_ratio_to_reload_merge_pred_for_mutations", probRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:614:    {"shared_merge_tree_parts_load_batch_size",
+src/Client/BuzzHouse/Generator/TableSettings.cpp:619:    {"shared_merge_tree_postpone_next_merge_for_locally_merged_parts_ms", highRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:620:    {"shared_merge_tree_postpone_next_merge_for_locally_merged_parts_rows_threshold", rowsRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:621:    {"shared_merge_tree_range_for_merge_window_size", highRangeNonZeroSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:622:    {"shared_merge_tree_read_virtual_parts_from_leader", trueOrFalseSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:623:    {"shared_merge_tree_replica_set_max_lifetime_seconds",
+src/Client/BuzzHouse/Generator/TableSettings.cpp:628:    {"shared_merge_tree_try_fetch_part_in_memory_data_from_replicas", trueOrFalseSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:629:    {"shared_merge_tree_try_fetch_part_in_memory_data_from_replicas_on_startup", trueOrFalseSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:630:    {"shared_merge_tree_update_replica_flags_delay_ms", highRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:631:    {"shared_merge_tree_use_metadata_hints_cache", trueOrFalseSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:632:    {"shared_merge_tree_use_outdated_parts_compact_format", trueOrFalseSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:633:    {"shared_merge_tree_use_too_many_parts_count_from_virtual_parts", trueOrFalseSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:634:    {"shared_merge_tree_use_zookeeper_connection_pool", trueOrFalseSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:635:    {"shared_merge_tree_virtual_parts_discovery_batch", rowsRangeSetting},
+src/Client/BuzzHouse/Generator/TableSettings.cpp:636:    {"shared_merge_tree_virtual_parts_partition_atomic_discovery", trueOrFalseSetting},
+src/Common/AggregatedMetrics.cpp:13:    extern const Metric SharedMergeTreeMaxActiveReplicas;
+src/Common/AggregatedMetrics.cpp:14:    extern const Metric SharedMergeTreeMaxInactiveReplicas;
+src/Common/AggregatedMetrics.cpp:15:    extern const Metric SharedMergeTreeMaxReplicas;
+src/Common/AggregatedMetrics.cpp:16:    extern const Metric SharedMergeTreeMinActiveReplicas;
+src/Common/AggregatedMetrics.cpp:17:    extern const Metric SharedMergeTreeMinInactiveReplicas;
+src/Common/AggregatedMetrics.cpp:18:    extern const Metric SharedMergeTreeMinReplicas;
+src/Common/AggregatedMetrics.cpp:154:        quantiles.emplace(CurrentMetrics::SharedMergeTreeMaxActiveReplicas, 1);
+src/Common/AggregatedMetrics.cpp:155:        quantiles.emplace(CurrentMetrics::SharedMergeTreeMaxInactiveReplicas, 1);
+src/Common/AggregatedMetrics.cpp:156:        quantiles.emplace(CurrentMetrics::SharedMergeTreeMaxReplicas, 1);
+src/Common/AggregatedMetrics.cpp:157:        quantiles.emplace(CurrentMetrics::SharedMergeTreeMinActiveReplicas, 0);
+src/Common/AggregatedMetrics.cpp:158:        quantiles.emplace(CurrentMetrics::SharedMergeTreeMinInactiveReplicas, 0);
+src/Common/AggregatedMetrics.cpp:159:        quantiles.emplace(CurrentMetrics::SharedMergeTreeMinReplicas, 0);
+src/Common/AggregatedMetrics.cpp:161:        buckets.emplace(std::piecewise_construct, std::forward_as_tuple(CurrentMetrics::SharedMergeTreeMaxActiveReplicas), std::forward_as_tuple(0, 500, 501));
+src/Common/AggregatedMetrics.cpp:162:        buckets.emplace(std::piecewise_construct, std::forward_as_tuple(CurrentMetrics::SharedMergeTreeMaxInactiveReplicas), std::forward_as_tuple(0, 500, 501));
+src/Common/AggregatedMetrics.cpp:163:        buckets.emplace(std::piecewise_construct, std::forward_as_tuple(CurrentMetrics::SharedMergeTreeMaxReplicas), std::forward_as_tuple(0, 500, 501));
+src/Common/AggregatedMetrics.cpp:164:        buckets.emplace(std::piecewise_construct, std::forward_as_tuple(CurrentMetrics::SharedMergeTreeMinActiveReplicas), std::forward_as_tuple(0, 500, 501));
+src/Common/AggregatedMetrics.cpp:165:        buckets.emplace(std::piecewise_construct, std::forward_as_tuple(CurrentMetrics::SharedMergeTreeMinInactiveReplicas), std::forward_as_tuple(0, 500, 501));
+src/Common/AggregatedMetrics.cpp:166:        buckets.emplace(std::piecewise_construct, std::forward_as_tuple(CurrentMetrics::SharedMergeTreeMinReplicas), std::forward_as_tuple(0, 500, 501));
+src/Common/AggregatedMetrics.cpp:168:        updates.emplace(CurrentMetrics::SharedMergeTreeMaxActiveReplicas, false);
+src/Common/AggregatedMetrics.cpp:169:        updates.emplace(CurrentMetrics::SharedMergeTreeMaxInactiveReplicas, false);
+src/Common/AggregatedMetrics.cpp:170:        updates.emplace(CurrentMetrics::SharedMergeTreeMaxReplicas, false);
+src/Common/AggregatedMetrics.cpp:171:        updates.emplace(CurrentMetrics::SharedMergeTreeMinActiveReplicas, false);
+src/Common/AggregatedMetrics.cpp:172:        updates.emplace(CurrentMetrics::SharedMergeTreeMinInactiveReplicas, false);
+src/Common/AggregatedMetrics.cpp:173:        updates.emplace(CurrentMetrics::SharedMergeTreeMinReplicas, false);
+src/Common/AsynchronousMetrics.cpp:817:           "stalls, branch mispredictions, running another SMT core)."};
+src/Common/AsynchronousMetrics.cpp:830:           "stalls, branch mispredictions, running another SMT core)."
+src/Common/AsynchronousMetrics.cpp:850:           "stalls, branch mispredictions, running another SMT core)."
+src/Common/CurrentMetrics.cpp:460:    M(SharedMergeTreeThreads, "Number of threads in the thread pools in internals of SharedMergeTree") \
+src/Common/CurrentMetrics.cpp:461:    M(SharedMergeTreeThreadsActive, "Number of threads in the thread pools in internals of SharedMergeTree running a task") \
+src/Common/CurrentMetrics.cpp:462:    M(SharedMergeTreeThreadsScheduled, "Number of queued or active threads in the thread pools in internals of SharedMergeTree") \
+src/Common/CurrentMetrics.cpp:463:    M(SharedMergeTreeBlobRefCounterNodes, "Number of blob reference-count nodes (one per data blob shared by 2+ blob-list parts) in the cluster-shared `_blob_manager/refcount` Keeper subtrees, measured periodically by the blob-manager stats task and summed over the server's Keeper-metadata disks.") \
+src/Common/CurrentMetrics.cpp:464:    M(SharedMergeTreeFetch, "Number of fetches in progress") \
+src/Common/CurrentMetrics.cpp:465:    M(SharedMergeTreeAssignedCurrentParts, "Number of parts locked by merge or mutation") \
+src/Common/CurrentMetrics.cpp:466:    M(SharedMergeTreeOutdatedPartsInKeeper, "How many outdated part records stored in keeper") \
+src/Common/CurrentMetrics.cpp:467:    M(SharedMergeTreeCondemnedPartsInKeeper, "How many condemned part records stored in keeper") \
+src/Common/CurrentMetrics.cpp:468:    M(SharedMergeTreeBrokenCondemnedPartsInKeeper, "How many broken condemned part records stored in keeper") \
+src/Common/CurrentMetrics.cpp:469:    M(SharedMergeTreeMaxActiveReplicas, "The maximum number of active replicas registered in Keeper") \
+src/Common/CurrentMetrics.cpp:470:    M(SharedMergeTreeMaxInactiveReplicas, "The maximum number of inactive replicas registered in Keeper") \
+src/Common/CurrentMetrics.cpp:471:    M(SharedMergeTreeMaxReplicas, "The maximum number of replicas registered in Keeper across all tables. Note it might not be a sum of SharedMergeTreeMaxActiveReplicas and SharedMergeTreeMaxInactiveReplicas") \
+src/Common/CurrentMetrics.cpp:472:    M(SharedMergeTreeMinActiveReplicas, "The minimum number of active replicas registered in Keeper") \
+src/Common/CurrentMetrics.cpp:473:    M(SharedMergeTreeMinInactiveReplicas, "The minimum number of inactive replicas registered in Keeper") \
+src/Common/CurrentMetrics.cpp:474:    M(SharedMergeTreeMinReplicas, "The minimum number of replicas registered in Keeper across all tables. Note it might not be a sum of SharedMergeTreeMinActiveReplicas and SharedMergeTreeMinInactiveReplicas") \
+src/Common/CurrentMetrics.cpp:475:    M(SharedMergeTreeMinPartitions, "The minimum number of partitions registered in Keeper across all SharedMergeTree tables") \
+src/Common/CurrentMetrics.cpp:476:    M(SharedMergeTreeMaxPartitions, "The maximum number of partitions registered in Keeper across all SharedMergeTree tables") \
+src/Common/CurrentMetrics.cpp:535:    M(SharedCatalogStateApplicationThreads, "Number of threads in the threadpool for state application in Shared Catalog.") \
+src/Common/CurrentMetrics.cpp:536:    M(SharedCatalogStateApplicationThreadsActive, "Number of active threads in the threadpool for state application in Shared Catalog.") \
+src/Common/CurrentMetrics.cpp:537:    M(SharedCatalogStateApplicationThreadsScheduled, "Number of queued or active jobs in the threadpool for state application in Shared Catalog.") \
+src/Common/CurrentMetrics.cpp:539:    M(SharedCatalogDropLocalThreads, "Number of threads in the threadpool for drop of local tables in Shared Catalog.") \
+src/Common/CurrentMetrics.cpp:540:    M(SharedCatalogDropLocalThreadsActive, "Number of active threads in the threadpool for drop of local tables in Shared Catalog.") \
+src/Common/CurrentMetrics.cpp:541:    M(SharedCatalogDropLocalThreadsScheduled, "Number of queued or active jobs in the threadpool for drop of local tables in Shared Catalog.") \
+src/Common/CurrentMetrics.cpp:543:    M(SharedCatalogDropZooKeeperThreads, "Number of threads in the threadpool for drop of object in ZooKeeper in Shared Catalog.") \
+src/Common/CurrentMetrics.cpp:544:    M(SharedCatalogDropZooKeeperThreadsActive, "Number of active threads in the threadpool for drop of object in ZooKeeper in Shared Catalog.") \
+src/Common/CurrentMetrics.cpp:545:    M(SharedCatalogDropZooKeeperThreadsScheduled, "Number of queued or active jobs in the threadpool for drop of object in ZooKeeper in Shared Catalog.") \
+src/Common/CurrentMetrics.cpp:551:    M(SharedDatabaseCatalogTablesInLocalDropDetachQueue, "Number of tables in the queue for local drop or detach in Shared Catalog.") \
+src/Common/CurrentMetrics.cpp:553:    M(SharedCatalogDropDetachLocalTablesErrors, "Number of errors that occurred when attempting to drop or detach local tables in Shared Catalog.") \
+src/Common/CurrentMetrics.cpp:555:    M(SharedCatalogNumberOfObjectsInState, "Number of objects in the current state of Shared Catalog.") \
+src/Common/FailPoint.cpp:42:    REGULAR(smt_dedup_conflict_part_name_missing) \
+src/Common/FailPoint.cpp:53:    ONCE(smt_commit_merge_mutate_zk_fail_after_op) \
+src/Common/FailPoint.cpp:54:    ONCE(smt_commit_merge_mutate_zk_fail_before_op) \
+src/Common/FailPoint.cpp:55:    ONCE(smt_commit_write_zk_fail_after_op) \
+src/Common/FailPoint.cpp:56:    ONCE(smt_commit_write_zk_fail_before_op) \
+src/Common/FailPoint.cpp:57:    ONCE(smt_restore_attach_retry) \
+src/Common/FailPoint.cpp:58:    PAUSEABLE_ONCE(smt_commit_tweaks_gate_open) \
+src/Common/FailPoint.cpp:59:    PAUSEABLE_ONCE(smt_commit_tweaks_gate_close) \
+src/Common/FailPoint.cpp:60:    PAUSEABLE_ONCE(smt_get_status_pause_before_keeper_read) \
+src/Common/FailPoint.cpp:61:    ONCE(smt_commit_merge_change_version_before_op) \
+src/Common/FailPoint.cpp:62:    ONCE(smt_merge_mutate_intention_freeze_in_destructor) \
+src/Common/FailPoint.cpp:63:    ONCE(smt_detach_part_replica_set_change_before_commit) \
+src/Common/FailPoint.cpp:64:    ONCE(smt_add_part_sleep_after_add_before_commit) \
+src/Common/FailPoint.cpp:65:    ONCE(smt_sleep_in_constructor) \
+src/Common/FailPoint.cpp:67:    ONCE(smt_insert_retry_timeout) \
+src/Common/FailPoint.cpp:68:    ONCE(smt_insert_fake_hardware_error) \
+src/Common/FailPoint.cpp:69:    ONCE(smt_sleep_after_hardware_in_insert) \
+src/Common/FailPoint.cpp:70:    ONCE(smt_throw_keeper_exception_after_successful_insert) \
+src/Common/FailPoint.cpp:71:    REGULAR(smt_backup_keeper_session_expired_always) \
+src/Common/FailPoint.cpp:72:    ONCE(smt_lightweight_snapshot_fail) \
+src/Common/FailPoint.cpp:73:    ONCE(smt_lightweight_snapshot_table_path_session_expired) \
+src/Common/FailPoint.cpp:74:    ONCE(smt_lightweight_update_sleep_after_block_allocation) \
+src/Common/FailPoint.cpp:75:    ONCE(smt_merge_task_sleep_in_prepare) \
+src/Common/FailPoint.cpp:129:    REGULAR(smt_dont_merge_first_part) \
+src/Common/FailPoint.cpp:130:    REGULAR(smt_mutate_only_second_part) \
+src/Common/FailPoint.cpp:131:    REGULAR(smt_sleep_in_schedule_data_processing_job) \
+src/Common/FailPoint.cpp:132:    REGULAR(smt_simulate_part_removed_during_load) \
+src/Common/FailPoint.cpp:144:    ONCE(system_log_pipeline_fail_after_smt_restore) \
+src/Common/FailPoint.cpp:148:    REGULAR(smt_outdated_parts_exception_response) \
+src/Common/FailPoint.cpp:155:    PAUSEABLE_ONCE(smt_wait_next_mutation) \
+src/Common/FailPoint.cpp:156:    PAUSEABLE_ONCE(smt_select_sequential_consistency_before_keeper_fence) \
+src/Common/FailPoint.cpp:157:    PAUSEABLE_ONCE(smt_select_sequential_consistency_after_keeper_get) \
+src/Common/FailPoint.cpp:228:    PAUSEABLE_ONCE(storage_shared_merge_tree_mutate_pause_before_wait) \
+src/Common/FailPoint.cpp:244:    ONCE(smt_commit_exception_before_op) \
+src/Common/FailPoint.cpp:302:    PAUSEABLE(smt_mutate_task_pause_in_prepare) \
+src/Common/FailPoint.cpp:303:    PAUSEABLE(smt_merge_selecting_task_pause_when_scheduled) \
+src/Common/FailPoint.cpp:304:    REGULAR(smt_merge_selecting_task_reach_memory_limit) \
+src/Common/FailPoint.cpp:305:    REGULAR(smt_merge_selecting_task_max_part_size) \
+src/Common/FailPoint.cpp:319:    REGULAR(smt_part_update_duplicated_part) \
+src/Common/FailPoint.cpp:343:    PAUSEABLE_ONCE(smt_clone_partition_pause_before_commit) \
+src/Common/FailPoint.cpp:344:    PAUSEABLE_ONCE(smt_check_part_pause_after_check_data) \
+src/Common/FailPoint.cpp:345:    PAUSEABLE_ONCE(smt_check_part_pause_in_check_data) \
+src/Common/FailPoint.cpp:379:    REGULAR(smt_force_takeover_predicate_true) \
+src/Common/FailPoint.cpp:380:    REGULAR(smt_takeover_fake_hardware_error_after_set) \
+src/Common/ProfileEvents.cpp:1048:    M(SharedMergeTreeMetadataCacheHintLoadedFromCache, "Number of times metadata cache hint was found without going to Keeper", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1362:    M(SharedMergeTreeVirtualPartsUpdates, "Virtual parts update count", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1363:    M(SharedMergeTreeVirtualPartsUpdatesByLeader, "Virtual parts updates by leader", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1364:    M(SharedMergeTreeVirtualPartsUpdateMicroseconds, "Virtual parts update microseconds", ValueType::Microseconds) \
+src/Common/ProfileEvents.cpp:1365:    M(SharedMergeTreeVirtualPartsUpdatesFromZooKeeper, "Virtual parts updates count from ZooKeeper", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1366:    M(SharedMergeTreeVirtualPartsUpdatesFromZooKeeperMicroseconds, "Virtual parts updates from ZooKeeper microseconds", ValueType::Microseconds) \
+src/Common/ProfileEvents.cpp:1367:    M(SharedMergeTreeVirtualPartsUpdatesFromZooKeeperPartitionsFromCache, "Number of partitions skipped during virtual parts discovery because their stat was up to date in the discovery cache", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1368:    M(SharedMergeTreeVirtualPartsUpdatesFromZooKeeperPartitions, "Number of partitions discovered from ZooKeeper during virtual parts discovery because their stat was not present or stale in the discovery cache", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1369:    M(SharedMergeTreeVirtualPartsUpdatesFromZooKeeperFullyCached, "Number of virtual parts discoveries where all partitions were used from the discovery cache and nothing was fetched from ZooKeeper", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1370:    M(SharedMergeTreeVirtualPartsUpdatesPeerNotFound, "Virtual updates from peer failed because no one found", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1371:    M(SharedMergeTreeVirtualPartsUpdatesFromPeer, "Virtual parts updates count from peer", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1372:    M(SharedMergeTreeVirtualPartsUpdatesFromPeerMicroseconds, "Virtual parts updates from peer microseconds", ValueType::Microseconds) \
+src/Common/ProfileEvents.cpp:1373:    M(SharedMergeTreeVirtualPartsUpdatesForMergesOrStatus, "Virtual parts updates from non-default background job", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1374:    M(SharedMergeTreeVirtualPartsUpdatesLeaderFailedElection, "Virtual parts updates leader election failed", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1375:    M(SharedMergeTreeVirtualPartsUpdatesLeaderSuccessfulElection, "Virtual parts updates leader election successful", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1376:    M(SharedMergeTreeMergeMutationAssignmentAttempt, "How many times we tried to assign merge or mutation", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1377:    M(SharedMergeTreeMergeMutationAssignmentFailedWithNothingToDo, "How many times we tried to assign merge or mutation and failed because nothing to merge", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1378:    M(SharedMergeTreeMergeMutationAssignmentFailedWithConflict, "How many times we tried to assign merge or mutation and failed because of conflict in Keeper", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1379:    M(SharedMergeTreeMergeMutationAssignmentSuccessful, "How many times we tried to assign merge or mutation", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1380:    M(SharedMergeTreeMergePartsMovedToOudated, "How many parts moved to outdated directory", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1381:    M(SharedMergeTreeMergePartsMovedToCondemned, "How many parts moved to condemned directory", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1382:    M(SharedMergeTreeOutdatedPartsConfirmationRequest, "How many ZooKeeper requests were used to config outdated parts", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1383:    M(SharedMergeTreeOutdatedPartsConfirmationInvocations, "How many invocations were made to confirm outdated parts", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1384:    M(SharedMergeTreeOutdatedPartsHTTPRequest, "How many HTTP requests were send to confirm outdated parts", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1385:    M(SharedMergeTreeOutdatedPartsHTTPResponse, "How many HTTP responses were send to confirm outdated parts", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1386:    M(SharedMergeTreeCondemnedPartsKillRequest, "How many ZooKeeper requests were used to remove condemned parts", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1387:    M(SharedMergeTreeCondemnedPartsLockConflict, "How many times we failed to acquire lock because of conflict", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1388:    M(SharedMergeTreeCondemnedPartsRemoved, "How many condemned parts were removed", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1389:    M(SharedMergeTreePartsKillerRuns, "How many times parts killer has been running", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1390:    M(SharedMergeTreePartsKillerMicroseconds, "How much time does parts killer main thread takes", ValueType::Microseconds) \
+src/Common/ProfileEvents.cpp:1391:    M(SharedMergeTreePartsKillerParts, "How many parts has been scheduled by the killer", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1392:    M(SharedMergeTreePartsKillerPartsMicroseconds, "How many time does it take to remove parts (executed from multiple threads)", ValueType::Microseconds) \
+src/Common/ProfileEvents.cpp:1393:    M(SharedMergeTreeBlobsListPartsWritten, "How many SharedMergeTree blob-list parts were written (one consolidated blobs.list node each)", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1394:    M(SharedMergeTreeBlobsListBlobsWritten, "How many data blobs were recorded across SharedMergeTree blobs.list maps", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1395:    M(SharedMergeTreeBlobsListInlineFilesWritten, "How many small files were stored inline in SharedMergeTree blobs.list maps instead of separate blobs", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1396:    M(SharedMergeTreeMergeSelectingTaskMicroseconds, "Merge selecting task microseconds for SMT", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1397:    M(SharedMergeTreeReplicaSetUpdateTaskRuns, "Number of times updateReplicaSetTask has run", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1398:    M(SharedMergeTreeOptimizeAsync, "Asynchronous OPTIMIZE queries executed", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1399:    M(SharedMergeTreeOptimizeSync, "Synchronous OPTIMIZE queries executed", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1400:    M(SharedMergeTreePartitionOperationRetries, "How many times a partition-level operation (DROP/MOVE/REPLACE/CLONE/TRUNCATE PARTITION) had to retry the Keeper multi-write because of a concurrent change", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1401:    M(SharedMergeTreeScheduleDataProcessingJob, "How many times scheduleDataProcessingJob called/", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1402:    M(SharedMergeTreeScheduleDataProcessingJobNothingToScheduled, "How many times scheduleDataProcessingJob called but nothing to do", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1403:    M(SharedMergeTreeScheduleDataProcessingJobMicroseconds, "scheduleDataProcessingJob execute time", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1404:    M(SharedMergeTreeHandleBlockingParts, "How many blocking parts to handle in scheduleDataProcessingJob", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1405:    M(SharedMergeTreeHandleBlockingPartsMicroseconds, "Time of handling blocking parts in scheduleDataProcessingJob ", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1406:    M(SharedMergeTreeHandleFetchPartsMicroseconds, "Time of handling fetched parts in scheduleDataProcessingJob", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1407:    M(SharedMergeTreeHandleOutdatedParts, "How many outdated parts to handle in scheduleDataProcessingJob", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1408:    M(SharedMergeTreeHandleOutdatedPartsMicroseconds, "Time of handling outdated parts in scheduleDataProcessingJob", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1409:    M(SharedMergeTreeSelectPartsForRendezvousFetchMicroseconds, "Time of selectPartsForRendezvousFetch", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1410:    M(SharedMergeTreeSelectPartsForRendezvousFetchParts, "Number of parts selected by selectPartsForRendezvousFetch", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1411:    M(SharedMergeTreeSelectPartsForCoordinatedFetchMicroseconds, "Time of selectPartsForCoordinatedFetch", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1412:    M(SharedMergeTreeSelectPartsForCoordinatedFetchParts, "Number of parts selected by selectPartsForCoordinatedFetch", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1413:    M(SharedMergeTreeSelectPartsForFullFetchMicroseconds, "Time of selectPartsForFullFetch", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1414:    M(SharedMergeTreeSelectPartsForFullFetchParts, "Number of parts selected by selectPartsForFullFetch", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1415:    M(SharedMergeTreeFetchDeduplicated, "Number of part fetches deduplicated because the part was already being fetched or produced by another thread", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1416:    M(SharedMergeTreeTryUpdateDiskMetadataCacheForPartMicroseconds, "Time of tryUpdateDiskMetadataCacheForPart in scheduleDataProcessingJob", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1417:    M(SharedMergeTreeLoadChecksumAndIndexesMicroseconds, "Time of loadColumnsChecksumsIndexes only for SharedMergeTree", ValueType::Number)                                                                                                                                                                                                             \
+src/Common/ProfileEvents.cpp:1419:    M(SharedMergeTreeBlobRefCounterSharedBlobs, "How many data blobs were path-shared between SharedMergeTree blob-list parts (reference-count increments appended to commit multis)", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1420:    M(SharedMergeTreeSnapshotPartsCleanRequest, "How many times SnapshotCleanerThread decides to clean a part", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1421:    M(SharedMergeTreeSnapshotPartsCleanerParts, "How long time SnapshotCleanerThread tries to clean a part", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1422:    M(SharedMergeTreeSnapshotPartsRemoved, "How many times SnapshotCleanerThread successfully clean a part", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1423:    M(SharedMergeTreeSnapshotPartsCleanerRuns, "How many times SnapshotCleanerThread runs", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1424:    M(SharedMergeTreeSnapshotPartsCleanerMicroseconds, "How long time SnapshotCleanerThread has run", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1425:    M(SharedMergeTreeSnapshotPartsCleanerPartsMicroseconds, "How long time SnapshotCleanerThread takes to clean parts", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1426:    M(SharedMergeTreeSnapshotDeadLocksReclaimed, "How many Keeper nodes or subtrees of no longer live lightweight snapshots were reclaimed", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1428:    M(SharedMergeTreeDataPartsFetchAttempt, "How many times we tried to fetch data parts", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1429:    M(SharedMergeTreeDataPartsFetchFromPeer, "How many times we fetch data parts from peer", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1430:    M(SharedMergeTreeDataPartsFetchFromPeerMicroseconds, "Data parts fetch from peer microseconds", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1431:    M(SharedMergeTreeDataPartsFetchFromS3, "How many times we fetch data parts from S3", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1432:    M(SharedMergeTreeReplicaSetUpdatesFromZooKeeper, "How many times we have update replica set from ZooKeeper", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1433:    M(SharedMergeTreeReplicaSetUpdatesFromZooKeeperRequests, "How many total ZooKeeper requests we made to update replica set", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1434:    M(SharedMergeTreeReplicaSetUpdatesFromZooKeeperMicroseconds, "How much time we spend to update replica set", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1574:    M(SharedDatabaseCatalogFailedToApplyState, "Number of failures to apply new state in SharedDatabaseCatalog", ValueType::Number) \
+src/Common/ProfileEvents.cpp:1575:    M(SharedDatabaseCatalogStateApplicationMicroseconds, "Total time spend on application of new state in SharedDatabaseCatalog", ValueType::Microseconds) \
+src/Common/ProfileEvents.cpp:1576:    M(SharedCatalogStateFetchFullFallback, "Number of times the incremental fetch of the Shared Catalog state failed too many times in a row and a full state fetch was performed instead", ValueType::Number) \
+src/Common/ZooKeeper/ZooKeeperRetries.h:300:    /// This is used in SharedMergeTree
+src/Common/benchmarks/profile_events.cpp:272:    /// half of the logical CPUs (assuming 2-way SMT with siblings in the upper half; on
+src/Common/benchmarks/profile_events.cpp:274:    /// then includes SMT sharing), leaving every used core's sibling idle so the victim is
+src/Common/getNumberOfCPUCoresToUse.cpp:148:/// Returns number of physical cores, unlike std::thread::hardware_concurrency() which returns the logical core count. With 2-way SMT
+src/Common/getNumberOfCPUCoresToUse.cpp:204:    unsigned cores = std::thread::hardware_concurrency(); /// logical cores (with SMT/HyperThreading)
+src/Common/getNumberOfCPUCoresToUse.cpp:207:    /// Most x86_64 CPUs have 2-way SMT (Hyper-Threading).
+src/Common/getNumberOfCPUCoresToUse.cpp:208:    /// Aarch64 and RISC-V don't have SMT so far.
+src/Common/getNumberOfCPUCoresToUse.cpp:209:    /// POWER has SMT and it can be multi-way (e.g. 8-way), but we don't know how ClickHouse really behaves, so use all of them.
+src/Common/getNumberOfCPUCoresToUse.cpp:211:    /// On really big machines, SMT is detrimental to performance (+ ~5% overhead in ClickBench). On such machines, we limit ourself to the physical cores.
+src/Common/tests/gtest_aggregated_metrics.cpp:8:    extern const Metric SharedMergeTreeMaxReplicas;
+src/Common/tests/gtest_aggregated_metrics.cpp:9:    extern const Metric SharedMergeTreeMinReplicas;
+src/Common/tests/gtest_aggregated_metrics.cpp:55:    auto handle = std::make_unique<AggregatedMetrics::GlobalQuantile>(CurrentMetrics::SharedMergeTreeMaxReplicas);
+src/Common/tests/gtest_aggregated_metrics.cpp:56:    ASSERT_EQ(CurrentMetrics::get(CurrentMetrics::SharedMergeTreeMaxReplicas), 0);
+src/Common/tests/gtest_aggregated_metrics.cpp:59:    ASSERT_EQ(CurrentMetrics::get(CurrentMetrics::SharedMergeTreeMaxReplicas), 5);
+src/Common/tests/gtest_aggregated_metrics.cpp:62:    ASSERT_EQ(CurrentMetrics::get(CurrentMetrics::SharedMergeTreeMaxReplicas), 10);
+src/Common/tests/gtest_aggregated_metrics.cpp:65:    ASSERT_EQ(CurrentMetrics::get(CurrentMetrics::SharedMergeTreeMaxReplicas), 3);
+src/Common/tests/gtest_aggregated_metrics.cpp:68:    ASSERT_EQ(CurrentMetrics::get(CurrentMetrics::SharedMergeTreeMaxReplicas), 0);
+src/Common/tests/gtest_aggregated_metrics.cpp:73:    auto handle = std::make_unique<AggregatedMetrics::GlobalQuantile>(CurrentMetrics::SharedMergeTreeMinReplicas);
+src/Common/tests/gtest_aggregated_metrics.cpp:74:    ASSERT_EQ(CurrentMetrics::get(CurrentMetrics::SharedMergeTreeMinReplicas), 0);
+src/Common/tests/gtest_aggregated_metrics.cpp:77:    ASSERT_EQ(CurrentMetrics::get(CurrentMetrics::SharedMergeTreeMinReplicas), 3);
+src/Common/tests/gtest_aggregated_metrics.cpp:80:    ASSERT_EQ(CurrentMetrics::get(CurrentMetrics::SharedMergeTreeMinReplicas), 10);
+src/Common/tests/gtest_aggregated_metrics.cpp:83:    ASSERT_EQ(CurrentMetrics::get(CurrentMetrics::SharedMergeTreeMinReplicas), 5);
+src/Common/tests/gtest_aggregated_metrics.cpp:86:    ASSERT_EQ(CurrentMetrics::get(CurrentMetrics::SharedMergeTreeMinReplicas), 0);
+src/Common/tests/gtest_aggregated_metrics.cpp:91:    auto handle1 = std::make_unique<AggregatedMetrics::GlobalQuantile>(CurrentMetrics::SharedMergeTreeMaxReplicas);
+src/Common/tests/gtest_aggregated_metrics.cpp:92:    ASSERT_EQ(CurrentMetrics::get(CurrentMetrics::SharedMergeTreeMaxReplicas), 0);
+src/Common/tests/gtest_aggregated_metrics.cpp:95:    ASSERT_EQ(CurrentMetrics::get(CurrentMetrics::SharedMergeTreeMaxReplicas), 5);
+src/Common/tests/gtest_aggregated_metrics.cpp:97:    auto handle2 = std::make_unique<AggregatedMetrics::GlobalQuantile>(CurrentMetrics::SharedMergeTreeMaxReplicas);
+src/Common/tests/gtest_aggregated_metrics.cpp:98:    ASSERT_EQ(CurrentMetrics::get(CurrentMetrics::SharedMergeTreeMaxReplicas), 5);
+src/Common/tests/gtest_aggregated_metrics.cpp:101:    ASSERT_EQ(CurrentMetrics::get(CurrentMetrics::SharedMergeTreeMaxReplicas), 5);
+src/Common/tests/gtest_aggregated_metrics.cpp:104:    ASSERT_EQ(CurrentMetrics::get(CurrentMetrics::SharedMergeTreeMaxReplicas), 3);
+src/Common/tests/gtest_aggregated_metrics.cpp:107:    ASSERT_EQ(CurrentMetrics::get(CurrentMetrics::SharedMergeTreeMaxReplicas), 3);
+src/Common/tests/gtest_aggregated_metrics.cpp:110:    ASSERT_EQ(CurrentMetrics::get(CurrentMetrics::SharedMergeTreeMaxReplicas), 10);
+src/Common/tests/gtest_aggregated_metrics.cpp:113:    ASSERT_EQ(CurrentMetrics::get(CurrentMetrics::SharedMergeTreeMaxReplicas), 10);
+src/Common/tests/gtest_aggregated_metrics.cpp:118:    auto handle1 = std::make_unique<AggregatedMetrics::GlobalQuantile>(CurrentMetrics::SharedMergeTreeMinReplicas);
+src/Common/tests/gtest_aggregated_metrics.cpp:119:    ASSERT_EQ(CurrentMetrics::get(CurrentMetrics::SharedMergeTreeMinReplicas), 0);
+src/Common/tests/gtest_aggregated_metrics.cpp:122:    ASSERT_EQ(CurrentMetrics::get(CurrentMetrics::SharedMergeTreeMinReplicas), 5);
+src/Common/tests/gtest_aggregated_metrics.cpp:124:    auto handle2 = std::make_unique<AggregatedMetrics::GlobalQuantile>(CurrentMetrics::SharedMergeTreeMinReplicas);
+src/Common/tests/gtest_aggregated_metrics.cpp:125:    ASSERT_EQ(CurrentMetrics::get(CurrentMetrics::SharedMergeTreeMinReplicas), 0);
+src/Common/tests/gtest_aggregated_metrics.cpp:128:    ASSERT_EQ(CurrentMetrics::get(CurrentMetrics::SharedMergeTreeMinReplicas), 5);
+src/Common/tests/gtest_aggregated_metrics.cpp:131:    ASSERT_EQ(CurrentMetrics::get(CurrentMetrics::SharedMergeTreeMinReplicas), 2);
+src/Common/tests/gtest_aggregated_metrics.cpp:134:    ASSERT_EQ(CurrentMetrics::get(CurrentMetrics::SharedMergeTreeMinReplicas), 1);
+src/Common/tests/gtest_aggregated_metrics.cpp:137:    ASSERT_EQ(CurrentMetrics::get(CurrentMetrics::SharedMergeTreeMinReplicas), 1);
+src/Common/tests/gtest_aggregated_metrics.cpp:140:    ASSERT_EQ(CurrentMetrics::get(CurrentMetrics::SharedMergeTreeMinReplicas), 5);
+src/Coordination/CoordinationSettings.cpp:74:    DECLARE(Bool, use_lsmt_storage, false, "Use LSM tree storage for nodes. Has about the same performance but lower memory usage.", 0) \
+src/Coordination/KeeperContext.cpp:39:    extern const CoordinationSettingsBool use_lsmt_storage;
+src/Coordination/KeeperContext.cpp:219:    if (coordination_settings[CoordinationSetting::use_lsmt_storage]
+src/Coordination/KeeperContext.h:68:    /// `use_lsmt_storage` is enabled and `storage_memory_only` is disabled; throws otherwise.
+src/Coordination/KeeperStorage.cpp:67:    extern const CoordinationSettingsBool use_lsmt_storage;
+src/Coordination/KeeperStorage.cpp:276:    if (keeper_context_->getCoordinationSettings()[CoordinationSetting::use_lsmt_storage])
+src/Coordination/KeeperStorageImpl.cpp:210:        if (const auto * lsmt_delta = std::get_if<LSMTDelta>(&it->operation))
+src/Coordination/KeeperStorageImpl.cpp:212:            if (lsmt_delta->new_node.action == Coordination::Storage::NodeAction::Update)
+src/Coordination/KeeperStorageImpl.cpp:214:                lsmt_delta->new_node.stats.setResponseStat(out_stat);
+src/Coordination/KeeperStorageImpl.cpp:429:        if (const auto * lsmt_op = std::get_if<LSMTDelta>(&delta.operation))
+src/Coordination/KeeperStorageImpl.cpp:431:            if (lsmt_op->new_node.action == Coordination::Storage::NodeAction::Create)
+src/Coordination/KeeperStorageImpl.cpp:435:                    lsmt_op->new_node.stats.setResponseStat(*response_stat);
+src/Coordination/tests/gtest_coordination.cpp:630:        auto local_keeper_context = makeKeeperContext(param.use_lsmt_storage, settings);
+src/Coordination/tests/gtest_coordination.cpp:1466:    /// in SharedMergeTree's activateReplica is exactly this shape.
+src/Coordination/tests/gtest_coordination_changelog.cpp:222:            auto keeper_context = makeKeeperContext(/*use_lsmt_storage=*/false);
+src/Coordination/tests/gtest_coordination_common.cpp:10:    extern const CoordinationSettingsBool use_lsmt_storage;
+src/Coordination/tests/gtest_coordination_common.cpp:14:DB::KeeperContextPtr makeKeeperContext(bool use_lsmt_storage, std::shared_ptr<DB::CoordinationSettings> settings)
+src/Coordination/tests/gtest_coordination_common.cpp:18:    (*settings)[DB::CoordinationSetting::use_lsmt_storage] = use_lsmt_storage;
+src/Coordination/tests/gtest_coordination_common.cpp:28:    /// use_lsmt_storage
+src/Coordination/tests/gtest_coordination_common.cpp:36:        StorageTypeAndCompression{.use_lsmt_storage = false, .enable_compression = false},
+src/Coordination/tests/gtest_coordination_common.cpp:37:        StorageTypeAndCompression{.use_lsmt_storage = false, .enable_compression = true},
+src/Coordination/tests/gtest_coordination_common.cpp:38:        StorageTypeAndCompression{.use_lsmt_storage = true, .enable_compression = true}
+src/Coordination/tests/gtest_coordination_common.cpp:40:    [](const ::testing::TestParamInfo<StorageTypeAndCompression> & param_info) { return std::string(param_info.param.use_lsmt_storage ? "LSMT" : "Mem") + (param_info.param.enable_compression ? "Compressed" : "Uncompressed"); });
+src/Coordination/tests/gtest_coordination_common.h:56:DB::KeeperContextPtr makeKeeperContext(bool use_lsmt_storage, std::shared_ptr<DB::CoordinationSettings> settings = nullptr);
+src/Coordination/tests/gtest_coordination_common.h:65:    bool use_lsmt_storage = false;
+src/Coordination/tests/gtest_coordination_common.h:70:        auto context = ::makeKeeperContext(use_lsmt_storage, std::move(settings));
+src/Coordination/tests/gtest_coordination_common.h:98:class CoordinationTest : public CoordinationTestBase, public ::testing::TestWithParam</*use_lsmt_storage*/ bool>
+src/Coordination/tests/gtest_coordination_common.h:102:        use_lsmt_storage = GetParam();
+src/Coordination/tests/gtest_coordination_common.h:109:    bool use_lsmt_storage = false;
+src/Coordination/tests/gtest_coordination_common.h:124:        use_lsmt_storage = GetParam().use_lsmt_storage;
+src/Coordination/tests/gtest_coordination_snapshot.cpp:1183:static DB::KeeperContextPtr makeFollowerContext(int idx, bool use_lsmt_storage)
+src/Coordination/tests/gtest_coordination_snapshot.cpp:1185:    auto ctx = makeKeeperContext(use_lsmt_storage);
+src/Coordination/tests/gtest_coordination_snapshot.cpp:1192:static std::string runFollower(int idx, DB::KeeperStateMachine & leader, nuraft::snapshot & s, bool use_lsmt_storage)
+src/Coordination/tests/gtest_coordination_snapshot.cpp:1199:    auto ctx = makeFollowerContext(idx, use_lsmt_storage);
+src/Coordination/tests/gtest_coordination_snapshot.cpp:1222:static DB::KeeperContextPtr makeContextForSnapshotApply(bool use_lsmt_storage, const std::string & snapshots_path, const std::string & log_path = "")
+src/Coordination/tests/gtest_coordination_snapshot.cpp:1226:    auto ctx = makeKeeperContext(use_lsmt_storage, settings);
+src/Coordination/tests/gtest_coordination_snapshot.cpp:2034:        const bool use_lsmt_storage = GetParam().use_lsmt_storage;
+src/Coordination/tests/gtest_coordination_snapshot.cpp:2038:            threads.emplace_back([&, i] { loaded_data[i] = runFollower(i, *leader, s, use_lsmt_storage); });
+src/Coordination/tests/gtest_coordination_snapshot.cpp:2326:    auto ctx = makeContextForSnapshotApply(use_lsmt_storage, "./snapshots", "./rocksdb");
+src/Coordination/tests/gtest_coordination_snapshot.cpp:2364:    auto ctx = makeContextForSnapshotApply(use_lsmt_storage, "./snapshots", "./rocksdb");
+src/Coordination/tests/gtest_coordination_snapshot.cpp:2431:    auto ctx = makeContextForSnapshotApply(use_lsmt_storage, "./snapshots", "./rocksdb");
+src/Coordination/tests/gtest_coordination_snapshot.cpp:2491:    auto ctx = makeContextForSnapshotApply(use_lsmt_storage, "./snapshots", "./rocksdb");
+src/Coordination/tests/gtest_coordination_snapshot.cpp:2562:    auto ctx = makeContextForSnapshotApply(use_lsmt_storage, "./snapshots", "./rocksdb");
+src/Coordination/tests/gtest_coordination_snapshot.cpp:2591:    auto ctx = makeContextForSnapshotApply(use_lsmt_storage, "./snapshots", "./rocksdb");
+src/Coordination/tests/gtest_coordination_snapshot.cpp:2631:    auto ctx = makeContextForSnapshotApply(use_lsmt_storage, "./snapshots", "./rocksdb");
+src/Coordination/tests/gtest_coordination_snapshot.cpp:2719:    auto ctx = makeContextForSnapshotApply(use_lsmt_storage, "./snapshots", "./rocksdb");
+src/Coordination/tests/gtest_coordination_snapshot.cpp:2811:    auto ctx = makeContextForSnapshotApply(use_lsmt_storage, "./snapshots", "./rocksdb");
+src/Coordination/tests/gtest_coordination_snapshot.cpp:2900:    auto ctx = makeContextForSnapshotApply(use_lsmt_storage, "./snapshots", "./rocksdb");
+src/Coordination/tests/gtest_coordination_snapshot.cpp:2970:    auto ctx = makeContextForSnapshotApply(use_lsmt_storage, "./snapshots", "./rocksdb");
+src/Coordination/tests/gtest_coordination_snapshot.cpp:3024:    auto ctx = makeContextForSnapshotApply(use_lsmt_storage, "./snapshots", "./rocksdb");
+src/Coordination/tests/gtest_coordination_snapshot.cpp:3091:    auto ctx = makeContextForSnapshotApply(use_lsmt_storage, "./snapshots", "./rocksdb");
+src/Coordination/tests/gtest_coordination_snapshot.cpp:3125:    auto ctx = makeContextForSnapshotApply(use_lsmt_storage, "./snapshots", "./rocksdb");
+src/Coordination/tests/gtest_coordination_snapshot.cpp:3200:    auto ctx = makeContextForSnapshotApply(use_lsmt_storage, "./snapshots", "./rocksdb");
+src/Core/ServerSettings.cpp:1294:    DECLARE(Bool, use_shared_merge_tree_log_pipeline, false, R"(
+src/Core/ServerSettings.cpp:1295:Only available on ClickHouse Cloud. When enabled, `system.*_log` tables are backed by `SharedMergeTree` via an S3-based pipeline.
+src/Core/ServerSettings.cpp:1304:  the final `SharedMergeTree` table.
+src/Core/ServerSettings.cpp:1305:- `system.<log>` — the final `SharedMergeTree` table where rows accumulate and are queried.
+src/Core/ServerSettings.cpp:1363:Period to completely remove parts for SharedMergeTree. Only available in ClickHouse Cloud
+src/Core/ServerSettings.cpp:1369:Threads for cleanup of shared merge tree parts killer threads. Only available in ClickHouse Cloud
+src/Core/ServerSettings.cpp:1372:Maximum number of condemned parts a SharedMergeTree table fetches from Keeper in a single cleanup cycle. Bounding the batch keeps the listing and multi-get within the Keeper operation timeout, so cleanup keeps making progress even when a table has accumulated a very large condemned-parts backlog. Must be greater than zero: a value of `0` would make Keeper return an empty listing every cycle, permanently stalling cleanup. Only available in ClickHouse Cloud
+src/Core/ServerSettings.cpp:1375:Period to completely remove snapshot parts for SharedMergeTree. Only available in ClickHouse Cloud
+src/Core/ServerSettings.cpp:1378:Threads for cleanup of shared merge tree snapshot cleaner threads. Only available in ClickHouse Cloud
+src/Core/ServerSettings.cpp:1470:    DECLARE(Bool, storage_shared_set_join_use_inner_uuid, true, "If enabled, an inner UUID is generated during the creation of SharedSet and SharedJoin. ClickHouse Cloud only", 0) \
+src/Core/ServerSettings.cpp:2254:        /// Sections used in private builds (shared catalog, distributed cache, stateless workers, cloud readiness)
+src/Core/ServerSettings.cpp:2256:        "shared_merge_tree",
+src/Core/ServerSettings.cpp:2266:        /// injected into the server config by the private SharedCatalog functional-test setup
+src/Core/Settings.cpp:367:As a special case, for x86 processors with less than 32 CPU cores and SMT (e.g. Intel HyperThreading), ClickHouse uses the number of logical cores (= 2 x physical core count) by default.
+src/Core/Settings.cpp:369:Without SMT (e.g. Intel HyperThreading), this corresponds to the number of CPU cores.
+src/Core/Settings.cpp:1015:`alter_sync` is applicable to `Replicated` and `SharedMergeTree` tables only, it does nothing to alter non `Replicated` or `Shared` tables.
+src/Core/Settings.cpp:1462:Since v25.4, `INSERT ... SELECT` from a `ReplicatedMergeTree` or `SharedMergeTree` source can also be parallelized across replicas. To enable it:
+src/Core/Settings.cpp:2390:This setting is not applicable to SharedMergeTree, see [SharedMergeTree consistency](/products/cloud/features/infrastructure/shared-merge-tree#consistency) for more information.
+src/Core/Settings.cpp:2427:This setting is not applicable to SharedMergeTree, see [SharedMergeTree consistency](/products/cloud/features/infrastructure/shared-merge-tree#consistency) for more information.
+src/Core/Settings.cpp:2445:This setting differ in behavior between SharedMergeTree and ReplicatedMergeTree, see [SharedMergeTree consistency](/products/cloud/features/infrastructure/shared-merge-tree#consistency) for more information about the behavior of `select_sequential_consistency` in SharedMergeTree.
+src/Core/Settings.cpp:4201:    DECLARE(Bool, restore_replicated_merge_tree_to_shared_merge_tree, false, R"(
+src/Core/Settings.cpp:4919:Cloud default value: `SharedMergeTree`.
+src/Core/Settings.cpp:5081:| `3`   | The query waits only for active replicas. Supported only for `SharedMergeTree`. For `ReplicatedMergeTree` it behaves the same as `mutations_sync = 2`.|
+src/Core/Settings.cpp:5104:| `3`   | The query waits only for active replicas. Supported only for `SharedMergeTree`. For `ReplicatedMergeTree` it behaves the same as `mutations_sync = 2`.|
+src/Core/Settings.cpp:6552:- 2 - rewrite DDLs to use SharedMergeTree
+src/Core/Settings.cpp:6553:- 3 - rewrite DDLs to use SharedMergeTree except when explicitly passed remote disk is specified
+src/Core/Settings.cpp:8122:Only has an effect in ClickHouse Cloud. Exclude new data parts from SELECT queries until they're either pre-warmed (see [cache_populated_by_fetch](/reference/settings/merge-tree-settings/cache-populated-by-fetch#cache_populated_by_fetch)) or this many seconds old. Only for Replicated-/SharedMergeTree.
+src/Core/Settings.cpp:8132:Only has an effect in ClickHouse Cloud. If a merged part is less than this many seconds old and is not pre-warmed (see [cache_populated_by_fetch](/reference/settings/merge-tree-settings/cache-populated-by-fetch#cache_populated_by_fetch)), but all its source parts are available and pre-warmed, SELECT queries will read from those parts instead. Only for Replicated-/SharedMergeTree. Note that this only checks whether CacheWarmer processed the part; if the part was fetched into cache by something else, it'll still be considered cold until CacheWarmer gets to it; if it was warmed, then evicted from cache, it'll still be considered warm.
+src/Core/Settings.cpp:8346:- [distributed_index_analysis_for_non_shared_merge_tree](#distributed_index_analysis_for_non_shared_merge_tree)
+src/Core/Settings.cpp:8356:    DECLARE(Bool, distributed_index_analysis_for_non_shared_merge_tree, false, R"(
+src/Core/Settings.cpp:8357:Enable distributed index analysis even for non SharedMergeTree (cloud only engine).
+src/Core/Settings.cpp:8550:    DECLARE(Bool, shared_merge_tree_sync_parts_on_partition_operations, true, R"(
+src/Core/Settings.cpp:8551:Automatically synchronize set of data parts after MOVE|REPLACE|ATTACH partition operations in SMT tables. Cloud only
+src/Core/Settings.cpp:8788:    DECLARE(UInt64, shared_merge_tree_sequential_consistency_initial_parts_update_backoff_ms, 50, R"(
+src/Core/Settings.cpp:8789:Initial backoff in milliseconds for parts update when using `select_sequential_consistency` with `SharedMergeTree`. Only available in ClickHouse Cloud.
+src/Core/Settings.cpp:8791:    DECLARE(UInt64, shared_merge_tree_sequential_consistency_max_parts_update_backoff_ms, 1000, R"(
+src/Core/Settings.cpp:8792:Max backoff in milliseconds for parts update when using `select_sequential_consistency` with `SharedMergeTree`. Only available in ClickHouse Cloud.
+src/Core/Settings.cpp:8794:    DECLARE(UInt64, shared_merge_tree_sequential_consistency_parts_update_max_retries, 10, R"(
+src/Core/Settings.cpp:8795:Max retries for parts update when using `select_sequential_consistency` with `SharedMergeTree`. Only available in ClickHouse Cloud.
+src/Core/Settings.cpp:9319:    MAKE_OBSOLETE(M, Bool, allow_experimental_shared_merge_tree, true) \
+src/Core/SettingsChangesHistory.cpp:305:            {"shared_merge_tree_sequential_consistency_initial_parts_update_backoff_ms", 50, 50, "New setting to reduce sporadic UNFINISHED errors in queries with sequential consistency for SharedMergeTree."},
+src/Core/SettingsChangesHistory.cpp:306:            {"shared_merge_tree_sequential_consistency_max_parts_update_backoff_ms", 1000, 1000, "New setting to reduce sporadic UNFINISHED errors in queries with sequential consistency for SharedMergeTree."},
+src/Core/SettingsChangesHistory.cpp:307:            {"shared_merge_tree_sequential_consistency_parts_update_max_retries", 10, 10, "New setting to reduce sporadic UNFINISHED errors in queries with sequential consistency for SharedMergeTree."},
+src/Core/SettingsChangesHistory.cpp:476:            {"distributed_index_analysis_for_non_shared_merge_tree", false, false, "New setting"},
+src/Core/SettingsChangesHistory.cpp:826:            {"allow_experimental_shared_set_join", 0, 1, "A setting for ClickHouse Cloud to enable SharedSet and SharedJoin"},
+src/Core/SettingsChangesHistory.cpp:877:            {"restore_replicated_merge_tree_to_shared_merge_tree", false, false, "New setting."},
+src/Core/SettingsChangesHistory.cpp:930:            {"shared_merge_tree_sync_parts_on_partition_operations", 1, 1, "New setting. By default parts are always synchronized"},
+src/Core/SettingsChangesHistory.cpp:1164:            {"allow_experimental_shared_merge_tree", false, true, "The setting is obsolete"},
+src/Core/SettingsChangesHistory.cpp:1471:            {"shared_merge_tree_use_blobs_list_for_parts", false, false, "New setting which stores a SharedMergeTree part's per-file blob map in one consolidated Keeper node instead of one node per file"},
+src/Core/SettingsChangesHistory.cpp:1472:            {"shared_merge_tree_blobs_list_inline_file_max_bytes", 0, 0, "New setting which stores small files of a blob-list part inline in the consolidated blobs.list instead of separate blobs"},
+src/Core/SettingsChangesHistory.cpp:1478:            {"shared_merge_tree_merge_coordinator_distribution_algorithm", "water_filling", "sainte_lague", "Enable Sainte-Lague distribution by default."},
+src/Core/SettingsChangesHistory.cpp:1489:            {"shared_merge_tree_virtual_parts_partition_atomic_discovery", false, true, "New setting"},
+src/Core/SettingsChangesHistory.cpp:1496:            {"shared_merge_tree_merge_coordinator_distribution_algorithm", "water_filling", "water_filling", "New setting which controls what algorithm is used by the merge coordinator to distribute merges between replicas"},
+src/Core/SettingsChangesHistory.cpp:1503:            {"shared_merge_tree_enable_keeper_parts_extra_data", false, true, "Enable coordinated merges by default"},
+src/Core/SettingsChangesHistory.cpp:1504:            {"shared_merge_tree_enable_coordinated_merges", false, true, "Enable coordinated merges by default"},
+src/Core/SettingsChangesHistory.cpp:1505:            {"shared_merge_tree_try_fetch_part_in_memory_data_from_replicas_on_startup", false, false, "New setting which allows SMT download parts data from replicas instead of S3 on startup"},
+src/Core/SettingsChangesHistory.cpp:1513:            {"shared_merge_tree_inactive_replica_cutoff_seconds", 0, 0, "New setting which controls for how long an inactive replica is taken into account by the background cleanup (0 means two ZooKeeper session timeouts)"},
+src/Core/SettingsChangesHistory.cpp:1525:            {"shared_merge_tree_merge_coordinator_merges_prepare_count", 100, "auto", "Make setting auto: max merge tasks per replica * number of active replicas"},
+src/Core/SettingsChangesHistory.cpp:1529:            {"shared_merge_tree_replica_set_max_lifetime_seconds", 300, 1800, "Increase default replica set background update interval to 30 minutes"},
+src/Core/SettingsChangesHistory.cpp:1544:            {"shared_merge_tree_use_zookeeper_connection_pool", false, false, "New setting"},
+src/Core/SettingsChangesHistory.cpp:1554:            {"shared_merge_tree_replica_set_max_lifetime_seconds", 300, 300, "New setting"},
+src/Core/SettingsChangesHistory.cpp:1555:            {"shared_merge_tree_enable_automatic_empty_partitions_cleanup", false, true, "Enable by default"},
+src/Core/SettingsChangesHistory.cpp:1579:            {"shared_merge_tree_create_per_replica_metadata_nodes", true, false, "Reduce the amount of metadata in Keeper."},
+src/Core/SettingsChangesHistory.cpp:1591:            {"shared_merge_tree_activate_coordinated_merges_tasks", false, false, "New settings"},
+src/Core/SettingsChangesHistory.cpp:1592:            {"shared_merge_tree_merge_coordinator_factor", 1.1f, 1.1f, "Lower coordinator sleep time after load"},
+src/Core/SettingsChangesHistory.cpp:1600:            {"shared_merge_tree_enable_automatic_empty_partitions_cleanup", false, false, "New setting"},
+src/Core/SettingsChangesHistory.cpp:1601:            {"shared_merge_tree_empty_partition_lifetime", 86400, 86400, "New setting"},
+src/Core/SettingsChangesHistory.cpp:1602:            {"shared_merge_tree_outdated_parts_group_size", 2, 2, "New setting"},
+src/Core/SettingsChangesHistory.cpp:1603:            {"shared_merge_tree_use_outdated_parts_compact_format", false, true, "Enable outdated parts v3 by default"},
+src/Core/SettingsChangesHistory.cpp:1604:            {"shared_merge_tree_activate_coordinated_merges_tasks", false, false, "New settings"},
+src/Core/SettingsChangesHistory.cpp:1615:            {"shared_merge_tree_virtual_parts_discovery_batch", 1, 1, "New setting"},
+src/Core/SettingsChangesHistory.cpp:1617:            {"shared_merge_tree_update_replica_flags_delay_ms", 30000, 30000, "New setting"},
+src/Core/SettingsChangesHistory.cpp:1621:            {"shared_merge_tree_activate_coordinated_merges_tasks", false, false, "New settings"},
+src/Core/SettingsChangesHistory.cpp:1626:            {"shared_merge_tree_activate_coordinated_merges_tasks", false, false, "New settings"},
+src/Core/SettingsChangesHistory.cpp:1634:            {"shared_merge_tree_activate_coordinated_merges_tasks", false, false, "New settings"},
+src/Core/SettingsChangesHistory.cpp:1640:            {"shared_merge_tree_enable_coordinated_merges", false, false, "New setting"},
+src/Core/SettingsChangesHistory.cpp:1641:            {"shared_merge_tree_merge_coordinator_merges_prepare_count", 100, 100, "New setting"},
+src/Core/SettingsChangesHistory.cpp:1642:            {"shared_merge_tree_merge_coordinator_fetch_fresh_metadata_period_ms", 10000, 10000, "New setting"},
+src/Core/SettingsChangesHistory.cpp:1643:            {"shared_merge_tree_merge_coordinator_max_merge_request_size", 20, 20, "New setting"},
+src/Core/SettingsChangesHistory.cpp:1644:            {"shared_merge_tree_merge_coordinator_election_check_period_ms", 30000, 30000, "New setting"},
+src/Core/SettingsChangesHistory.cpp:1645:            {"shared_merge_tree_merge_coordinator_min_period_ms", 1, 1, "New setting"},
+src/Core/SettingsChangesHistory.cpp:1646:            {"shared_merge_tree_merge_coordinator_max_period_ms", 10000, 10000, "New setting"},
+src/Core/SettingsChangesHistory.cpp:1647:            {"shared_merge_tree_merge_coordinator_factor", 1.1f, 1.1f, "New setting"},
+src/Core/SettingsChangesHistory.cpp:1648:            {"shared_merge_tree_merge_worker_fast_timeout_ms", 100, 100, "New setting"},
+src/Core/SettingsChangesHistory.cpp:1649:            {"shared_merge_tree_merge_worker_regular_timeout_ms", 10000, 10000, "New setting"},
+src/Core/SettingsChangesHistory.cpp:1671:            {"shared_merge_tree_enable_keeper_parts_extra_data", false, false, "New setting"},
+src/Core/SettingsChangesHistory.cpp:1679:            {"shared_merge_tree_initial_parts_update_backoff_ms", 50, 50, "New setting"},
+src/Core/SettingsChangesHistory.cpp:1680:            {"shared_merge_tree_max_parts_update_backoff_ms", 5000, 5000, "New setting"},
+src/Core/SettingsChangesHistory.cpp:1681:            {"shared_merge_tree_interserver_http_connection_timeout_ms", 100, 100, "New setting"},
+src/Core/SettingsChangesHistory.cpp:1684:            {"allow_reduce_blocking_parts_task", false, true, "Now SMT will remove stale blocking parts from ZooKeeper by default"},
+src/Core/SettingsChangesHistory.cpp:1685:            {"shared_merge_tree_max_suspicious_broken_parts", 0, 0, "Max broken parts for SMT, if more - deny automatic detach"},
+src/Core/SettingsChangesHistory.cpp:1686:            {"shared_merge_tree_max_suspicious_broken_parts_bytes", 0, 0, "Max size of all broken parts for SMT, if more - deny automatic detach"},
+src/Core/SettingsChangesHistory.cpp:1692:            {"shared_merge_tree_try_fetch_part_in_memory_data_from_replicas", false, false, "New setting to fetch parts data from other replicas"},
+src/Core/SettingsChangesHistory.cpp:1702:            {"shared_merge_tree_enable_outdated_parts_check", true, true, "Cloud sync"},
+src/Core/SettingsChangesHistory.cpp:1703:            {"shared_merge_tree_max_parts_update_leaders_in_total", 6, 6, "Cloud sync"},
+src/Core/SettingsChangesHistory.cpp:1704:            {"shared_merge_tree_max_parts_update_leaders_per_az", 2, 2, "Cloud sync"},
+src/Core/SettingsChangesHistory.cpp:1705:            {"shared_merge_tree_leader_update_period_seconds", 30, 30, "Cloud sync"},
+src/Core/SettingsChangesHistory.cpp:1706:            {"shared_merge_tree_leader_update_period_random_add_seconds", 10, 10, "Cloud sync"},
+src/Core/SettingsChangesHistory.cpp:1707:            {"shared_merge_tree_read_virtual_parts_from_leader", true, true, "Cloud sync"},
+src/Core/SettingsChangesHistory.cpp:1708:            {"shared_merge_tree_interserver_http_timeout_ms", 10000, 10000, "Cloud sync"},
+src/Core/SettingsChangesHistory.cpp:1709:            {"shared_merge_tree_max_replicas_for_parts_deletion", 10, 10, "Cloud sync"},
+src/Core/SettingsChangesHistory.cpp:1710:            {"shared_merge_tree_max_replicas_to_merge_parts_for_each_parts_range", 5, 5, "Cloud sync"},
+src/Core/SettingsChangesHistory.cpp:1711:            {"shared_merge_tree_use_outdated_parts_compact_format", false, false, "Cloud sync"},
+src/Core/SettingsChangesHistory.cpp:1712:            {"shared_merge_tree_memo_ids_remove_timeout_seconds", 1800, 1800, "Cloud sync"},
+src/Core/SettingsChangesHistory.cpp:1713:            {"shared_merge_tree_idle_parts_update_seconds", 3600, 3600, "Cloud sync"},
+src/Core/SettingsChangesHistory.cpp:1714:            {"shared_merge_tree_max_outdated_parts_to_process_at_once", 1000, 1000, "Cloud sync"},
+src/Core/SettingsChangesHistory.cpp:1715:            {"shared_merge_tree_postpone_next_merge_for_locally_merged_parts_rows_threshold", 1000000, 1000000, "Cloud sync"},
+src/Core/SettingsChangesHistory.cpp:1716:            {"shared_merge_tree_postpone_next_merge_for_locally_merged_parts_ms", 0, 0, "Cloud sync"},
+src/Core/SettingsChangesHistory.cpp:1717:            {"shared_merge_tree_range_for_merge_window_size", 10, 10, "Cloud sync"},
+src/Core/SettingsChangesHistory.cpp:1718:            {"shared_merge_tree_use_too_many_parts_count_from_virtual_parts", 0, 0, "Cloud sync"},
+src/Core/SettingsChangesHistory.cpp:1719:            {"shared_merge_tree_create_per_replica_metadata_nodes", true, true, "Cloud sync"},
+src/Core/SettingsChangesHistory.cpp:1720:            {"shared_merge_tree_use_metadata_hints_cache", true, true, "Cloud sync"},
+src/Core/SettingsEnums.h:223:    SharedMergeTree,
+src/Core/SettingsFields.h:242: * When setting to 'auto' it becomes equal to  the number of processor cores without taking into account SMT.
+src/Databases/DDLDependencyVisitor.cpp:177:                        /// The database name can be empty when the AST has been mutated by SharedDatabaseCatalog::serializeCreateQuery
+src/Databases/DatabaseFactory.cpp:8:#include <Databases/DatabaseShared.h>
+src/Databases/DatabaseReplicated.cpp:2602:    if (table->getName() == "MaterializedView" || table->getName() == "WindowView" || table->getName() == "SharedSet" || table->getName() == "SharedJoin"
+src/Databases/DatabasesCommon.cpp:34:#include <Interpreters/SharedDatabaseCatalog.h>
+src/Databases/DatabasesCommon.cpp:397:    if (SharedDatabaseCatalog::initialized() && SharedDatabaseCatalog::isDatabaseEngineSupported(getEngineName()))
+src/Databases/DatabasesCommon.cpp:399:        if (!SharedDatabaseCatalog::isInitialQuery(query_context))
+src/Databases/DatabasesCommon.cpp:427:        auto version_to_wait = SharedDatabaseCatalog::instance().alterDatabase(getUUID(), create_query);
+src/Databases/DatabasesCommon.cpp:428:        query_context->setVersionToWaitSharedCatalog(version_to_wait);
+src/Databases/MySQL/DatabaseMySQL.cpp:46:#    include <Interpreters/SharedDatabaseCatalog.h>
+src/Databases/MySQL/DatabaseMySQL.cpp:145:        else if (SharedDatabaseCatalog::initialized() && !SharedDatabaseCatalog::isInitialQuery(context_))
+src/Databases/registerDatabases.cpp:18:void registerDatabaseShared(DatabaseFactory & factory);
+src/Databases/registerDatabases.cpp:63:    registerDatabaseShared(factory);
+src/Disks/DiskObjectStorage/DiskObjectStorageTransaction.cpp:46:    extern const char smt_insert_fake_hardware_error[];
+src/Disks/DiskObjectStorage/DiskObjectStorageTransaction.cpp:723:        LOG_ERROR(getLogger("DiskObjectStorageTransaction"), "Failpoint smt_insert_fake_hardware_error triggered");
+src/Disks/DiskObjectStorage/DiskObjectStorageTransaction.cpp:729:    // smt_insert_fake_hardware_error injects a fake hardware error after the commit attempt
+src/Disks/DiskObjectStorage/DiskObjectStorageTransaction.cpp:730:    fiu_do_on(FailPoints::smt_insert_fake_hardware_error,
+src/Functions/FunctionsMergeTreePartInfo.cpp:5:#include <Storages/SharedMergeTree/MergeMutateIntention.h>
+src/Functions/HTMLCharacterReference.generated.cpp:8650:       {"smt;", "⪪"},
+src/Functions/HTMLCharacterReference.gperf:1940:"smt;", "⪪"
+src/Interpreters/ActionsVisitor.cpp:41:#include <Storages/StorageSharedSetJoin.h>
+src/Interpreters/ActionsVisitor.cpp:1846:                if (StorageSharedSet * storage_shared_set = castStorage<StorageSharedSet>(table, DeferredTable::Load).get())
+src/Interpreters/ClusterProxy/executeQuery.cpp:27:#include <Interpreters/SharedDatabaseCatalog.h>
+src/Interpreters/ClusterProxy/executeQuery.cpp:825:    /// The shared catalog cluster is exposed in `system.clusters` both under its plain name and under the
+src/Interpreters/ClusterProxy/executeQuery.cpp:827:    if (SharedDatabaseCatalog::initialized())
+src/Interpreters/ClusterProxy/executeQuery.cpp:829:        const String & catalog_cluster_name = SharedDatabaseCatalog::instance().getClusterName();
+src/Interpreters/ClusterProxy/executeQuery.cpp:831:            || cluster_name == SharedDatabaseCatalog::ALL_GROUPS_CLUSTER_PREFIX + catalog_cluster_name)
+src/Interpreters/ClusterProxy/executeQuery.cpp:832:            replicas_info = SharedDatabaseCatalog::instance().getClusterWithReplicasInfo(cluster_name).second;
+src/Interpreters/DatabaseCatalog.cpp:45:#include <Interpreters/SharedDatabaseCatalog.h>
+src/Interpreters/DatabaseCatalog.cpp:748:        /// Databases managed by Shared Catalog keep no metadata on disk.
+src/Interpreters/DatabaseCatalog.cpp:751:        const bool managed_by_shared_catalog = SharedDatabaseCatalog::initialized() && SharedDatabaseCatalog::isDatabaseEngineSupported(db->getEngineName());
+src/Interpreters/DatabaseCatalog.cpp:1228:    if (SharedDatabaseCatalog::initialized())
+src/Interpreters/DatabaseCatalog.cpp:1230:        if (auto res = SharedDatabaseCatalog::instance().tryGetStorageFromIntentions(table_id, local_context))
+src/Interpreters/InterpreterAlterQuery.cpp:57:#include <Interpreters/SharedDatabaseCatalog.h>
+src/Interpreters/InterpreterAlterQuery.cpp:633:    if (SharedDatabaseCatalog::shouldReplicateQuery(getContext(), query_ptr))
+src/Interpreters/InterpreterAlterQuery.cpp:635:        return SharedDatabaseCatalog::instance().tryExecuteDDLQuery(query_ptr, getContext());
+src/Interpreters/InterpreterAlterQuery.cpp:714:    bool managed_by_shared_catalog = SharedDatabaseCatalog::initialized() && SharedDatabaseCatalog::isDatabaseEngineSupported(database->getEngineName());
+src/Interpreters/InterpreterAlterQuery.cpp:718:        return SharedDatabaseCatalog::instance().tryExecuteDDLQuery(query_ptr, getContext());
+src/Interpreters/InterpreterUndropQuery.cpp:10:#include <Interpreters/SharedDatabaseCatalog.h>
+src/Interpreters/InterpreterUndropQuery.cpp:71:    if (SharedDatabaseCatalog::shouldReplicateQuery(getContext(), query_ptr))
+src/Interpreters/InterpreterUndropQuery.cpp:73:        SharedDatabaseCatalog::instance().undropTable(database->getUUID(), table_id.table_name);
+src/Interpreters/PreparedSets.cpp:860:std::variant<std::promise<SetPtr>, SharedSet> PreparedSetsCache::findOrPromiseToBuild(const String & key)
+src/Interpreters/PreparedSets.h:299:using SharedSet = std::shared_future<SetPtr>;
+src/Interpreters/PreparedSets.h:310:    std::variant<std::promise<SetPtr>, SharedSet> findOrPromiseToBuild(const String & key);
+src/Interpreters/PreparedSets.h:315:        SharedSet future; /// Other tasks can wait for the set to be built.
+src/Interpreters/ServerAsynchronousMetrics.cpp:42:#include <Storages/StorageSharedMergeTree.h>
+src/Interpreters/executeDDLQueryOnCluster.cpp:25:#include <Interpreters/SharedDatabaseCatalog.h>
+src/Interpreters/tests/gtest_prepared_sets_cache.cpp:65:    std::variant<std::promise<SetPtr>, SharedSet> retry;
+src/Interpreters/tests/gtest_prepared_sets_cache.cpp:106:/// A concurrent waiter observes a poisoned build (its `SharedSet::get` throws) and its mutation part
+src/Parsers/ASTCreateQuery.cpp:719:    /// with an explicit `TO INNER UUID` clause (`SharedSet`/`SharedJoin`). Malformed `clickhouse_json`
+src/Parsers/ASTCreateQuery.cpp:735:        /// `TO INNER UUID` clause. `ParserCreateQuery` builds it only for `SharedSet`/`SharedJoin` engines
+src/Parsers/ASTCreateQuery.cpp:740:        /// targets, or a non-`SharedSet`/`SharedJoin` engine) makes `formatQueryImpl` emit SQL such as
+src/Parsers/ASTCreateQuery.cpp:764:            && (storage->engine->name == "SharedSet" || storage->engine->name == "SharedJoin");
+src/Parsers/ASTCreateQuery.cpp:767:                "`CreateQuery` with a 'TO INNER UUID' clause is only valid for the `SharedSet` / `SharedJoin` "
+src/Parsers/CreateQueryUUIDs.cpp:119:            /// We should generate UUID of inner table for `SharedSet` or `SharedJoin` table here
+src/Parsers/CreateQueryUUIDs.cpp:121:                && (query.storage->engine->name == "SharedSet" || query.storage->engine->name == "SharedJoin")
+src/Parsers/ParserCreateQuery.cpp:1105:        if (!storage || !storage->engine || (storage->engine->name != "SharedSet" && storage->engine->name != "SharedJoin"))
+src/Planner/CollectSets.cpp:7:#include <Storages/StorageSharedSetJoin.h>
+src/Planner/CollectSets.cpp:121:            if (storage_set->getName() == "SharedSet")
+src/Planner/CollectSets.cpp:122:                sets.addFromStorage(set_key, std::move(ast), static_cast<StorageSharedSet *>(storage_set)->getSet(planner_context.getQueryContext()), second_argument_table->getStorageID());
+src/Processors/QueryPlan/ReadFromMergeTree.cpp:279:    extern const SettingsBool distributed_index_analysis_for_non_shared_merge_tree;
+src/Processors/QueryPlan/ReadFromMergeTree.cpp:3584:            && (settings[Setting::distributed_index_analysis_for_non_shared_merge_tree] || data.isSharedStorage())
+src/Processors/Transforms/CreatingSetsTransform.cpp:129:                    SharedSet set_built_by_another_thread = std::move(std::get<1>(from_cache));
+src/Server/ArrowFlight/commandSelector.cpp:405:    {"SharedJoin", "TABLE"},
+src/Server/ArrowFlight/commandSelector.cpp:406:    {"SharedMergeTree", "TABLE"},
+src/Server/ArrowFlight/commandSelector.cpp:408:    {"SharedSet", "TABLE"},
+src/Storages/AlterCommands.cpp:63:#include <Interpreters/SharedDatabaseCatalog.h>
+src/Storages/AlterCommands.cpp:1140:        /// For Shared Catalog on secondary replicas very likely we don't have the settings used to run the SELECT on the initiator.
+src/Storages/AlterCommands.cpp:1143:        if (context->getClientInfo().is_shared_catalog_internal && !SharedDatabaseCatalog::isInitialQuery(context))
+src/Storages/MaterializedView/RefreshTask.cpp:222:        /// currently both DatabaseReplicated and DatabaseShared seem to require this behavior.
+src/Storages/MaterializedView/RefreshTask.cpp:427:    /// In Shared DB, let SharedDatabaseCatalog handle it.
+src/Storages/MergeTree/AsyncBlockIDsCache.cpp:5:#include <Storages/StorageSharedMergeTree.h>
+src/Storages/MergeTree/AsyncBlockIDsCache.cpp:162:template class AsyncBlockIDsCache<StorageSharedMergeTree>;
+src/Storages/MergeTree/MergeTreeData.h:1233:    /// Clone part for shared merge tree
+src/Storages/MergeTree/MergeTreeSettings.cpp:1419:    DECLARE(UInt64, shared_merge_tree_max_suspicious_broken_parts, 0, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1420:Max broken parts for SMT, if more - deny automatic detach.
+src/Storages/MergeTree/MergeTreeSettings.cpp:1422:    DECLARE(UInt64, shared_merge_tree_max_suspicious_broken_parts_bytes, 0, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1423:Max size of all broken parts for SMT, if more - deny automatic detach.
+src/Storages/MergeTree/MergeTreeSettings.cpp:1548:    DECLARE(Bool, shared_merge_tree_disable_merges_and_mutations_assignment, false, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1549:Stop merges assignment for shared merge tree. Only available in ClickHouse
+src/Storages/MergeTree/MergeTreeSettings.cpp:1552:    DECLARE(Bool, shared_merge_tree_use_zookeeper_connection_pool, false, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1553:If enabled, SharedMergeTree uses one of server-level pooled ZooKeeper sessions.
+src/Storages/MergeTree/MergeTreeSettings.cpp:1555:    DECLARE(Bool, shared_merge_tree_enable_outdated_parts_check, true, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1558:    DECLARE(Float, shared_merge_tree_partitions_hint_ratio_to_reload_merge_pred_for_mutations, 0.5, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1564:    DECLARE(UInt64, shared_merge_tree_parts_load_batch_size, 32, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1568:    DECLARE(UInt64, shared_merge_tree_max_parts_update_leaders_in_total, 6, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1571:    DECLARE(UInt64, shared_merge_tree_max_parts_update_leaders_per_az, 2, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1574:    DECLARE(UInt64, shared_merge_tree_leader_update_period_seconds, 30, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1578:    DECLARE(UInt64, shared_merge_tree_leader_update_period_random_add_seconds, 10, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1580:shared_merge_tree_leader_update_period to avoid thundering
+src/Storages/MergeTree/MergeTreeSettings.cpp:1583:    DECLARE(Bool, shared_merge_tree_read_virtual_parts_from_leader, true, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1587:    DECLARE(UInt64, shared_merge_tree_initial_parts_update_backoff_ms, 50, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1590:    DECLARE(UInt64, shared_merge_tree_max_parts_update_backoff_ms, 5000, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1593:    DECLARE(UInt64, shared_merge_tree_interserver_http_connection_timeout_ms, 100, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1596:    DECLARE(UInt64, shared_merge_tree_interserver_http_timeout_ms, 10000, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1600:    DECLARE(UInt64, shared_merge_tree_max_replicas_for_parts_deletion, 10, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1604:    DECLARE(UInt64, shared_merge_tree_max_replicas_to_merge_parts_for_each_parts_range, 5, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1609:    DECLARE(Bool, shared_merge_tree_use_outdated_parts_compact_format, true, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1613:    DECLARE(Int64, shared_merge_tree_memo_ids_remove_timeout_seconds, 1800, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1617:    DECLARE(UInt64, shared_merge_tree_idle_parts_update_seconds, 3600, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1619:watch in the shared merge tree. Only available in ClickHouse Cloud
+src/Storages/MergeTree/MergeTreeSettings.cpp:1621:    DECLARE(UInt64, shared_merge_tree_max_outdated_parts_to_process_at_once, 1000, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1625:    DECLARE(UInt64, shared_merge_tree_outdated_parts_group_size, 2, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1629:    DECLARE(UInt64, shared_merge_tree_postpone_next_merge_for_locally_merged_parts_rows_threshold, 1000000, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1633:    DECLARE(UInt64, shared_merge_tree_postpone_next_merge_for_locally_merged_parts_ms, 0, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1638:    DECLARE(UInt64, shared_merge_tree_range_for_merge_window_size, 10, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1643:    DECLARE(Bool, shared_merge_tree_use_too_many_parts_count_from_virtual_parts, 0, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1647:    DECLARE(Bool, shared_merge_tree_create_per_replica_metadata_nodes, false, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1651:    DECLARE(Bool, shared_merge_tree_use_metadata_hints_cache, true, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1655:    DECLARE(Bool, shared_merge_tree_use_blobs_list_for_parts, false, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1656:Store parts of a SharedMergeTree table (both Wide and Compact) as a single
+src/Storages/MergeTree/MergeTreeSettings.cpp:1661:    DECLARE(UInt64, shared_merge_tree_blobs_list_inline_file_max_bytes, 0, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1667:shared_merge_tree_use_blobs_list_for_parts). Only available in ClickHouse Cloud.
+src/Storages/MergeTree/MergeTreeSettings.cpp:1669:    DECLARE(Bool, shared_merge_tree_try_fetch_part_in_memory_data_from_replicas, false, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1673:    DECLARE(Bool, shared_merge_tree_try_fetch_part_in_memory_data_from_replicas_on_startup, false, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1677:    DECLARE(Milliseconds, shared_merge_tree_update_replica_flags_delay_ms, 30000, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1680:    DECLARE(Seconds, shared_merge_tree_replica_set_max_lifetime_seconds, 1800, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1685:    DECLARE(Seconds, shared_merge_tree_inactive_replica_cutoff_seconds, 0, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:1693:Background task which reduces blocking parts for shared merge tree tables.
+src/Storages/MergeTree/MergeTreeSettings.cpp:2142:    DECLARE(Bool, shared_merge_tree_enable_keeper_parts_extra_data, true, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:2145:    DECLARE(Bool, shared_merge_tree_activate_coordinated_merges_tasks, false, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:2147:shared_merge_tree_enable_coordinated_merges=0 because this will populate merge coordinator
+src/Storages/MergeTree/MergeTreeSettings.cpp:2150:    DECLARE(Bool, shared_merge_tree_enable_coordinated_merges, true, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:2153:    DECLARE(UInt64Auto, shared_merge_tree_merge_coordinator_merges_prepare_count, Field("auto"), R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:2157:    DECLARE(Milliseconds, shared_merge_tree_merge_coordinator_fetch_fresh_metadata_period_ms, 10000, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:2160:    DECLARE(UInt64, shared_merge_tree_merge_coordinator_max_merge_request_size, 20, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:2163:    DECLARE(Milliseconds, shared_merge_tree_merge_coordinator_election_check_period_ms, 30000, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:2166:    DECLARE(Milliseconds, shared_merge_tree_merge_coordinator_min_period_ms, 1, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:2169:    DECLARE(Milliseconds, shared_merge_tree_merge_coordinator_max_period_ms, 10000, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:2172:    DECLARE(Float, shared_merge_tree_merge_coordinator_factor, 1.1f, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:2175:    DECLARE(MergeCoordinatorDistributionAlgorithm, shared_merge_tree_merge_coordinator_distribution_algorithm, MergeCoordinatorDistributionAlgorithm::SAINTE_LAGUE, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:2183:    DECLARE(Milliseconds, shared_merge_tree_merge_worker_fast_timeout_ms, 100, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:2186:    DECLARE(Milliseconds, shared_merge_tree_merge_worker_regular_timeout_ms, 10000, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:2270:Notify newest block number to SharedJoin or SharedSet. Only in ClickHouse Cloud.
+src/Storages/MergeTree/MergeTreeSettings.cpp:2272:    DECLARE(UInt64, shared_merge_tree_virtual_parts_discovery_batch, 1, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:2275:    DECLARE(Bool, shared_merge_tree_enable_automatic_empty_partitions_cleanup, true, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:2278:    DECLARE(Seconds, shared_merge_tree_empty_partition_lifetime, 86400, R"(
+src/Storages/MergeTree/MergeTreeSettings.cpp:2483:    MAKE_OBSOLETE_MERGE_TREE_SETTING(M, Bool, shared_merge_tree_virtual_parts_partition_atomic_discovery, true) \
+src/Storages/MergeTree/MergeTreeSettings.cpp:2669:    if ((*this)[MergeTreeSetting::shared_merge_tree_range_for_merge_window_size] < 1)
+src/Storages/MergeTree/MergeTreeSettings.cpp:2673:            "shared_merge_tree_range_for_merge_window_size: value {} makes no sense",
+src/Storages/MergeTree/MergeTreeSettings.cpp:2674:            (*this)[MergeTreeSetting::shared_merge_tree_range_for_merge_window_size].value);
+src/Storages/MergeTree/MergeTreeSettings.cpp:3204:    /// SharedMergeTree additionally allows altering the index granularity: each part carries its
+src/Storages/MergeTree/MergeTreeSettings.cpp:3207:    /// setting added to `isReadonlySetting` does not silently stay alterable on SharedMergeTree.
+src/Storages/MergeTree/registerStorageMergeTree.cpp:4489:Create tables using [`MergeTree`](/reference/engines/table-engines/mergetree-family/mergetree) without replication arguments. The system internally rewrites [`MergeTree`](/reference/engines/table-engines/mergetree-family/mergetree) to [`SharedMergeTree`](/products/cloud/features/infrastructure/shared-merge-tree) for replication and data distribution.
+src/Storages/ObjectStorageQueue/registerQueueStorage.cpp:11:#include <Interpreters/SharedDatabaseCatalog.h>
+src/Storages/ObjectStorageQueue/registerQueueStorage.cpp:190:        && !SharedDatabaseCatalog::isInitialQuery(args.getLocalContext());
+src/Storages/StorageKeeperMap.cpp:80:#include <Interpreters/SharedDatabaseCatalog.h>
+src/Storages/StorageKeeperMap.cpp:1165:    /// In case of Shared Catalog, table data in ZooKeeper will be dropped separately
+src/Storages/StorageKeeperMap.cpp:1166:    do_not_drop_table_data_in_keeper = SharedDatabaseCatalog::initialized() && SharedDatabaseCatalog::instance().isTableInLocalDropOrDetachQueue(getStorageID().uuid);
+src/Storages/StorageKeeperMap.cpp:1952:    bool override_metadata = client_info.is_shared_catalog_internal && !SharedDatabaseCatalog::isInitialQuery(args.getLocalContext());
+src/Storages/StorageMergeTree.cpp:91:    extern const char storage_shared_merge_tree_mutate_pause_before_wait[];
+src/Storages/StorageMergeTree.cpp:1185:        FailPointInjection::pauseFailPoint(FailPoints::storage_shared_merge_tree_mutate_pause_before_wait);
+src/Storages/System/StorageSystemClusters.cpp:14:#include <Interpreters/SharedDatabaseCatalog.h>
+src/Storages/System/StorageSystemClusters.cpp:43:        {"is_shared_catalog_cluster", std::make_shared<DataTypeUInt8>(), "Bool indicating if the cluster belongs to shared catalog."},
+src/Storages/System/StorageSystemClusters.cpp:80:    if (SharedDatabaseCatalog::initialized())
+src/Storages/System/StorageSystemClusters.cpp:82:        auto cluster_name = SharedDatabaseCatalog::instance().getClusterName();
+src/Storages/System/StorageSystemClusters.cpp:83:        if (auto catalog_cluster = SharedDatabaseCatalog::instance().getCluster(cluster_name))
+src/Storages/System/StorageSystemClusters.cpp:85:                         [catalog_cluster]() -> ReplicasInfo { return SharedDatabaseCatalog::instance().tryGetReplicasInfo(catalog_cluster); });
+src/Storages/System/StorageSystemClusters.cpp:87:        auto all_groups_cluster_name = SharedDatabaseCatalog::ALL_GROUPS_CLUSTER_PREFIX + cluster_name;
+src/Storages/System/StorageSystemClusters.cpp:88:        if (auto catalog_cluster = SharedDatabaseCatalog::instance().getCluster(all_groups_cluster_name))
+src/Storages/System/StorageSystemClusters.cpp:90:                         [catalog_cluster]() -> ReplicasInfo { return SharedDatabaseCatalog::instance().tryGetReplicasInfo(catalog_cluster); });
+src/Storages/System/StorageSystemDroppedTables.cpp:12:#include <Interpreters/SharedDatabaseCatalog.h>
+src/Storages/System/StorageSystemReplicas.h:15:class StorageSharedMergeTree;
+src/Storages/System/StorageSystemReplicas.h:24:    using TPools = StatusRequestsPools<StorageReplicatedMergeTree, StorageSharedMergeTree>;
+src/Storages/TimeSeries/normalizeTimeSeriesDefinition.cpp:768:                engine_name = "SharedMergeTree";
+src/Storages/tests/gtest_streaming_storage_registry.cpp:70:/// SharedDatabaseCatalog::applyState renames streaming tables in sequence.

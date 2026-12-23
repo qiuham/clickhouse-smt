@@ -281,5 +281,19 @@ for _attempt in $(seq 1 15); do
 done
 check "pooled session expiry recovers and data stays visible" "120|1" "$(wait_eq 9601 "SELECT sum(c1) FROM d.sp WHERE id <= 10" 120 60)|$(wait_eq 9606 "SELECT countIf(id = 12) > 0 FROM d.sp" 1 60)"
 
+echo "== the updates of the followers do not read all the replicas, and the watches do not pile up"
+mkall rs "$FAST, $LEAD"
+qp 9601 "INSERT INTO d.rs (id, c1) $S VALUES (0, 0)"; wait_eq 9606 "SELECT count() FROM d.rs" 1 60 >/dev/null; sleep 5
+rsreads() { local t=0 p; for p in 9601 9602 9603 9604 9605 9606; do t=$((t + $(qp $p "SELECT sum(value) FROM system.events WHERE event = 'SharedMergeTreeReplicaSetUpdatesFromZooKeeper'"))); done; echo $t; }
+watches() { qp 9606 "SELECT value FROM system.metrics WHERE metric = 'ZooKeeperWatch'"; }
+for t in $(qp 9601 "SELECT name FROM system.tables WHERE database = 'd' AND engine = 'SharedMergeTree' AND name != 'rs'"); do for p in 9601 9602 9603 9604 9605 9606; do qp $p "DETACH TABLE d.$t" >/dev/null 2>&1; done; done
+sleep 3; I0=$(rsreads); sleep 15; IDLE=$(( $(rsreads) - I0 ))   # the background tasks, per 15 s
+R0=$(rsreads); W0=$(watches); T0=$SECONDS
+for i in $(seq 1 60); do qp 9601 "INSERT INTO d.rs (id, c1) $S VALUES ($i, $i)"; done
+check "the last follower has all rows" "61" "$(wait_eq 9606 "SELECT count() FROM d.rs" 61 60)"
+R1=$(rsreads); W1=$(watches); echo "info: replica set reads $R0 -> $R1, watches of s6 $W0 -> $W1 in $((SECONDS - T0)) s"
+DT=$((SECONDS - T0)); echo "info: idle $IDLE per 15 s, with the inserts $((R1 - R0)) in $DT s"
+check "watches of a follower do not grow with the inserts" "1" "$([ $((W1 - W0)) -lt 30 ] && echo 1 || echo "$W0 -> $W1")"
+
 echo "info: LOGICAL_ERROR in logs: $(cat $T/s1/server.err.log $T/s2/server.err.log $T/s3/server.err.log $T/s4/server.err.log $T/s5/server.err.log $T/s6/server.err.log 2>/dev/null | grep -c LOGICAL_ERROR)"
 echo "PASS=$PASS FAIL=$FAIL"

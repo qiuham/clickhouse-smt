@@ -1,0 +1,94 @@
+tests/queries/0_stateless/00062_replicated_merge_tree_alter_zookeeper_long.sql:3:-- no-shared-merge-tree: implemented another test
+tests/queries/0_stateless/00083_create_merge_tree_zookeeper_long.sql:3:-- no-shared-merge-tree implemented another test
+tests/queries/0_stateless/00121_drop_column_zookeeper.sql:3:-- no-shared-merge-tree: implemented replacement
+tests/queries/0_stateless/00215_primary_key_order_zookeeper_long.sql:3:-- no-shared-merge-tree: implemented replacement
+tests/queries/0_stateless/00226_zookeeper_deduplication_and_unexpected_parts_long.sql:3:-- no-shared-merge-tree: implemented replacement
+tests/queries/0_stateless/00236_replicated_drop_on_non_leader_zookeeper_long.sql:3:-- no-shared-merge-tree: implemented replacement
+tests/queries/0_stateless/00446_clear_column_in_partition_concurrent_zookeeper.sh:7:# no-shared-merge-tree -- old syntax
+tests/queries/0_stateless/00446_clear_column_in_partition_zookeeper_long.sql:2:-- no-shared-merge-tree: different sychronization, replaced with another test
+tests/queries/0_stateless/00502_custom_partitioning_replicated_zookeeper_long.sql:2:-- no-shared-merge-tree: different synchronization
+tests/queries/0_stateless/00509_extended_storage_definition_syntax_zookeeper.sql:2:-- no-shared-merge-tree: boring test, nothing new
+tests/queries/0_stateless/00623_replicated_truncate_table_zookeeper_long.sql:2:-- no-shared-merge-tree: require sync replica, added new test
+tests/queries/0_stateless/00652_replicated_mutations_zookeeper.sh:4:# no-shared-merge-tree: implemented separate test
+tests/queries/0_stateless/00715_fetch_merged_or_mutated_part_zookeeper.sh:3:# no-shared-merge-tree: no fetches in shared merge tree
+tests/queries/0_stateless/00754_alter_modify_order_by_replicated_zookeeper_long.sql:3:-- no-shared-merge-tree -- old syntax not supported, for new syntax additional test
+tests/queries/0_stateless/00814_replicated_minimalistic_part_header_zookeeper.sh:3:# no-shared-merge-tree -- non minimalistic header is not supported
+tests/queries/0_stateless/00834_kill_mutation_replicated_zookeeper.sh:4:# no-shared-merge-tree: kill mutation looks different for shared merge tree, implemented another test
+tests/queries/0_stateless/00925_zookeeper_empty_replicated_merge_tree_optimize_final_long.sh:4:# no-shared-merge-tree: implemented another test with new syntax
+tests/queries/0_stateless/00953_zookeeper_suetin_deduplication_bug.sh:4:# no-shared-merge-tree: relies on zookeeper structure of rmt
+tests/queries/0_stateless/01013_sync_replica_timeout_zookeeper.sh:3:# no-shared-merge-tree: impossible to stop fetches
+tests/queries/0_stateless/01017_mutations_with_nondeterministic_functions_zookeeper.sh:3:# no-shared-merge-tree: non determenistic is just allowed with shared merge tree
+tests/queries/0_stateless/01045_zookeeper_system_mutations_with_parts_names.sh:3:# no-shared-merge-tree -- we have similar tests for SMT
+tests/queries/0_stateless/01062_alter_on_mutataion_zookeeper_long.sql:3:-- no-shared-merge-tree: old syntax not allowed
+tests/queries/0_stateless/01155_old_mutation_parts_to_do.sh:4:# no-shared-merge-tree: doesn't rely on max_replicated_mutations_in_queue
+tests/queries/0_stateless/01158_zookeeper_log_long.sql:3:-- no-shared-merge-tree: depends on structure in zookeeper of replicated merge tree
+tests/queries/0_stateless/01164_alter_memory_database.sql:2:-- no-shared-merge-tree: doesn't support databases without UUID
+tests/queries/0_stateless/01165_lost_part_empty_partition.sql:2:-- no-shared-merge-tree: shared merge tree doesn't loose data parts
+tests/queries/0_stateless/01192_rename_database_zookeeper.sh:3:# no-shared-merge-tree: database ordinary not supported
+tests/queries/0_stateless/01319_manual_write_to_replicas_long.sql:2:-- no-shared-merge-tree: not possible to stop replicated sends
+tests/queries/0_stateless/01320_create_sync_race_condition_zookeeper.sh:3:# no-shared-merge-tree: database ordinary not supported for shared merge tree
+tests/queries/0_stateless/01396_inactive_replica_cleanup_nodes_zookeeper.sh:3:# no-shared-merge-tree: depends on zookeeper, specific logs of rmt and so on
+tests/queries/0_stateless/01414_mutations_and_errors_zookeeper.sh:4:# no-shared-merge-tree: kill mutation looks different, implemented another test
+tests/queries/0_stateless/01451_replicated_detach_drop_and_quorum_long.sql:2:-- no-shared-merge-tree: depends on max_replicated_merges_in_queue
+tests/queries/0_stateless/01451_replicated_detach_drop_part_long.sql:3:-- no-shared-merge-tree: depends on max_replicated_merges_in_queue
+tests/queries/0_stateless/01509_parallel_quorum_insert_no_replicas_long.sql:3:-- no-shared-merge-tree: depend on tricks with quorum inserts for replicated mt
+tests/queries/0_stateless/01700_system_zookeeper_path_in.sql:2:-- no-shared-merge-tree: depend on replicated merge tree zookeeper structure
+tests/queries/0_stateless/01715_background_checker_blather_zookeeper_long.sql:2:-- no-shared-merge-tree: no replication queue
+tests/queries/0_stateless/01921_concurrent_ttl_and_normal_merges_zookeeper_long.sh:3:# no-shared-merge-tree -- replace with other test (this one checks queue)
+tests/queries/0_stateless/02125_many_mutations.sh:3:# no-shared-merge-tree -- this test is too slow
+tests/queries/0_stateless/02125_many_mutations_2.sh:3:# no-shared-merge-tree -- this test is too slow
+tests/queries/0_stateless/02221_system_zookeeper_unrestricted.sh:3:# no-shared-merge-tree: depend on specific paths created by replicated tables
+tests/queries/0_stateless/02221_system_zookeeper_unrestricted_like.sh:3:# no-shared-merge-tree: depend on specific paths created by replicated tables
+tests/queries/0_stateless/02319_sql_standard_create_drop_index.sql:3:-- no-shared-merge-tree: sync replica won't wait for metadata mutations
+tests/queries/0_stateless/02377_majority_insert_quorum_zookeeper_long.sql:5:-- no-shared-merge-tree: no quorum inserts
+tests/queries/0_stateless/02378_part_log_profile_events_replicated.sql:2:-- no-shared-merge-tree: depend on events for replicatied merge tree
+tests/queries/0_stateless/02440_mutations_finalization.sh:3:# no-shared-merge-tree -- SMT doesn't assign mutations when merges are stopped.
+tests/queries/0_stateless/02441_alter_delete_and_drop_column.sql:2:-- no-shared-merge-tree: depend on system.replication_queue
+tests/queries/0_stateless/02442_auxiliary_zookeeper_endpoint_id.sql:2:-- no-shared-merge-tree -- shared merge tree doesn't support aux zookeepers
+tests/queries/0_stateless/02448_clone_replica_lost_part.sh:3:# no-shared-merge-tree: depend on replication queue/fetches
+tests/queries/0_stateless/02454_create_table_with_custom_disk.sh:3:# no-shared-merge-tree: custom disk
+tests/queries/0_stateless/02481_async_insert_race_long.sh:3:# no-shared-merge-tree: heavy-weight test which doesn't test shared merge tree
+tests/queries/0_stateless/02482_load_parts_refcounts.sh:3:# no-shared-merge-tree: SharedMergeTree doesn't load inactive parts to memory after restart
+tests/queries/0_stateless/02491_part_log_has_table_uuid.sh:3:# no-shared-merge-tree: the wait below drives cleanup with SYSTEM START CLEANUP, and
+tests/queries/0_stateless/02555_davengers_rename_chain.sh:4:# no-shared-merge-tree -- have separate test for it
+tests/queries/0_stateless/02735_system_zookeeper_auxiliary.sql:2:-- no-shared-merge-tree -- smt doesn't support aux zookeepers
+tests/queries/0_stateless/02735_system_zookeeper_connection.sql:2:-- no-shared-merge-tree -- smt doesn't support aux zookeepers
+tests/queries/0_stateless/02887_insert_quorum_wo_keeper_retries.sql:3:# no-shared-merge-tree: quorum logic is specifit to replicated tables
+tests/queries/0_stateless/02919_insert_meet_eternal_hardware_error.sql:2:-- no-shared-merge-tree: This failure injection is only RMT specific
+tests/queries/0_stateless/02950_part_log_bytes_uncompressed.sh:4:# no-shared-merge-tree: the wait below drives cleanup with SYSTEM START CLEANUP, and
+tests/queries/0_stateless/03005_nullif_index_pruning.sql:2:-- no-shared-merge-tree: in private CI jobs (meta storage in keeper) the merged part of t_nullif_skip_index
+tests/queries/0_stateless/03047_on_fly_mutations_events_2.sh:3:# no-shared-merge-tree - this test relies that there are different
+tests/queries/0_stateless/03100_lwu_54_patch_merge_spanning_part_version.sh:3:# no-shared-merge-tree: relies on the merge assignment of ReplicatedMergeTree
+tests/queries/0_stateless/03100_lwu_58_pruning_empty_partition_zookeeper.sh:6:# no-shared-merge-tree: the failpoint is in the `ReplicatedMergeTree` block allocation path.
+tests/queries/0_stateless/03229_query_condition_cache_tables_without_uuid.sql:3:-- no-shared-merge-tree: doesn't support databases without UUID
+tests/queries/0_stateless/04000_empty_part_stale_tmp_dir.sh:4:# no-shared-merge-tree -- the covering-empty-part path being tested is for plain MergeTree.
+tests/queries/0_stateless/04005_dedup_cleanup_consistent_across_directories.sh:4:# no-shared-merge-tree: relies on zookeeper structure of rmt
+tests/queries/0_stateless/04036_replicated_table_race_creation_removal.sh:5:# no-shared-merge-tree: The failpoints are injected in StorageReplicatedMergeTree::removeTableNodesFromZooKeeper;
+tests/queries/0_stateless/04062_table_readonly_replicated.sh:3:# no-shared-merge-tree: the test checks that `table_readonly` is rejected specifically for
+tests/queries/0_stateless/04150_move_partition_inconsistent_granularity.sql:2:-- no-shared-merge-tree: in Cloud/private CI ReplicatedMergeTree is substituted by
+tests/queries/0_stateless/04235_streaming_queries_alter_projection_rejected.sh:3:# no-shared-merge-tree: STREAM reads are only exercised on plain MergeTree here, like the other streaming .sh tests.
+tests/queries/0_stateless/04327_replicated_dedup_conflict_part_name_missing.sql:3:-- no-shared-merge-tree: the failpoint is specific to ReplicatedMergeTreeSink.
+tests/queries/0_stateless/04328_create_or_replace_size_check_toctou.sh:7:# no-shared-merge-tree: Cloud-only engine; the size check path differs.
+tests/queries/0_stateless/04341_timeseries_drop_in_replicated_database.sh:4:# no-shared-merge-tree: SharedMergeTree-backed inner tables use a different drop path.
+tests/queries/0_stateless/04405_mergetree_compact_cancel_after_finish.sql:3:-- no-shared-merge-tree: the quorum INSERT path and the failpoint are specific to ReplicatedMergeTree
+tests/queries/0_stateless/04498_alter_table_with_custom_disk.sh:3:# no-shared-merge-tree: custom disk
+tests/queries/0_stateless/04506_check_table_retryable_zk_error.sql:9:-- no-shared-merge-tree.
+tests/queries/0_stateless/04538_packed_clone_hardlinks_data_packed.sh:4:# no-shared-merge-tree: uses plain MergeTree on local storage.
+tests/queries/0_stateless/04603_replicated_part_check_cancel_removed_parts_race.sh:4:# no-shared-merge-tree: the failpoint is injected in ReplicatedMergeTreePartCheckThread; SharedMergeTree uses a different code path.
+tests/queries/0_stateless/04604_replicated_part_check_cancel_enqueue_race.sh:4:# no-shared-merge-tree: the failpoint is injected in ReplicatedMergeTreePartCheckThread; SharedMergeTree uses a different code path.
+tests/queries/0_stateless/04628_system_replicas_dots_in_names.sh:3:# no-shared-merge-tree, no-replicated-database: tables without UUIDs exist only in an Ordinary database.
+tests/queries/0_stateless/04658_replicated_mutations_finish_time_zookeeper.sh:4:# no-shared-merge-tree: checks per-replica mutation finalization of ReplicatedMergeTree.
+tests/queries/0_stateless/04665_part_minmax_block_columns_after_reload.sql:2:-- no-shared-merge-tree: RMT/SMT allocate block numbers starting from 0
+tests/queries/0_stateless/04671_part_minmax_block_columns_legacy_repair.sql:2:-- no-shared-merge-tree: RMT/SMT allocate block numbers starting from 0
+tests/queries/0_stateless/04727_part_minmax_block_columns_legacy_repair_merged.sql:2:-- no-shared-merge-tree: RMT/SMT allocate block numbers starting from 0
+tests/queries/0_stateless/04757_part_minmax_block_columns_setting_widened.sql:2:-- no-shared-merge-tree: RMT/SMT allocate block numbers starting from 0
+tests/queries/0_stateless/04843_part_minmax_block_columns_setting_widened_merge.sql:2:-- no-shared-merge-tree: RMT/SMT allocate block numbers starting from 0
+tests/queries/0_stateless/05053_replicated_max_logs_to_keep_zero.sh:3:# no-shared-merge-tree: the setting bounds the ReplicatedMergeTree log, which SharedMergeTree does not have
+tests/queries/0_stateless/05153_alias_truncate_lock.sh:5:# no-shared-merge-tree, memory-engine: the fixture assertion pins each engine name, and the
+tests/queries/0_stateless/05227_load_outdated_parts_retryable_error.sql:2:-- no-shared-merge-tree: SharedMergeTree doesn't load inactive parts to memory after restart
+tests/queries/0_stateless/05228_load_outdated_parts_cancel_on_detach.sh:3:# no-shared-merge-tree: SharedMergeTree doesn't load inactive parts to memory after restart
+tests/queries/0_stateless/05457_part_check_ignores_query_cancellation.sh:5:# no-shared-merge-tree: the table pins a private cache disk, and SharedMergeTree requires a keeper-metadata disk.
+tests/queries/0_stateless/05480_replicated_deduplication_window_cleanup_batches.sh:4:# no-shared-merge-tree: relies on the ZooKeeper layout of ReplicatedMergeTree
+tests/queries/0_stateless/05494_attach_as_replicated_requires_table_engine_grant.sh:4:# no-shared-merge-tree: the tables must keep the engines they are created with.
+tests/queries/0_stateless/05618_load_outdated_parts_schedule_error.sql:2:-- no-shared-merge-tree: SharedMergeTree doesn't load inactive parts to memory after restart
+tests/queries/0_stateless/4061_truncate_many_dedup_blocks.sh:3:# no-shared-merge-tree: depends on the ZooKeeper layout of ReplicatedMergeTree dedup blocks

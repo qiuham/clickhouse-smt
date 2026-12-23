@@ -22,7 +22,7 @@ done
 
 echo "== 1. create, register, activate"
 check "engine" "SharedMergeTree" "$(q1 "SELECT engine FROM system.tables WHERE database = 'd' AND name = 't'")"
-check "table nodes" "['alter_partition_version','block_numbers','columns','condemned_parts','deduplication_hashes','lightweight_updates','memo_ids','merge_coordinator','metadata','mutations','outdated_parts','parts','parts_update_leaders','path_on_disk','replicas','snapshot_parts','virtual_parts']" \
+check "table nodes" "['alter_history','alter_partition_version','block_numbers','columns','condemned_parts','deduplication_hashes','lightweight_updates','memo_ids','merge_coordinator','metadata','mutations','outdated_parts','parts','parts_update_leaders','path_on_disk','replicas','snapshot_parts','virtual_parts']" \
     "$(q1 "SELECT arraySort(groupArray(name)) FROM system.zookeeper WHERE path = '$ZP'")"
 check "path_on_disk is not the local path" "1" "$(q1 "SELECT value LIKE 'shared_merge_tree/%' FROM system.zookeeper WHERE path = '$ZP' AND name = 'path_on_disk'")"
 check "replica nodes" "['creator_info','flags','host','is_active','metadata_version','mutations_pointer']" \
