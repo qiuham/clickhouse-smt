@@ -72,25 +72,22 @@ void StorageSharedMergeTree::syncForSequentialConsistency(ContextPtr query_conte
 
     mutations.update(zookeeper, {});
 
-    const UInt64 initial_backoff = query_context->getSettingsRef()[Setting::shared_merge_tree_sequential_consistency_initial_parts_update_backoff_ms];
-    const UInt64 max_backoff = query_context->getSettingsRef()[Setting::shared_merge_tree_sequential_consistency_max_parts_update_backoff_ms];
-    const UInt64 max_retries = query_context->getSettingsRef()[Setting::shared_merge_tree_sequential_consistency_parts_update_max_retries];
-    UInt64 backoff = std::max<UInt64>(initial_backoff, 1);
-    /// At least one attempt (max_retries == 0 still refreshes once). Only these settings decide the number and the delays.
-    for (UInt64 retry = 0; retry <= max_retries; ++retry)
-    {
-        if (parts_updater.tryUpdateFromKeeper() && parts_updater.getAppliedViewZxid() >= target_view_zxid)
-            return;
-        if (shutdown_called || partial_shutdown_event.tryWait(0))
-            throw Exception(ErrorCodes::ABORTED, "The table is shut down while waiting for sequential consistency");
-        if (auto element = query_context->getProcessListElementSafe())
-            element->checkTimeLimit();
-        if (retry == max_retries)
-            break;
-        sleepForMilliseconds(backoff);
-        backoff = std::min(backoff * 2, max_backoff);
-    }
-    throw Exception(ErrorCodes::UNFINISHED, "SharedMergeTree: cannot reach sequential consistency on this replica");
+    /// Only these settings decide the number of the attempts and the delays (max_retries == 0 still refreshes once).
+    const auto & settings = query_context->getSettingsRef();
+    const SharedMergeTreePartsUpdater::SyncPolicy policy{
+        .max_retries = settings[Setting::shared_merge_tree_sequential_consistency_parts_update_max_retries],
+        .initial_backoff_ms = settings[Setting::shared_merge_tree_sequential_consistency_initial_parts_update_backoff_ms],
+        .max_backoff_ms = settings[Setting::shared_merge_tree_sequential_consistency_max_parts_update_backoff_ms]};
+    parts_updater.updateUntil(policy,
+        [&](const auto & result) { return result.complete && parts_updater.getAppliedViewZxid() >= target_view_zxid; },
+        [&]
+        {
+            if (shutdown_called || partial_shutdown_event.tryWait(0))
+                throw Exception(ErrorCodes::ABORTED, "The table is shut down while waiting for sequential consistency");
+            /// The context of the caller, which may not be the one of this thread.
+            if (auto element = query_context->getProcessListElementSafe())
+                SharedMergeTreePartsUpdater::checkQuery(*element);
+        });
 }
 
 PartitionIdToMaxBlockPtr StorageSharedMergeTree::readMaxBlockNumbersFromKeeper() const

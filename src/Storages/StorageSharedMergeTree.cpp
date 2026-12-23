@@ -98,6 +98,7 @@ namespace FailPoints
     extern const char smt_check_part_pause_in_check_data[];
     extern const char smt_check_part_pause_after_check_data[];
     extern const char smt_merge_mutate_intention_freeze_in_destructor[];
+    extern const char smt_simulate_part_removed_during_load[];
     extern const char smt_sleep_in_schedule_data_processing_job[];
     extern const char smt_sleep_in_constructor[];
 }
@@ -144,6 +145,7 @@ namespace ErrorCodes
     extern const int BAD_ARGUMENTS;
     extern const int BAD_TTL_EXPRESSION;
     extern const int CANNOT_ASSIGN_OPTIMIZE;
+    extern const int FILE_DOESNT_EXIST;
     extern const int INCOMPATIBLE_COLUMNS;
     extern const int LOGICAL_ERROR;
     extern const int NO_SUCH_DATA_PART;
@@ -2140,6 +2142,12 @@ bool StorageSharedMergeTree::tryFetchPartMetadataFromPeers(
 MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::loadSharedPartObject(const String & part_name, const String & record, bool metadata_cache_updated,
     const std::map<String, String> * file_content_overrides)
 {
+    /// Official name only; what it does here is [推断]. Every load of a part from the shared tree comes here.
+    fiu_do_on(FailPoints::smt_simulate_part_removed_during_load,
+    {
+        throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "Injected: part {} was removed while it was loaded", part_name);
+    });
+
     auto part_info = MergeTreePartInfo::fromPartName(part_name, format_version);
     auto disk = getSharedDisk();
     const String part_path = fs::path(relative_data_path) / part_name;
@@ -2673,7 +2681,7 @@ bool StorageSharedMergeTree::optimize(
     auto refresh_view = [&]
     {
         ProfileEvents::increment(ProfileEvents::SharedMergeTreeVirtualPartsUpdatesForMergesOrStatus);
-        parts_updater.updateFromKeeper(/*force=*/ true);
+        parts_updater.updateFromKeeper();
     };
     if (partition)
         partition_ids.push_back(getPartitionIDFromQuery(partition, query_context));
@@ -2888,7 +2896,7 @@ void StorageSharedMergeTree::syncReplica(SyncReplicaMode mode, const std::unorde
     if (mode == SyncReplicaMode::PULL)
         parts_updater.pullVirtualParts();
     else
-        parts_updater.updateFromKeeper(/*force=*/ true);
+        parts_updater.updateFromKeeper();
 }
 
 IStorage::DataValidationTasksPtr StorageSharedMergeTree::getCheckTaskList(
@@ -2899,7 +2907,7 @@ IStorage::DataValidationTasksPtr StorageSharedMergeTree::getCheckTaskList(
     /// replicas are loaded first (a part is loaded here in the background, stateless fix plan section 22); a readonly table
     /// checks its local parts, as RMT, without Keeper.
     if (!is_readonly)
-        parts_updater.updateFromKeeper(/*force=*/ true);
+        parts_updater.updateFromKeeper();
     DataPartsVector data_parts;
     if (const auto * partition_opt = std::get_if<ASTPtr>(&check_task_filter))
     {
@@ -3315,7 +3323,7 @@ void StorageSharedMergeTree::attachRestoredParts(MutableDataPartsVector && parts
     background_operations_assignee.trigger();
     try
     {
-        parts_updater.updateFromKeeper(/*force=*/ true);
+        parts_updater.updateFromKeeper();
     }
     catch (...)
     {

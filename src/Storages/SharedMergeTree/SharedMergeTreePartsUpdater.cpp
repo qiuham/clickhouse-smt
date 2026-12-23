@@ -5,8 +5,10 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeInterserverEndpoints.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeAddress.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Storages/MergeTree/checkDataPart.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/ProcessList.h>
+#include <IO/S3Common.h>
 #include <Common/CurrentThread.h>
 #include <Common/ThreadStatus.h>
 #include <Core/BackgroundSchedulePool.h>
@@ -21,6 +23,9 @@
 #include <Storages/MergeTree/IExecutableTask.h>
 #include <base/scope_guard.h>
 #include <base/sleep.h>
+
+#include <algorithm>
+#include <string_view>
 
 
 namespace ProfileEvents
@@ -58,6 +63,9 @@ namespace ErrorCodes
 {
     extern const int UNFINISHED;
     extern const int ABORTED;
+    extern const int DIRECTORY_DOESNT_EXIST;
+    extern const int FILE_DOESNT_EXIST;
+    extern const int NO_FILE_IN_DATA_PART;
 }
 
 namespace MergeTreeSetting
@@ -81,6 +89,61 @@ namespace
 {
 
 constexpr size_t MAX_FORCED_ATTEMPTS = 10;
+/// Instead of a backoff setting of 0, which would make a busy loop.
+constexpr UInt64 MIN_BACKOFF_MS = 10;
+/// A sleep of a query is checked for a cancellation this often.
+constexpr UInt64 SLEEP_SLICE_MS = 100;
+/// The backoff settings can be any number, the clock would overflow.
+constexpr UInt64 MAX_LOAD_POSTPONE_MS = 24 * 3600 * 1000;
+
+/// The next delay of every retry here: doubled without overflow, never above the maximum (the first one too).
+UInt64 nextBackoff(UInt64 previous, UInt64 initial, UInt64 max)
+{
+    const UInt64 limit = max ? max : MIN_BACKOFF_MS;
+    if (previous == 0)
+        return std::min(initial ? initial : MIN_BACKOFF_MS, limit);
+    return previous > limit / 2 ? limit : previous * 2;
+}
+
+void sleepInterruptibly(UInt64 milliseconds, const std::function<void()> & check_interrupted)
+{
+    while (milliseconds)
+    {
+        const UInt64 slice = std::min(milliseconds, SLEEP_SLICE_MS);
+        sleepForMilliseconds(slice);
+        milliseconds -= slice;
+        check_interrupted();
+    }
+}
+
+/// Whether a failed load may succeed when it is repeated. A file that is not there is not a proof of a damaged part: the part was
+/// removed after the view was read, or the object storage does not show a new object yet. Such an error can also mean a part
+/// that is really damaged, so the number of the attempts is limited everywhere.
+bool isRetryableLoadError(std::exception_ptr error)
+{
+    if (isRetryableException(error))
+        return true;
+    try
+    {
+        std::rethrow_exception(error);
+    }
+#if USE_AWS_S3
+    catch (const S3Exception & e)
+    {
+        return e.getS3ErrorCode() == Aws::S3::S3Errors::NO_SUCH_KEY;
+    }
+#endif
+    catch (const Exception & e)
+    {
+        return e.code() == ErrorCodes::FILE_DOESNT_EXIST
+            || e.code() == ErrorCodes::DIRECTORY_DOESNT_EXIST
+            || e.code() == ErrorCodes::NO_FILE_IN_DATA_PART;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
 
 /// Reads the records of the partitions together: the stats before with the names, the records, the stats after. A partition is
 /// taken only if its stat did not change meanwhile (design 5.4, first stage, item 3); each is decided on its own.
@@ -153,17 +216,28 @@ SharedMergeTreePartsUpdater::SharedMergeTreePartsUpdater(StorageSharedMergeTree 
 {
     task = storage.getContext()->getSchedulePool()->createTask(storage.getStorageID(), log_name, [this]{ run(); });
     task->deactivate();
+    load_retry_task = storage.getContext()->getSchedulePool()->createTask(storage.getStorageID(), log_name + " (retry of loads)", [this]
+    {
+        {
+            std::lock_guard lock(fetches_mutex);
+            load_retry_deadline.reset();   /// The run of the assignee sets the next one.
+        }
+        storage.background_operations_assignee.trigger();
+    });
+    load_retry_task->deactivate();
 }
 
 void SharedMergeTreePartsUpdater::start()
 {
     backoff_ms = 0;
+    load_retry_task->activate();
     task->activateAndSchedule();
 }
 
 void SharedMergeTreePartsUpdater::stop()
 {
     task->deactivate();
+    load_retry_task->deactivate();
     /// Called after the background executor dropped the tasks of the table (partialShutdown).
     clearLoaded();
 }
@@ -242,9 +316,8 @@ void SharedMergeTreePartsUpdater::run()
     catch (...)
     {
         tryLogCurrentException(log, "Failed to update the parts from Keeper");
-        backoff_ms = backoff_ms
-            ? std::min<UInt64>(backoff_ms * 2, (*settings)[MergeTreeSetting::shared_merge_tree_max_parts_update_backoff_ms])
-            : (*settings)[MergeTreeSetting::shared_merge_tree_initial_parts_update_backoff_ms];
+        backoff_ms = nextBackoff(backoff_ms, (*settings)[MergeTreeSetting::shared_merge_tree_initial_parts_update_backoff_ms],
+            (*settings)[MergeTreeSetting::shared_merge_tree_max_parts_update_backoff_ms]);
         task->scheduleAfter(backoff_ms);
     }
 }
@@ -274,46 +347,121 @@ bool SharedMergeTreePartsUpdater::pullVirtualPartsDirect()
     return false;
 }
 
-bool SharedMergeTreePartsUpdater::tryUpdateFromKeeper(bool startup)
+SharedMergeTreePartsUpdater::SyncPolicy SharedMergeTreePartsUpdater::getForcedPolicy() const
+{
+    const auto settings = storage.getSettings();
+    return {
+        .max_retries = MAX_FORCED_ATTEMPTS - 1,
+        .initial_backoff_ms = (*settings)[MergeTreeSetting::shared_merge_tree_initial_parts_update_backoff_ms],
+        .max_backoff_ms = (*settings)[MergeTreeSetting::shared_merge_tree_max_parts_update_backoff_ms]};
+}
+
+std::function<void()> SharedMergeTreePartsUpdater::makeCheckInterrupted() const
+{
+    /// As RMT leaves its waits (StorageReplicatedMergeTree::waitForReplicaToProcessLogEntry: shutdown_called, checkTimeLimit).
+    /// shutdown_prepared_called: the shutdown sets it before it waits for the restarting thread, which may be here (the
+    /// activation). Not partial_shutdown_event: it is set during the whole activation.
+    QueryStatusPtr process_list_element;
+    if (CurrentThread::isInitialized())
+        if (auto query_context = CurrentThread::get().tryGetQueryContext())
+            process_list_element = query_context->getProcessListElement();
+    return [this, process_list_element]
+    {
+        if (storage.shutdown_called || storage.shutdown_prepared_called)
+            throw Exception(ErrorCodes::ABORTED, "Table is shutting down");
+        if (process_list_element)
+            checkQuery(*process_list_element);
+    };
+}
+
+void SharedMergeTreePartsUpdater::checkQuery(QueryStatus & query)
+{
+    if (!query.checkTimeLimit())
+        throw Exception(ErrorCodes::ABORTED, "The time of the query is over while it waits for the parts of the table to be updated");
+}
+
+bool SharedMergeTreePartsUpdater::isStopping() const
+{
+    if (storage.shutdown_called || storage.shutdown_prepared_called)
+        return true;
+    const auto zookeeper = storage.tryGetZooKeeper();
+    return !zookeeper || zookeeper->expired();
+}
+
+SharedMergeTreePartsUpdater::UpdateResult SharedMergeTreePartsUpdater::tryUpdate(
+    const zkutil::ZooKeeperPtr & zookeeper, const std::function<void()> & check_interrupted, bool startup)
 {
     bool complete = false;
     CatchUpPlan plan;
     {
         std::lock_guard lock(update_mutex);
         /// SYSTEM SYNC REPLICA and the activation read Keeper directly (design 5.10 bypass list).
-        complete = updateVirtualParts(/*force_direct=*/ true);
+        complete = updateVirtualParts(/*force_direct=*/ true, zookeeper);
         /// Before another round begins: the plan is of the whole round just read.
         plan = makePlan();
     }
-    return catchUpLocally(std::move(plan), /*force=*/ true, startup) && complete;
+    auto result = catchUpLocally(plan, zookeeper, check_interrupted, startup);
+    result.complete = result.complete && complete;
+    return result;
 }
 
-bool SharedMergeTreePartsUpdater::updateFromKeeper(bool force, bool startup)
+void SharedMergeTreePartsUpdater::updateUntil(const SyncPolicy & policy, const std::function<bool(const UpdateResult &)> & is_done,
+    const std::function<void()> & check_interrupted, bool startup)
 {
-    /// `force` (SYSTEM SYNC REPLICA, the activation of the replica): both stages must finish with a complete view, or throw.
-    for (size_t attempt = 0;; ++attempt)
+    const auto check_here = makeCheckInterrupted();
+    UInt64 backoff = 0;
+    String earlier_error;
+    for (UInt64 retry = 0;; ++retry)
     {
-        if (!force)
+        /// The session of this attempt and of the wait after it. If it is lost, only the restarting thread replaces it, and that
+        /// thread may be the one that is here (the activation): nothing to wait for.
+        const auto zookeeper = storage.getZooKeeper();
+        const auto check_session = [&zookeeper]
         {
-            bool complete = true;
-            if (!update_blocker.isCancelled())
-            {
-                std::lock_guard lock(update_mutex);
-                complete = updateVirtualParts();
-            }
-            return catchUpLocally(makePlan(), /*force=*/ false) && complete;
+            if (zookeeper->expired())
+                throw zkutil::KeeperException::fromMessage(Coordination::Error::ZSESSIONEXPIRED,
+                    "The session of the table was lost while its parts were updated");
+        };
+        const auto check = [&]
+        {
+            check_here();
+            if (check_interrupted)
+                check_interrupted();
+            check_session();
+        };
+
+        check();
+        const auto result = tryUpdate(zookeeper, check, startup);
+        if (is_done(result))
+        {
+            check_session();
+            return;
         }
-        if (tryUpdateFromKeeper(startup))
-            return true;
-        if (attempt + 1 == MAX_FORCED_ATTEMPTS)
-            throw Exception(ErrorCodes::UNFINISHED, "The parts of table {} kept changing while they were updated",
-                storage.getStorageID().getNameForLogs());
+        if (result.permanent_error)
+            std::rethrow_exception(result.permanent_error);
+        if (retry >= policy.max_retries)
+        {
+            /// The reason of this attempt. An error of an earlier one was overcome, it is only mentioned.
+            if (result.retryable_error)
+                std::rethrow_exception(result.retryable_error);
+            throw Exception(ErrorCodes::UNFINISHED, "The parts of table {} are not up to date on this replica after {} retries, "
+                "they kept changing while they were updated{}", storage.getStorageID().getNameForLogs(), retry, earlier_error);
+        }
+        if (result.retryable_error)
+            earlier_error = fmt::format(" (an earlier attempt failed: {})",
+                getExceptionMessage(result.retryable_error, /*with_stacktrace=*/ false));
         /// For example, a part that a background fetch is loading now.
-        sleepForMilliseconds(100 * (attempt + 1));
+        backoff = nextBackoff(backoff, policy.initial_backoff_ms, policy.max_backoff_ms);
+        sleepInterruptibly(backoff, check);
     }
 }
 
-bool SharedMergeTreePartsUpdater::updateVirtualParts(bool force_direct)
+void SharedMergeTreePartsUpdater::updateFromKeeper(bool startup)
+{
+    updateUntil(getForcedPolicy(), [](const UpdateResult & result) { return result.complete; }, /*check_interrupted=*/ {}, startup);
+}
+
+bool SharedMergeTreePartsUpdater::updateVirtualParts(bool force_direct, zkutil::ZooKeeperPtr zookeeper)
 {
     ProfileEvents::increment(ProfileEvents::SharedMergeTreeVirtualPartsUpdates);
     ProfileEventTimeIncrement<Microseconds> elapsed(ProfileEvents::SharedMergeTreeVirtualPartsUpdateMicroseconds);
@@ -323,7 +471,8 @@ bool SharedMergeTreePartsUpdater::updateVirtualParts(bool force_direct)
     const bool read_from_leader = !force_direct && !is_leader
         && (*settings_for_leader)[MergeTreeSetting::shared_merge_tree_read_virtual_parts_from_leader];
 
-    auto zookeeper = storage.getZooKeeper();
+    if (!zookeeper)
+        zookeeper = storage.getZooKeeper();
     if (read_from_leader)
     {
         /// Non-leaders watch only `virtual_parts` and `parts` (design 5.4 item 5): the trigger reads the table-level lower
@@ -947,6 +1096,46 @@ bool SharedMergeTreePartsUpdater::finishCatchUp(const CatchUpPlan & plan, bool c
             auto info = MergeTreePartInfo::tryParsePartName(entry.first, storage.format_version);
             return !info || !plan.snapshot.incomplete.contains(info->getPartitionId());
         });
+
+        /// The failures of the parts that this plan does not want any more. What it wants is what it was made with, not what was
+        /// tried: an update stops at the first part it cannot load, and a part can be loading for somebody else. No decision on
+        /// a partition the plan left out (not read consistently, or an insert is being committed into it). What is kept is
+        /// marked with this plan: an older one that ends later does not drop it.
+        if (!load_failures.empty())
+        {
+            std::map<std::string_view, int64_t> wanted;
+            std::set<std::string_view> decided_partitions;
+            for (const auto & partition : plan.partitions)
+            {
+                decided_partitions.insert(partition.partition_id);
+                for (const auto & part : partition.to_load)
+                    wanted.emplace(part.name, part.record_czxid);
+            }
+            auto is_dropped = [&](const String & name, const LoadFailure & failure)
+            {
+                if (failure.plan_id >= plan.id)
+                    return false;
+                if (auto it = wanted.find(name); it != wanted.end())
+                    return failure.record_czxid < it->second;
+                const auto info = MergeTreePartInfo::tryParsePartName(name, storage.format_version);
+                if (!info)
+                    return true;
+                const String & partition_id = info->getPartitionId();
+                const bool partition_is_gone = plan.snapshot.listing_round != 0 && !plan.snapshot.partitions.contains(partition_id)
+                    && !plan.snapshot.incomplete.contains(partition_id);
+                return partition_is_gone || decided_partitions.contains(partition_id);
+            };
+            for (auto it = load_failures.begin(); it != load_failures.end();)
+            {
+                if (is_dropped(it->first, it->second))
+                {
+                    it = load_failures.erase(it);
+                    continue;
+                }
+                it->second.plan_id = std::max(it->second.plan_id, plan.id);
+                ++it;
+            }
+        }
     }
 
     /// Protections that the known states made unnecessary (also of partitions that are gone).
@@ -956,7 +1145,7 @@ bool SharedMergeTreePartsUpdater::finishCatchUp(const CatchUpPlan & plan, bool c
 }
 
 /// The registration of a load in `fetches`: whoever holds it loads the part. When it goes away without a result (the task was
-/// cancelled and destroyed by the executor, or the load failed), the entry is removed and the waiters are woken up.
+/// cancelled and destroyed by the executor), the entry is removed and the waiters are woken up; a load that failed is noted by fail().
 struct SharedMergeTreePartsUpdater::FetchGuard
 {
     SharedMergeTreePartsUpdater & updater;
@@ -975,8 +1164,37 @@ struct SharedMergeTreePartsUpdater::FetchGuard
             it->second.part = std::move(part);
             it->second.loading = false;
         }
+        if (auto it = updater.load_failures.find(name); it != updater.load_failures.end() && it->second.record_czxid == record_czxid)
+            updater.load_failures.erase(it);
         done = true;
         updater.fetch_finished.notify_all();
+    }
+
+    /// The load failed. Under one lock the registration is removed, the failure noted and the waiters woken, so nobody sees the
+    /// part without either. Nothing if the registration is not this one any more: then the failure is not news.
+    std::optional<LoadFailure> fail(const SyncPolicy & policy)
+    {
+        std::lock_guard lock(updater.fetches_mutex);
+        done = true;
+        auto it = updater.fetches.find(name);
+        if (it == updater.fetches.end() || !it->second.loading || it->second.record_czxid != record_czxid)
+            return {};
+        const UInt64 plan_id = it->second.plan_id;
+        updater.fetches.erase(it);
+        updater.fetch_finished.notify_all();
+
+        auto & failure = updater.load_failures[name];
+        if (failure.record_czxid != record_czxid)
+        {
+            failure = LoadFailure();
+            failure.record_czxid = record_czxid;
+        }
+        ++failure.attempts;
+        failure.backoff_ms = std::min(
+            nextBackoff(failure.backoff_ms, policy.initial_backoff_ms, policy.max_backoff_ms), MAX_LOAD_POSTPONE_MS);
+        failure.next_attempt = std::chrono::steady_clock::now() + std::chrono::milliseconds(failure.backoff_ms);
+        failure.plan_id = std::max(failure.plan_id, plan_id);
+        return failure;
     }
 
     ~FetchGuard()
@@ -992,7 +1210,8 @@ struct SharedMergeTreePartsUpdater::FetchGuard
     bool done = false;
 };
 
-SharedMergeTreePartsUpdater::Acquired SharedMergeTreePartsUpdater::acquire(const CatchUpPlan::PartToLoad & part, UInt64 plan_id, bool take, const String & source)
+SharedMergeTreePartsUpdater::Acquired SharedMergeTreePartsUpdater::acquire(
+    const CatchUpPlan::PartToLoad & part, UInt64 plan_id, bool take, bool respect_backoff, const String & source)
 {
     std::lock_guard lock(fetches_mutex);
     auto it = fetches.find(part.name);
@@ -1001,9 +1220,9 @@ SharedMergeTreePartsUpdater::Acquired SharedMergeTreePartsUpdater::acquire(const
         /// Another record of the same name (the partition was forgotten and written again). A newer one is not this plan's
         /// to touch (the plan is old); an older loaded object is stale; an older load in progress finishes first.
         if (it->second.record_czxid > part.record_czxid)
-            return {.state = Acquired::State::Stale, .part = {}, .guard = {}};
+            return {.state = Acquired::State::Stale, .part = {}, .guard = {}, .retry_at = {}};
         if (it->second.loading)
-            return {.state = Acquired::State::Busy, .part = {}, .guard = {}};
+            return {.state = Acquired::State::Busy, .part = {}, .guard = {}, .retry_at = {}};
         fetches.erase(it);
         it = fetches.end();
     }
@@ -1011,15 +1230,53 @@ SharedMergeTreePartsUpdater::Acquired SharedMergeTreePartsUpdater::acquire(const
     {
         it->second.plan_id = std::max(it->second.plan_id, plan_id);
         if (!it->second.loading)
-            return {.state = Acquired::State::Loaded, .part = it->second.part, .guard = {}};
+            return {.state = Acquired::State::Loaded, .part = it->second.part, .guard = {}, .retry_at = {}};
         /// "already being fetched by another thread" (ProfileEvents.cpp, SharedMergeTreeFetchDeduplicated).
         ProfileEvents::increment(ProfileEvents::SharedMergeTreeFetchDeduplicated);
-        return {.state = Acquired::State::Busy, .part = {}, .guard = {}};
+        return {.state = Acquired::State::Busy, .part = {}, .guard = {}, .retry_at = {}};
+    }
+    if (auto failure = load_failures.find(part.name); failure != load_failures.end())
+    {
+        if (failure->second.record_czxid > part.record_czxid)
+            return {.state = Acquired::State::Stale, .part = {}, .guard = {}, .retry_at = {}};
+        if (failure->second.record_czxid < part.record_czxid)
+            load_failures.erase(failure);   /// Another instance of the part starts anew.
+        else
+        {
+            failure->second.plan_id = std::max(failure->second.plan_id, plan_id);
+            if (respect_backoff && failure->second.next_attempt > std::chrono::steady_clock::now())
+                return {.state = Acquired::State::Postponed, .part = {}, .guard = {}, .retry_at = failure->second.next_attempt};
+        }
     }
     if (!take)
-        return {.state = Acquired::State::NotLoaded, .part = {}, .guard = {}};
+        return {.state = Acquired::State::NotLoaded, .part = {}, .guard = {}, .retry_at = {}};
+    /// The guard first: a failed allocation leaves no registration that nobody removes. It has nothing to remove until then (its
+    /// destructor would take the lock held here).
+    auto guard = std::make_shared<FetchGuard>(*this, part.name, part.record_czxid);
+    guard->done = true;
     fetches.emplace(part.name, Fetch{.record_czxid = part.record_czxid, .source = source, .loading = true, .part = {}, .watch = Stopwatch(), .plan_id = plan_id});
-    return {.state = Acquired::State::Owner, .part = {}, .guard = std::make_shared<FetchGuard>(*this, part.name, part.record_czxid)};
+    guard->done = false;
+    return {.state = Acquired::State::Owner, .part = {}, .guard = std::move(guard), .retry_at = {}};
+}
+
+void SharedMergeTreePartsUpdater::logLoadFailure(const String & part_name, const LoadFailure & failure) const
+{
+    LOG_WARNING(log, "Cannot load part {} (attempt {}, failing for {} s), next attempt of the background in {} ms. Its partition is not "
+        "updated on this replica until the part is loaded; the part is not detached automatically. {}",
+        part_name, failure.attempts, static_cast<UInt64>(failure.since_first.elapsedSeconds()), failure.backoff_ms,
+        getCurrentExceptionMessage(/*with_stacktrace=*/ false));
+}
+
+void SharedMergeTreePartsUpdater::scheduleLoadRetry(std::chrono::steady_clock::time_point deadline)
+{
+    std::lock_guard lock(fetches_mutex);
+    /// A deadline that is set already is only moved to an earlier one.
+    if (load_retry_deadline && *load_retry_deadline <= deadline)
+        return;
+    const auto delay = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+    /// Not scheduled: the task is about to run (it wakes the background up anyway), or the table is not active (its start does).
+    if (load_retry_task->scheduleAfter(static_cast<size_t>(std::max<Int64>(delay.count(), 0))))
+        load_retry_deadline = deadline;
 }
 
 void SharedMergeTreePartsUpdater::forgetLoaded(const std::vector<CatchUpPlan::PartToLoad> & parts)
@@ -1088,7 +1345,7 @@ SharedMergeTreePartsUpdater::CatchUpResult SharedMergeTreePartsUpdater::schedule
     CatchUpResult result;
     /// SYSTEM STOP VIRTUAL PARTS UPDATE stops the update of the view and the local catch-up built on it: a PULL while
     /// stopped may refresh the virtual parts without immediately loading them; a forced SYNC REPLICA still catches up
-    /// synchronously (updateFromKeeper(force) calls catchUpLocally directly).
+    /// synchronously (updateFromKeeper calls catchUpLocally directly).
     if (update_blocker.isCancelled())
         return result;
     auto plan = makePlan();
@@ -1099,6 +1356,8 @@ SharedMergeTreePartsUpdater::CatchUpResult SharedMergeTreePartsUpdater::schedule
     /// The fetches executor refused a task (it is full): no more are offered in this run; the partitions whose parts are all
     /// loaded still switch.
     bool executor_full = false;
+    /// The earliest attempt of the parts whose loads failed.
+    std::optional<std::chrono::steady_clock::time_point> nearest_retry;
 
     for (const auto & partition : plan.partitions)
     {
@@ -1109,13 +1368,15 @@ SharedMergeTreePartsUpdater::CatchUpResult SharedMergeTreePartsUpdater::schedule
             /// The metadata of a new part is loaded by the fetches executor, `shared_merge_tree_parts_load_batch_size` jobs at
             /// a time ("Amount of fetch parts metadata jobs to schedule at once"); the partition switches when all are here.
             const bool take = !executor_full && result.scheduled_loads < load_batch;
-            auto acquired = acquire(part, plan.id, take, fetch_source);
+            auto acquired = acquire(part, plan.id, take, /*respect_backoff=*/ true, fetch_source);
             if (acquired.state == Acquired::State::Loaded)
             {
                 to_add.push_back(acquired.part);
                 continue;
             }
             all_loaded = false;
+            if (acquired.state == Acquired::State::Postponed)
+                nearest_retry = nearest_retry ? std::min(*nearest_retry, acquired.retry_at) : acquired.retry_at;
             if (acquired.state != Acquired::State::Owner)
                 continue;
 
@@ -1132,8 +1393,25 @@ SharedMergeTreePartsUpdater::CatchUpResult SharedMergeTreePartsUpdater::schedule
                 }
                 catch (...)
                 {
-                    tryLogCurrentException(log, "Cannot load part " + part.name + ", will retry");
-                    return false;
+                    if (isStopping())
+                    {
+                        tryLogCurrentException(log, "Cannot load part " + part.name + ", the table stops or its session is lost");
+                        return false;
+                    }
+                    const auto policy = getForcedPolicy();
+                    if (isQueryCancellation(std::current_exception()))
+                    {
+                        /// Says nothing about the part: not counted, but the part is still wanted.
+                        tryLogCurrentException(log, "The load of part " + part.name + " was cancelled, will retry");
+                        scheduleLoadRetry(std::chrono::steady_clock::now() + std::chrono::milliseconds(std::min(
+                            nextBackoff(0, policy.initial_backoff_ms, policy.max_backoff_ms), MAX_LOAD_POSTPONE_MS)));
+                        return false;
+                    }
+                    if (const auto failure = guard->fail(policy))
+                        logLoadFailure(part.name, *failure);
+                    /// Not false: the assignee would sleep up to `task_sleep_seconds_when_no_work_max`. It runs now, finds the
+                    /// part postponed and sets the timer.
+                    return true;
                 }
             };
             /// Refused: the job (and the guard with it) goes, so the registration goes too; the next run offers it again.
@@ -1161,32 +1439,27 @@ SharedMergeTreePartsUpdater::CatchUpResult SharedMergeTreePartsUpdater::schedule
             complete = false;   /// Postponed (its partition changed): the loaded parts are kept for the next run.
     }
 
+    if (nearest_retry)
+        scheduleLoadRetry(*nearest_retry);
+
     finishCatchUp(plan, complete);
     return result;
 }
 
-bool SharedMergeTreePartsUpdater::catchUpLocally(CatchUpPlan plan, bool force, bool startup)
+SharedMergeTreePartsUpdater::UpdateResult SharedMergeTreePartsUpdater::catchUpLocally(
+    const CatchUpPlan & plan, const zkutil::ZooKeeperPtr & zookeeper, const std::function<void()> & check_interrupted, bool startup)
 {
     /// Synchronous (activation, SYSTEM SYNC REPLICA): a complete view is needed before going on (design 5.11). The parts are
     /// shared with the background: a part loaded by it is taken, a part it is loading is waited for, the others are loaded
     /// here (with the same registration, so the background does not load them too).
     bool complete = plan.complete;
-    std::exception_ptr first_error;
-
-    /// A wait for the background is left when the table shuts down or the query (SYSTEM SYNC REPLICA) is cancelled, as RMT
-    /// leaves its waits (StorageReplicatedMergeTree::waitForReplicaToProcessLogEntry: shutdown_called, checkTimeLimit).
-    QueryStatusPtr process_list_element;
-    if (CurrentThread::isInitialized())
-        if (auto query_context = CurrentThread::get().tryGetQueryContext())
-            process_list_element = query_context->getProcessListElement();
+    UpdateResult result;
+    /// Set while the check runs: what it throws is not an error of a load.
     bool interrupted = false;
-    auto check_interrupted = [&]
+    auto check = [&]
     {
         interrupted = true;
-        if (storage.shutdown_called)
-            throw Exception(ErrorCodes::ABORTED, "Table is shutting down");
-        if (process_list_element && !process_list_element->checkTimeLimit())
-            throw Exception(ErrorCodes::ABORTED, "Query was cancelled");
+        check_interrupted();
         interrupted = false;
     };
 
@@ -1198,13 +1471,14 @@ bool SharedMergeTreePartsUpdater::catchUpLocally(CatchUpPlan plan, bool force, b
         {
             for (const auto & part : partition.to_load)
             {
+                check();
                 for (;;)
                 {
                     const auto settings = storage.getSettings();
                     const bool peer_fetch = startup
                         ? (*settings)[MergeTreeSetting::shared_merge_tree_try_fetch_part_in_memory_data_from_replicas_on_startup]
                         : (*settings)[MergeTreeSetting::shared_merge_tree_try_fetch_part_in_memory_data_from_replicas];
-                    auto acquired = acquire(part, plan.id, /*take=*/ true, peer_fetch ? "peer" : "disk");
+                    auto acquired = acquire(part, plan.id, /*take=*/ true, /*respect_backoff=*/ false, peer_fetch ? "peer" : "disk");
                     if (acquired.state == Acquired::State::Loaded)
                     {
                         to_add.push_back(acquired.part);
@@ -1212,7 +1486,24 @@ bool SharedMergeTreePartsUpdater::catchUpLocally(CatchUpPlan plan, bool force, b
                     }
                     if (acquired.state == Acquired::State::Owner)
                     {
-                        auto loaded = loadPart(partition.partition_id, part.name, part.value, part.record_czxid, startup);
+                        MergeTreeData::MutableDataPartPtr loaded;
+                        try
+                        {
+                            loaded = loadPart(partition.partition_id, part.name, part.value, part.record_czxid, startup);
+                        }
+                        catch (...)
+                        {
+                            if (!isQueryCancellation(std::current_exception()) && !isStopping() && !zookeeper->expired())
+                            {
+                                if (const auto failure = acquired.guard->fail(getForcedPolicy()))
+                                {
+                                    logLoadFailure(part.name, *failure);
+                                    /// This update may give up, and the background may be asleep for long.
+                                    scheduleLoadRetry(failure->next_attempt);
+                                }
+                            }
+                            throw;
+                        }
                         acquired.guard->finish(loaded);
                         to_add.push_back(std::move(loaded));
                         break;
@@ -1231,7 +1522,7 @@ bool SharedMergeTreePartsUpdater::catchUpLocally(CatchUpPlan plan, bool force, b
                             return it == fetches.end() || !it->second.loading;
                         });
                     }
-                    check_interrupted();
+                    check();
                 }
                 if (stale)
                     break;
@@ -1239,11 +1530,14 @@ bool SharedMergeTreePartsUpdater::catchUpLocally(CatchUpPlan plan, bool force, b
         }
         catch (...)
         {
-            if (interrupted)
+            /// isRetryableException() takes ABORTED for a retryable error, so the interruptions are told apart before it. A lost
+            /// session: only the restarting thread replaces it.
+            const auto error = std::current_exception();
+            if (interrupted || isQueryCancellation(error) || zookeeper->expired())
                 throw;
-            tryLogCurrentException(log, fmt::format("Cannot load the new parts of partition {}, will retry", partition.partition_id));
-            if (!first_error)
-                first_error = std::current_exception();
+            auto & kept = isRetryableLoadError(error) ? result.retryable_error : result.permanent_error;
+            if (!kept)
+                kept = error;
             complete = false;
             continue;
         }
@@ -1257,11 +1551,9 @@ bool SharedMergeTreePartsUpdater::catchUpLocally(CatchUpPlan plan, bool force, b
         else if (!to_add.empty() || !partition.to_remove.empty() || !partition.to_replace.empty())
             complete = false;
     }
-    const bool applied = finishCatchUp(plan, complete);
-    if (force && first_error)
-        std::rethrow_exception(first_error);
-    /// Forced: the whole view must be applied, up to its zxid.
-    return force ? applied : complete;
+    /// The whole view must be applied, up to its zxid.
+    result.complete = finishCatchUp(plan, complete);
+    return result;
 }
 
 void SharedMergeTreePartsUpdater::clearLoaded()
@@ -1269,6 +1561,8 @@ void SharedMergeTreePartsUpdater::clearLoaded()
     /// After the executor dropped the tasks of the table (a lost session, a shutdown): nothing loaded is kept for the next session.
     std::lock_guard lock(fetches_mutex);
     std::erase_if(fetches, [](const auto & entry) { return !entry.second.loading; });
+    load_failures.clear();
+    load_retry_deadline.reset();
 }
 
 }

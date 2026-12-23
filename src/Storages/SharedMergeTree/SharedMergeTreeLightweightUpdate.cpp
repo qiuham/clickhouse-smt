@@ -205,12 +205,12 @@ QueryPipeline StorageSharedMergeTree::updateLightweight(const MutationCommands &
     /// the view, so this is unconditional (R:8753); otherwise loop until the view has applied the target version.
     if (query_context->getSettingsRef()[Setting::update_sequential_consistency])
     {
-        parts_updater.updateFromKeeper(/*force=*/ true);
+        parts_updater.updateFromKeeper();
     }
     else
     {
         while (applied_alter_partition_version.load() < target_version && !shutdown_called && !partial_shutdown_event.tryWait(0))
-            parts_updater.updateFromKeeper(/*force=*/ true);
+            parts_updater.updateFromKeeper();
     }
     mutations.update(zookeeper, {});
 
@@ -257,12 +257,12 @@ bool StorageSharedMergeTree::retryLightweightUpdateOnce(
     const Int32 target_version = target_alter_stat.version;
     if (query_context->getSettingsRef()[Setting::update_sequential_consistency])
     {
-        parts_updater.updateFromKeeper(/*force=*/ true);
+        parts_updater.updateFromKeeper();
     }
     else
     {
         while (applied_alter_partition_version.load() < target_version && !shutdown_called && !partial_shutdown_event.tryWait(0))
-            parts_updater.updateFromKeeper(/*force=*/ true);
+            parts_updater.updateFromKeeper();
     }
     mutations.update(zookeeper, {});
 

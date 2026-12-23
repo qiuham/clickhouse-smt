@@ -555,7 +555,7 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
         {
             /// The part may also be merged or removed meanwhile: a round of the updater shows the current view.
             if (!storage.loadSharedPartFromKeeper(part->name))
-                storage.parts_updater.updateFromKeeper(/*force=*/ true);
+                storage.parts_updater.updateFromKeeper();
         }
         catch (Exception & e)
         {

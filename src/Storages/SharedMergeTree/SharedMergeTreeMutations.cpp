@@ -915,7 +915,7 @@ void SharedMergeTreeMutations::waitForMutation(
         sleepForMilliseconds(WAIT_POLL_MS);
     }
     /// The result in the local set (the second stage of the updater).
-    storage.parts_updater.updateFromKeeper(/*force=*/ true);
+    storage.parts_updater.updateFromKeeper();
     if (sync_level >= 2)
     {
         /// Contract of `mutations_sync` / `alter_sync` 2/3 (openai M1, degraded semantics): the shared completion condition is

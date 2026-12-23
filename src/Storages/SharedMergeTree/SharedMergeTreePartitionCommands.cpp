@@ -967,7 +967,7 @@ void StorageSharedMergeTree::syncPartsAfterPartitionCommand(bool cross_table_com
         return;
     try
     {
-        parts_updater.updateFromKeeper(/*force=*/ true);
+        parts_updater.updateFromKeeper();
     }
     catch (...)
     {

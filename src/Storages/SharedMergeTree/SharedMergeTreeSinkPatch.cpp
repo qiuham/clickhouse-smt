@@ -361,7 +361,7 @@ void SharedMergeTreeSinkPatch::onFinish()
                 all_loaded &= storage.loadSharedPartFromKeeper(p.part->temp_part->part->name);
             /// A patch is merged or removed already: a full view shows what replaced it.
             if (!all_loaded)
-                storage.parts_updater.updateFromKeeper(/*force=*/ true);
+                storage.parts_updater.updateFromKeeper();
         }
         catch (Exception & e)
         {

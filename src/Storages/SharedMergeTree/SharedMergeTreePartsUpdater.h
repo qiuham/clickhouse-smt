@@ -6,11 +6,16 @@
 #include <Common/ActionBlocker.h>
 #include <Common/Logger.h>
 #include <Common/Stopwatch.h>
+#include <Common/ZooKeeper/ZooKeeper.h>
 #include <base/types.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <exception>
+#include <functional>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <tuple>
 
@@ -20,6 +25,7 @@ namespace DB
 
 class StorageSharedMergeTree;
 class BackgroundJobsAssignee;
+class QueryStatus;
 
 /** Keeps the local parts of a SharedMergeTree replica up to the shared set of parts in Keeper, in two stages (design 5.4):
   *
@@ -33,7 +39,8 @@ class BackgroundJobsAssignee;
   * 2. Catch up locally (scheduleDataProcessingJob in the design): load the new parts (their checksums, index and columns,
   *    not the data), then switch every original partition at once under the parts lock: add the new parts, make the
   *    parts that are no longer in the virtual parts Outdated (kept in memory for `old_parts_lifetime`, never removed from
-  *    the shared disk by this replica). A part loaded from an older state of its partition is not added.
+  *    the shared disk by this replica). A part loaded from an older state of its partition is not added. A part that cannot be
+  *    loaded is tried again with its own backoff (the same two settings), it does not hold up the others.
   *
   * Every replica reads Keeper itself: leaders and asking them over HTTP are design step 11.
   */
@@ -57,13 +64,33 @@ public:
     };
     CatchUpResult scheduleCatchUp(BackgroundJobsAssignee & assignee);
 
-    /// One full round of both stages, synchronously; throws on Keeper errors; returns whether nothing was left for later.
-    /// `force` (SYSTEM SYNC REPLICA, activation) runs the first stage even if it is stopped and retries until the view is
-    /// complete (or throws UNFINISHED).
+    /// How a synchronous update is repeated.
+    struct SyncPolicy
+    {
+        UInt64 max_retries = 0;   /// After the first attempt.
+        UInt64 initial_backoff_ms = 0;
+        UInt64 max_backoff_ms = 0;
+    };
+    /// What one attempt of a synchronous update left.
+    struct UpdateResult
+    {
+        bool complete = false;   /// The whole view is read and applied.
+        /// Of the loads of this attempt. A retryable one: the next attempt reads the view again and loads what it names then.
+        std::exception_ptr retryable_error;
+        std::exception_ptr permanent_error;
+    };
+    /// Both stages, synchronously, read directly from Keeper even if the update is stopped, until `is_done`. Throws at once: an
+    /// error of the first stage, a load that cannot succeed when repeated, a cancelled query, a shutdown, a lost session. Throws
+    /// when the retries are over: the error of the last attempt, or UNFINISHED. `check_interrupted` is called in addition to
+    /// the checks made here, it may be empty.
+    void updateUntil(const SyncPolicy & policy, const std::function<bool(const UpdateResult &)> & is_done,
+        const std::function<void()> & check_interrupted, bool startup = false);
+    /// updateUntil the whole view is applied (SYSTEM SYNC REPLICA, the activation of the replica, ...).
     /// `startup`: the first load of the parts (the setting `..._from_replicas_on_startup` is for it).
-    bool updateFromKeeper(bool force, bool startup = false);
-    /// One attempt of the forced update, for a caller with its own retries. Returns whether the view is complete.
-    bool tryUpdateFromKeeper(bool startup = false);
+    void updateFromKeeper(bool startup = false);
+    /// Throws if the query is killed or its time is over, whatever `timeout_overflow_mode` is: an update that is not finished has
+    /// no partial result ('break').
+    static void checkQuery(QueryStatus & query);
     /// Only the first stage (SYSTEM SYNC REPLICA ... PULL).
     void pullVirtualParts();
     /// A direct Keeper refresh of the first stage, ignoring the leader cache (design 5.5 merge predicate, 5.10 bypass list).
@@ -125,7 +152,8 @@ private:
     void run();
     /// Both return whether every partition was handled (none left for a later round). `force_direct` bypasses the leader
     /// snapshot (SYSTEM SYNC REPLICA, activation, sequential consistency, the merge predicate candidates, design 5.10).
-    bool updateVirtualParts(bool force_direct = false);
+    /// `zookeeper`: the session to read with, by default the current one of the table.
+    bool updateVirtualParts(bool force_direct = false, zkutil::ZooKeeperPtr zookeeper = {});
 
     /// What the second stage has to do for the current view.
     struct CatchUpPlan
@@ -157,7 +185,16 @@ private:
         UInt64 id = 0;
     };
     CatchUpPlan makePlan() const;
-    bool catchUpLocally(CatchUpPlan plan, bool force, bool startup = false);
+    /// `zookeeper`: the session of the table this attempt began with.
+    UpdateResult tryUpdate(const zkutil::ZooKeeperPtr & zookeeper, const std::function<void()> & check_interrupted, bool startup);
+    UpdateResult catchUpLocally(
+        const CatchUpPlan & plan, const zkutil::ZooKeeperPtr & zookeeper, const std::function<void()> & check_interrupted, bool startup);
+    /// The delays between the attempts to update the parts are settings of the table.
+    SyncPolicy getForcedPolicy() const;
+    /// Throws if the table shuts down or the query of this thread is cancelled.
+    std::function<void()> makeCheckInterrupted() const;
+    /// The table stops or its session is lost: a load that fails now says nothing about the part.
+    bool isStopping() const;
     bool switchPartition(const CatchUpPlan::Partition & partition, MergeTreeData::MutableDataPartsVector & to_add);
     /// Returns whether the whole view of the plan is applied now.
     bool finishCatchUp(const CatchUpPlan & plan, bool complete);
@@ -170,13 +207,16 @@ private:
     {
         /// Owner: load the part and finish the guard. Loaded: the part. Busy: another thread is loading it. NotLoaded: nobody
         /// loads it (only when the caller does not take it). Stale: a newer record instance is registered (an old plan).
-        enum class State : uint8_t { Owner, Loaded, Busy, NotLoaded, Stale };
+        /// Postponed: its last load failed, the background waits until `retry_at`.
+        enum class State : uint8_t { Owner, Loaded, Busy, NotLoaded, Stale, Postponed };
         State state = State::Busy;
         MergeTreeData::MutableDataPartPtr part;   /// Loaded.
         std::shared_ptr<FetchGuard> guard;         /// Owner: load the part and finish the guard.
+        std::chrono::steady_clock::time_point retry_at;   /// Postponed.
     };
     /// Registers the part for the plan (its entry is marked as wanted by plan `plan_id`); takes the load if `take` and nobody has it.
-    Acquired acquire(const CatchUpPlan::PartToLoad & part, UInt64 plan_id, bool take, const String & source);
+    /// `respect_backoff`: a part whose last load failed is not taken before its delay is over.
+    Acquired acquire(const CatchUpPlan::PartToLoad & part, UInt64 plan_id, bool take, bool respect_backoff, const String & source);
     /// After the switch of a partition: its loaded parts are not kept any more (the working set has them).
     void forgetLoaded(const std::vector<CatchUpPlan::PartToLoad> & parts);
     void clearLoaded();
@@ -219,6 +259,26 @@ private:
     mutable std::mutex fetches_mutex;
     std::condition_variable fetch_finished;
     std::map<String, Fetch> fetches;
+
+    /// A part whose last load failed, by name, for one record instance: the background offers it again only after a delay. A
+    /// synchronous update does not wait for that, it has its own delays.
+    struct LoadFailure
+    {
+        int64_t record_czxid = 0;
+        UInt64 attempts = 0;
+        UInt64 backoff_ms = 0;
+        std::chrono::steady_clock::time_point next_attempt;
+        Stopwatch since_first;
+        UInt64 plan_id = 0;   /// The newest plan known to want the part (or to leave its partition undecided): an older one does not drop it.
+    };
+    void logLoadFailure(const String & part_name, const LoadFailure & failure) const;
+    /// The background runs again not later than at `deadline`.
+    void scheduleLoadRetry(std::chrono::steady_clock::time_point deadline);
+    /// Under fetches_mutex, as is the deadline `load_retry_task` is scheduled for.
+    std::map<String, LoadFailure> load_failures;
+    std::optional<std::chrono::steady_clock::time_point> load_retry_deadline;
+    /// Only wakes the background up when the first postponed part is due.
+    BackgroundSchedulePoolTaskHolder load_retry_task;
 
     mutable std::mutex applied_mutex;
     std::map<String, Coordination::Stat> applied_partitions;
