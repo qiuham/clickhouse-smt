@@ -175,9 +175,12 @@ void BackupCoordinationFileInfos::prepare() const
                 continue;
             }
 
-            if (info.size == info.base_size)
+            if (info.size == info.base_size || !info.object_key.empty())
             {
-                /// A file is either empty or can be get from the base backup as a whole.
+                /// A file that is either empty, whole from the base backup, or a remote (lightweight-snapshot) file whose data
+                /// stays on the source object storage: it has no data file of its own. In particular the remote files must not
+                /// be deduplicated by `{size, checksum}` — their checksum is 0, so same-sized different parts would cross-reference
+                /// each other's `<data_file>`.
                 info.data_file_name.clear();
                 info.data_file_index = static_cast<size_t>(-1);
             }

@@ -122,6 +122,7 @@
 #include <Interpreters/Context.h>
 #if CLICKHOUSE_CLOUD
 #include <Backups/BackupsHelper.h>
+#include <Backups/SnapshotDeadLockReclaimer.h>
 #include <Server/StatelessWorker/StatelessWorkersProvider.h>
 #include <Storages/SharedMergeTree/PartsKillerThread.h>
 #endif
@@ -696,6 +697,7 @@ struct ContextSharedPart : boost::noncopyable
     mutable std::mutex shared_merge_tree_threads_mutex;
     mutable std::shared_ptr<SharedMergeTreeServerThread> parts_killer_thread TSA_GUARDED_BY(shared_merge_tree_threads_mutex);
     mutable std::shared_ptr<SharedMergeTreeServerThread> snapshot_cleaner_thread TSA_GUARDED_BY(shared_merge_tree_threads_mutex);
+    mutable std::shared_ptr<SnapshotDeadLockReclaimer> snapshot_dead_lock_reclaimer TSA_GUARDED_BY(shared_merge_tree_threads_mutex);
     bool shared_merge_tree_threads_shut_down TSA_GUARDED_BY(shared_merge_tree_threads_mutex) = false;
 #endif
     mutable BackgroundSchedulePoolPtr message_broker_schedule_pool TSA_GUARDED_BY(schedule_pools_mutex); /// A thread pool that can run different jobs in background (used for message brokers, like RabbitMQ and Kafka)
@@ -1117,15 +1119,19 @@ struct ContextSharedPart : boost::noncopyable
         {
             std::shared_ptr<SharedMergeTreeServerThread> delete_parts_killer_thread;
             std::shared_ptr<SharedMergeTreeServerThread> delete_snapshot_cleaner_thread;
+            std::shared_ptr<SnapshotDeadLockReclaimer> delete_snapshot_dead_lock_reclaimer;
             {
                 std::lock_guard lock(shared_merge_tree_threads_mutex);
                 shared_merge_tree_threads_shut_down = true;
                 delete_parts_killer_thread = std::move(parts_killer_thread);
                 delete_snapshot_cleaner_thread = std::move(snapshot_cleaner_thread);
+                delete_snapshot_dead_lock_reclaimer = std::move(snapshot_dead_lock_reclaimer);
             }
             for (auto * thread : {delete_parts_killer_thread.get(), delete_snapshot_cleaner_thread.get()})
                 if (thread)
                     thread->shutdown();
+            if (delete_snapshot_dead_lock_reclaimer)
+                delete_snapshot_dead_lock_reclaimer->shutdown();
         }
 #endif
 
@@ -5845,6 +5851,20 @@ std::shared_ptr<SharedMergeTreeServerThread> Context::getSnapshotCleanerThread()
     if (!shared->snapshot_cleaner_thread)
         shared->snapshot_cleaner_thread = SnapshotCleanerThread::create();
     return shared->snapshot_cleaner_thread;
+}
+
+std::shared_ptr<SnapshotDeadLockReclaimer> Context::getSnapshotDeadLockReclaimer() const
+{
+    std::lock_guard lock(shared->shared_merge_tree_threads_mutex);
+    if (shared->shared_merge_tree_threads_shut_down)
+        throw Exception(ErrorCodes::ABORTED, "The server-wide threads of SharedMergeTree are asked for after the shutdown");
+    if (!shared->snapshot_dead_lock_reclaimer)
+    {
+        /// The reclaimer is server-wide: it captures the global context, never the query context of the first caller.
+        shared->snapshot_dead_lock_reclaimer = std::make_shared<SnapshotDeadLockReclaimer>(getGlobalContext());
+        shared->snapshot_dead_lock_reclaimer->start();
+    }
+    return shared->snapshot_dead_lock_reclaimer;
 }
 
 void Context::unregisterSharedMergeTreeTable(const StorageSharedMergeTree & table) const

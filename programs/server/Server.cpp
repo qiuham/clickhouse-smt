@@ -341,6 +341,8 @@ namespace ServerSetting
     extern const ServerSettingsUInt64 max_pending_mutations_to_warn;
     extern const ServerSettingsUInt64 max_pending_mutations_execution_time_to_warn;
     extern const ServerSettingsUInt64 max_parts_cleaning_thread_pool_size;
+    extern const ServerSettingsUInt64 max_snapshot_commit_thread_pool_size;
+    extern const ServerSettingsUInt64 max_snapshot_commit_thread_pool_free_size;
     extern const ServerSettingsUInt64 max_named_collection_num_to_warn;
     extern const ServerSettingsUInt64 max_named_collection_num_to_throw;
     extern const ServerSettingsUInt64 max_table_num_to_throw;
@@ -1975,6 +1977,11 @@ try
         server_settings[ServerSetting::max_parts_cleaning_thread_pool_size],
         0, // We don't need any threads one all the parts will be deleted
         server_settings[ServerSetting::max_parts_cleaning_thread_pool_size]);
+
+    getSnapshotCommitThreadPool().initialize(
+        server_settings[ServerSetting::max_snapshot_commit_thread_pool_size],
+        server_settings[ServerSetting::max_snapshot_commit_thread_pool_free_size],
+        /* queue_size = */ 0);   /// Unbounded: the part locks of one snapshot can be far more than the thread count.
 
     auto max_database_replicated_create_table_thread_pool_size = server_settings[ServerSetting::max_database_replicated_create_table_thread_pool_size]
         ? server_settings[ServerSetting::max_database_replicated_create_table_thread_pool_size]

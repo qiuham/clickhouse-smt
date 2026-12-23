@@ -106,6 +106,7 @@
 
 #include "config.h"
 #if CLICKHOUSE_CLOUD
+#include <Backups/BackupsWorker.h>
 #include <Storages/StorageSharedMergeTree.h>
 #endif
 
@@ -1144,6 +1145,14 @@ BlockIO InterpreterSystemQuery::execute()
             restartDisk(query.disk);
             break;
         }
+#if CLICKHOUSE_CLOUD
+        case Type::UNLOCK_SNAPSHOT:
+        {
+            getContext()->checkAccess(AccessType::BACKUP);
+            getContext()->getBackupsWorker().unlockSnapshot(query_ptr, getContext());
+            break;
+        }
+#endif
         case Type::FLUSH_LOGS:
         {
             getContext()->checkAccess(AccessType::SYSTEM_FLUSH_LOGS);

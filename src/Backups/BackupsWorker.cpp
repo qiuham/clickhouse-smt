@@ -19,6 +19,7 @@
 #include <Core/UUID.h>
 #if CLICKHOUSE_CLOUD
 #include <Backups/BackupsHelper.h>
+#include <Backups/SnapshotCreationGuard.h>
 #endif
 #include <Common/FailPoint.h>
 #include <Interpreters/Cluster.h>
@@ -72,6 +73,9 @@ namespace Setting
 namespace ServerSetting
 {
     extern const ServerSettingsBool shutdown_wait_backups_and_restores;
+#if CLICKHOUSE_CLOUD
+    extern const ServerSettingsUInt64 max_held_snapshots;
+#endif
 }
 
 namespace FailPoints
@@ -82,6 +86,7 @@ namespace FailPoints
 
 namespace ErrorCodes
 {
+    extern const int ABORTED;
     extern const int ACCESS_DENIED;
     extern const int BAD_ARGUMENTS;
     extern const int LOGICAL_ERROR;
@@ -429,12 +434,7 @@ struct BackupsWorker::BackupStarter
         backup_settings = BackupSettings::fromBackupQuery(*backup_query);
         backup_context->makeQueryContext();
 
-        /// SharedMergeTree does not implement lightweight snapshots: nothing takes the locks that keep the parts of a
-        /// snapshot alive, and the unlock functions throw. Reject the request before any work is done, so that no
-        /// committed marker is written for a snapshot that protects nothing.
-        if (backup_settings.experimental_lightweight_snapshot)
-            throw Exception(ErrorCodes::NOT_IMPLEMENTED,
-                "Lightweight snapshots (`experimental_lightweight_snapshot`) are not supported in this build");
+        /// `BACKUP FROM SNAPSHOT` (milestone 6d) is not implemented; the rejection stays until that milestone.
         if (backup_query->base_snapshot_name)
             throw Exception(ErrorCodes::NOT_IMPLEMENTED, "BACKUP FROM SNAPSHOT is not supported in this build");
 
@@ -475,6 +475,32 @@ struct BackupsWorker::BackupStarter
         /// We should avoid a collision if both internal and non-internal backups are on the same host.
         if (is_internal_backup)
             backup_id += "-internal-" + backup_settings.host_id;
+
+#if CLICKHOUSE_CLOUD
+        /// Lightweight snapshot entry validation and the first-pass early rejections (design 4.1, stage 0). The snapshot
+        /// id is `backup_id`: it must be one path segment. ON CLUSTER, incremental backups and archive destinations are
+        /// refused before any work; an encrypted shared disk is refused in `backupData`.
+        if (backup_settings.experimental_lightweight_snapshot)
+        {
+            /// An explicitly given id (also an explicitly empty one) must be a valid snapshot id; an unset id stays the
+            /// auto-generated UUID, which is always valid.
+            if (backup_settings.id_specified && !isValidSnapshotId(backup_settings.id))
+                throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                    "Invalid snapshot id '{}': it must be a non-empty path segment without '/'", backup_settings.id);
+            if (on_cluster)
+                throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+                    "BACKUP ... ON CLUSTER is not supported for lightweight snapshots");
+            if (backup_settings.base_backup_info)
+                throw Exception(ErrorCodes::WRONG_BACKUP_SETTINGS,
+                    "Incremental BACKUP is not supported for lightweight snapshots");
+        }
+#else
+        /// The non-cloud build has no producer/consumer loop; reject the request before any work, so no committed marker is
+        /// written for a snapshot that protects nothing (the original M1 rejection).
+        if (backup_settings.experimental_lightweight_snapshot)
+            throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+                "Lightweight snapshots (`experimental_lightweight_snapshot`) are not supported in this build");
+#endif
 
         if (backup_settings.data_file_name_generator == BackupDataFileNameGeneratorType::FirstFileName)
             backup_settings.data_file_name_generator = SettingFieldBackupDataFileNameGeneratorTypeTraits::fromString(
@@ -555,7 +581,7 @@ struct BackupsWorker::BackupStarter
         backup = backups_worker.openBackupForWriting(backup_info, backup_settings, backup_coordination, backup_context);
 
         backups_worker.doBackup(backup, backup_query, backup_id, backup_settings, backup_coordination, backup_context,
-                                on_cluster, cluster);
+                                on_cluster, cluster, backup_info);
 
         if (!is_internal_backup)
             backup_coordination->waitOtherHostsFinish(/* throw_if_error = */ true);
@@ -729,7 +755,8 @@ void BackupsWorker::doBackup(
     std::shared_ptr<IBackupCoordination> backup_coordination,
     ContextMutablePtr context,
     bool on_cluster,
-    const ClusterPtr & cluster)
+    const ClusterPtr & cluster,
+    const BackupInfo & backup_info)
 {
 #if CLICKHOUSE_CLOUD
     if (backup_settings.experimental_lightweight_snapshot)
@@ -741,6 +768,20 @@ void BackupsWorker::doBackup(
 #endif
 
     bool is_internal_backup = backup_settings.internal;
+
+#if CLICKHOUSE_CLOUD
+    /// Stage 1 (design 4.1): the RAII guard writes the `in_progress/<id>` marker and owns the rollback + commit of the
+    /// part locks for the whole `doBackup` life. The collector writes the locks through it (stage 2); the commit below
+    /// (stage 5) is the only path that disarms it.
+    std::unique_ptr<SnapshotCreationGuard> snapshot_guard;
+    if (backup_settings.experimental_lightweight_snapshot && !is_internal_backup)
+    {
+        auto zookeeper = context->getGlobalContext()->getZooKeeper();
+        const UInt64 max_held_snapshots = context->getServerSettings()[ServerSetting::max_held_snapshots].value;
+        snapshot_guard = std::make_unique<SnapshotCreationGuard>(
+            zookeeper, backup_id, max_held_snapshots, context->getProcessListElement());
+    }
+#endif
 
     /// Snapshot creation uses a dedicated thread pool so it is not starved by a concurrent heavy BACKUP occupying the shared BACKUP pool.
     const ThreadPoolId backup_thread_pool_id
@@ -788,6 +829,9 @@ void BackupsWorker::doBackup(
                 read_settings,
                 context,
                 getThreadPool(backup_thread_pool_id));
+#if CLICKHOUSE_CLOUD
+            backup_entries_collector.setSnapshotCreationGuard(snapshot_guard.get());
+#endif
             backup_entries = backup_entries_collector.run();
         }
 
@@ -808,6 +852,18 @@ void BackupsWorker::doBackup(
     UInt64 uncompressed_size = 0;
     UInt64 compressed_size = 0;
 
+#if CLICKHOUSE_CLOUD
+    /// Stage 4 (design 4.1): the commit mutex, the full revalidation and the authoritative max-held check run BEFORE the
+    /// manifest is written. A failure here leaves no `.backup` behind (`setIsCorrupted` in `onException` still works because
+    /// `finalizeWriting` has not run), and the guard rolls the locks back.
+    if (backup_settings.experimental_lightweight_snapshot && !is_internal_backup)
+    {
+        snapshot_guard->acquireCommitMutex();
+        snapshot_guard->revalidateAll();
+        snapshot_guard->checkMaxHeldSnapshots();
+    }
+#endif
+
     /// Finalize backup (write its metadata).
     backup->finalizeWriting();
     if (!is_internal_backup)
@@ -820,12 +876,46 @@ void BackupsWorker::doBackup(
     }
 
 #if CLICKHOUSE_CLOUD
-    /// We need to commit the lightweight backup in keeper indicating the transaction of the backup is done.
+    /// Stage 5 (design 4.1): the one commit multi, still inside the commit mutex. The committed marker is written after the
+    /// manifest, so a reader always sees a complete backup. A lost reply is resolved by re-reading the commit point inside
+    /// `commit`; a real failure (no committed marker) removes the already-written `.backup` so a retry of the same
+    /// destination is not blocked by `BACKUP_ALREADY_EXISTS` and no dangling backup is visible.
     if (backup_settings.experimental_lightweight_snapshot && !is_internal_backup)
     {
-        auto zookeeper = context->getGlobalContext()->getZooKeeper();
-        zookeeper->create(fs::path(LIGHTWEIGHT_SNAPSHOT_COMMIT_PATH) / backup_id, "", zkutil::CreateMode::Persistent);
-        LOG_INFO(log, "Snapshot {} has been created", backup_id);
+        /// A second, lightweight revalidation right before the commit (agy P1.7): `finalizeWriting` (the manifest write) is a
+        /// network window during which a concurrent ALTER / DROP PARTITION / patch can change the state the first revalidation
+        /// checked. It runs inside the same commit mutex, and a failure removes the already-written `.backup` and rolls back.
+        try
+        {
+            snapshot_guard->revalidateAll();
+        }
+        catch (...)
+        {
+            backup->removeBackupFilesAfterFailedSnapshotCommit();
+            throw;
+        }
+
+        /// The credential-free locator for `system.snapshot_locks.info` (design 3.2): `toStringForLogging` redacts the secrets
+        /// of every engine (S3 key pairs and any credentials embedded in the locator), never just S3.
+        const auto commit_outcome = snapshot_guard->commit(backup_info.toStringForLogging());
+        if (commit_outcome == SnapshotCommitOutcome::Committed)
+        {
+            LOG_INFO(log, "Snapshot {} has been created", backup_id);
+        }
+        else if (commit_outcome == SnapshotCommitOutcome::DefinitelyFailed)
+        {
+            /// Provably no committed marker: the finalized `.backup` is removed so a retry of the same destination is not
+            /// blocked, and the guard's destructor rolls the locks back (its committed fence keeps any foreign marker's locks).
+            backup->removeBackupFilesAfterFailedSnapshotCommit();
+            throw Exception(ErrorCodes::ABORTED, "Snapshot {} was not committed (the commit multi did not apply)", backup_id);
+        }
+        else
+        {
+            /// The commit outcome is unknown (a lost reply / session loss that could not be re-proven): the `.backup` and the
+            /// locks stay for inspection — deleting them could destroy a snapshot that actually committed.
+            throw Exception(ErrorCodes::ABORTED,
+                "Snapshot {} commit outcome is unknown; the backup files and the locks are left intact for inspection", backup_id);
+        }
     }
 #endif
 

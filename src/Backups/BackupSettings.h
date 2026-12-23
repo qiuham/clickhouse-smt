@@ -18,6 +18,9 @@ struct BackupSettings
 {
     /// ID of the backup operation, to identify it in the system.backups table. Auto-generated if not set.
     String id;
+    /// Whether the user explicitly set `id` (as opposed to leaving it auto-generated). Needed to tell an explicit empty id
+    /// (which the lightweight-snapshot entry validation must reject, design 4.1) from an unset one.
+    bool id_specified = false;
 
     /// Base backup, if it's set an incremental backup will be built. That means only differences made after the base backup will be put
     /// into a new backup.

@@ -299,7 +299,6 @@ ASTPtr ASTBackupQuery::fromSnapshotQuery(const ASTSnapshotQuery & query)
 
     SettingsChanges changes;
     changes.emplace_back("experimental_lightweight_snapshot", true);
-    changes.emplace_back("snapshot", true);
     auto settings = make_intrusive<ASTSetQuery>();
     settings->changes = std::move(changes);
     settings->is_standalone = false;

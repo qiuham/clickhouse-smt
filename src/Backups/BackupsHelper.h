@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Backups/SnapshotCommon.h>
 #include <Interpreters/Context_fwd.h>
 #include <Parsers/IAST_fwd.h>
 #include <base/types.h>
@@ -18,12 +19,14 @@ class ASTCreateQuery;
 
 /// Lightweight snapshots (backups that reference the objects of SharedMergeTree parts, docs web/19).
 /// The interface is the one used by the `CLICKHOUSE_CLOUD` blocks of BackupsWorker.cpp and RestorerFromBackup.cpp.
+/// The Keeper path/record layout and the lock-tree helpers live in SnapshotCommon.h (included above).
 
 /// The Keeper path where a lightweight snapshot is committed (BackupsWorker.cpp):
 /// "a Keeper node is created at `/clickhouse/snapshot/committed/{snapshot_id}`" (docs, web/19).
 inline constexpr auto LIGHTWEIGHT_SNAPSHOT_COMMIT_PATH = "/clickhouse/snapshot/committed";
 
-/// What a table restored as a mount of a snapshot keeps to find its source. Never produced in this build.
+/// What a table restored as a mount of a snapshot keeps to find its source. This build does not mount snapshots
+/// (6c is a later milestone): the structure stays empty and the provenance is always nullptr.
 struct SnapshotMountProvenance
 {
 };

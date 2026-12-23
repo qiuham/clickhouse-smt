@@ -72,6 +72,13 @@ BackupSettings BackupSettings::fromBackupQuery(const ASTBackupQuery & query)
                 res.compression_level = static_cast<int>(SettingFieldInt64{setting.value}.value);
             else if (setting.name == "data_file_name_prefix_length")
                 res.data_file_name_prefix_length = setting.value.safeGet<UInt64>();
+            else if (setting.name == "id")
+            {
+                /// Handled here (not by the macro below) to record whether the user set `id` explicitly: an explicit empty id
+                /// must be rejected by the lightweight-snapshot entry validation, an unset id stays auto-generated.
+                res.id = SettingFieldString{setting.value}.value;
+                res.id_specified = true;
+            }
             /// `s3_storage_class_name` is an alias for `s3_storage_class`: the disk configuration uses the
             /// former (the canonical request setting name) while the BACKUP command uses the latter. Accept
             /// both spellings in both places so they are interchangeable. See issue #68551.

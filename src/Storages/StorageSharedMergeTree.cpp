@@ -47,11 +47,14 @@
 #include <Common/scope_guard_safe.h>
 #include <base/sleep.h>
 #include <Backups/BackupEntriesCollector.h>
+#include <Backups/BackupEntryFromSnapshot.h>
 #include <Backups/IBackup.h>
 #include <Backups/IBackupCoordination.h>
 #include <Backups/IBackupEntry.h>
 #include <Backups/IRestoreCoordination.h>
 #include <Backups/RestorerFromBackup.h>
+#include <Backups/SnapshotCommon.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
 #include <Common/ZooKeeper/ZooKeeperRetries.h>
 #include <Databases/DatabasesCommon.h>
 #include <Databases/DatabaseAtomic.h>
@@ -59,6 +62,8 @@
 #include <Interpreters/DatabaseCatalog.h>
 
 #include <algorithm>
+#include <chrono>
+#include <thread>
 
 
 namespace ProfileEvents
@@ -104,6 +109,8 @@ namespace FailPoints
     extern const char smt_simulate_part_removed_during_load[];
     extern const char smt_sleep_in_schedule_data_processing_job[];
     extern const char smt_sleep_in_constructor[];
+    extern const char smt_lightweight_snapshot_fail[];
+    extern const char smt_lightweight_snapshot_table_path_session_expired[];
 }
 
 namespace ServerSetting
@@ -164,6 +171,8 @@ namespace ErrorCodes
     extern const int NOT_IMPLEMENTED;
     extern const int NOT_INITIALIZED;
     extern const int REPLICA_ALREADY_EXISTS;
+    extern const int PART_IS_TEMPORARILY_LOCKED;
+    extern const int QUERY_WAS_CANCELLED;
     extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_PERMANENTLY_READ_ONLY;
     extern const int TABLE_IS_READ_ONLY;
@@ -186,6 +195,170 @@ bool isPartInMemoryDataFile(const String & relative_path)
 
 namespace
 {
+
+/// The atomic establishment of one part lock (design 4.1, stage 2): parent + first child in one multi, or
+/// check(parent instance) + create(child) when the parent exists. The `<table_uuid>` directory is created lazily (design 3.3).
+/// Returns the instances the rollback and the revalidation need.
+struct EstablishedSnapshotLock
+{
+    bool parent_owned = false;
+    int64_t parent_czxid = 0;
+    int32_t parent_version = 0;
+    int64_t child_czxid = 0;
+    int32_t child_version = 0;
+};
+
+EstablishedSnapshotLock establishSnapshotPartLock(
+    const zkutil::ZooKeeperPtr & zookeeper, const String & table_uuid, const String & part_name, const String & snapshot_id, const String & child_data)
+{
+    const String parent = snapshotLockParentPath(table_uuid, part_name);
+    const String child = snapshotLockChildPath(table_uuid, part_name, snapshot_id);
+    const String table_root = std::string(SNAPSHOT_ROOT_PATH) + "/" + table_uuid;
+
+    /// Bounded retries against concurrent same-parent creators (agy P1.7); a lost reply or a transient ZNONODE/ZBADVERSION
+    /// is the only thing retried — any other error (ZNOAUTH, ZBADARGUMENTS, ...) throws at once, and a dead session aborts.
+    constexpr size_t MAX_RETRIES = 128;
+    for (size_t attempt = 0; attempt < MAX_RETRIES; ++attempt)
+    {
+        if (zookeeper->expired())
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "The Keeper session expired while writing a snapshot lock");
+
+        Coordination::Stat parent_stat;
+        if (zookeeper->exists(parent, &parent_stat))
+        {
+            Coordination::Requests ops;
+            Coordination::Responses responses;
+            ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(parent, parent_stat.version, parent_stat.czxid));
+            ops.emplace_back(zkutil::makeCreateRequest(child, child_data, zkutil::CreateMode::Persistent));
+            const auto code = zookeeper->tryMulti(ops, responses);
+            if (code == Coordination::Error::ZOK)
+            {
+                Coordination::Stat child_stat;
+                if (!zookeeper->exists(child, &child_stat))
+                    continue;   /// Lost-reply re-read: retry the whole loop.
+                EstablishedSnapshotLock res;
+                res.parent_owned = false;
+                res.parent_czxid = parent_stat.czxid;
+                res.parent_version = parent_stat.version;
+                res.child_czxid = child_stat.czxid;
+                res.child_version = child_stat.version;
+                return res;
+            }
+            if (code == Coordination::Error::ZNODEEXISTS)
+            {
+                /// The child already exists (an idempotent retry after a lost reply, or a conflicting same-id attempt).
+                Coordination::Stat child_stat;
+                String existing;
+                if (zookeeper->tryGet(child, existing, &child_stat) && existing == child_data)
+                {
+                    EstablishedSnapshotLock res;
+                    res.parent_owned = false;
+                    res.parent_czxid = parent_stat.czxid;
+                    res.parent_version = parent_stat.version;
+                    res.child_czxid = child_stat.czxid;
+                    res.child_version = child_stat.version;
+                    return res;
+                }
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Snapshot lock child {} exists with different data", child);
+            }
+            if (code == Coordination::Error::ZNONODE || code == Coordination::Error::ZBADVERSION)
+                continue;   /// The parent vanished or changed concurrently; re-read and retry.
+            zkutil::KeeperMultiException::check(code, ops, responses);
+        }
+
+        Coordination::Requests ops;
+        Coordination::Responses responses;
+        ops.emplace_back(zkutil::makeCreateRequest(parent, "", zkutil::CreateMode::Persistent));
+        ops.emplace_back(zkutil::makeCreateRequest(child, child_data, zkutil::CreateMode::Persistent));
+        const auto code = zookeeper->tryMulti(ops, responses);
+        if (code == Coordination::Error::ZOK)
+        {
+            Coordination::Stat p_stat;
+            Coordination::Stat child_stat;
+            if (!zookeeper->exists(parent, &p_stat) || !zookeeper->exists(child, &child_stat))
+                continue;
+            EstablishedSnapshotLock res;
+            res.parent_owned = true;
+            res.parent_czxid = p_stat.czxid;
+            res.parent_version = p_stat.version;
+            res.child_czxid = child_stat.czxid;
+            res.child_version = child_stat.version;
+            return res;
+        }
+        if (code == Coordination::Error::ZNODEEXISTS)
+            continue;   /// The parent appeared concurrently: fall back to the "parent exists" path.
+        if (code == Coordination::Error::ZNONODE)
+        {
+            /// `<table_uuid>` is missing (design 3.3): create it lazily and retry; only ZOK/ZNODEEXISTS are tolerable.
+            const auto create_code = zookeeper->tryCreate(table_root, "", zkutil::CreateMode::Persistent);
+            if (create_code != Coordination::Error::ZOK && create_code != Coordination::Error::ZNODEEXISTS)
+                throw zkutil::KeeperException::fromPath(create_code, table_root);
+            continue;
+        }
+        zkutil::KeeperMultiException::check(code, ops, responses);
+    }
+    throw Exception(ErrorCodes::LOGICAL_ERROR,
+        "Cannot establish the snapshot lock {}/{} after {} retries", table_uuid, part_name, MAX_RETRIES);
+}
+
+/// The single remote object key of a file, if it is exactly one non-inline object (design 4.1: single-object non-inline ->
+/// a remote entry; inline / multi-object -> fall back to copying).
+std::optional<String> singleObjectKey(const DiskPtr & disk, const String & file_path)
+{
+    const auto objects = disk->getStorageObjects(file_path);
+    if (objects.size() != 1 || objects[0].remote_path.empty())
+        return std::nullopt;
+    return objects[0].remote_path;
+}
+
+/// The namespace of the source object storage (`<original_namespace>` of the manifest).
+String objectStorageNamespace(const DiskPtr & disk)
+{
+    const auto storage = disk->getObjectStorage();
+    return storage ? storage->getObjectsNamespace() : String();
+}
+
+/// The endpoint of the source object storage (`<original_endpoint>` of the manifest). Self-defined: `getDescription()` is the
+/// endpoint for S3; the exact spelling only needs to identify the source for the later 6b restore.
+String objectStorageEndpoint(const DiskPtr & disk)
+{
+    const auto storage = disk->getObjectStorage();
+    return storage ? storage->getDescription() : String();
+}
+
+/// The shared `commit_mutex` of design 4.7, acquired and released by a last-replica DROP; the same ephemeral node a snapshot
+/// commit holds across its revalidation and commit.
+///
+/// Creates `/clickhouse/snapshot` on first use (a plain DROP of a table that never saw a snapshot must not fail with ZNONODE).
+/// The wait for a concurrent holder is strictly serializing (a holder can be a whole table removal), so it is bounded only by
+/// the caller's cancellation and the Keeper session; it never bypasses the mutex on a timeout.
+zkutil::EphemeralNodeHolderPtr acquireSnapshotCommitMutex(
+    const zkutil::ZooKeeperPtr & zookeeper, const std::function<bool()> & is_cancelled)
+{
+    const String root = std::string(SNAPSHOT_ROOT_PATH);
+    const auto root_code = zookeeper->tryCreate(root, "", zkutil::CreateMode::Persistent);
+    if (root_code != Coordination::Error::ZOK && root_code != Coordination::Error::ZNODEEXISTS)
+        throw zkutil::KeeperException::fromPath(root_code, root);
+
+    const String mutex_path = root + "/" + std::string(SNAPSHOT_COMMIT_MUTEX_NAME);
+    for (;;)
+    {
+        if (is_cancelled && is_cancelled())
+            throw Exception(ErrorCodes::QUERY_WAS_CANCELLED, "Cancelled while waiting for the snapshot commit mutex");
+        if (zookeeper->expired())
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "The Keeper session expired while waiting for the snapshot commit mutex");
+
+        const auto code = zookeeper->tryCreate(mutex_path, "", zkutil::CreateMode::Ephemeral);
+        if (code == Coordination::Error::ZOK)
+            return zkutil::EphemeralNodeHolder::existing(mutex_path, *zookeeper);
+        if (code == Coordination::Error::ZNODEEXISTS)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            continue;
+        }
+        throw zkutil::KeeperException::fromPath(code, mutex_path);
+    }
+}
 
 /// G09 (design 5.x): the soft limit of the registry of locally merged parts. Hitting it triggers one pass that removes only
 /// the truly expired entries (elapsed >= ms); entries still inside their postpone window are kept even above the limit.
@@ -1340,6 +1513,15 @@ bool StorageSharedMergeTree::removeTableNodesFromZooKeeper(
         disk->getMetadataStorage()->invalidateCache(path_on_disk);
         if (disk->existsDirectory(path_on_disk))
         {
+            /// Design 4.7: a diagnostic re-check right before the directory removal. The commit mutex guarantees that any lock
+            /// appearing here belongs to a snapshot that cannot commit (it could not take the mutex during this DROP), so this
+            /// only logs and continues: aborting here would leave the table half-removed.
+            Strings locks;
+            const String locks_root = std::string(SNAPSHOT_ROOT_PATH) + "/" + toString(getStorageID().uuid);
+            if (zookeeper->tryGetChildren(locks_root, locks) == Coordination::Error::ZOK && !locks.empty())
+                LOG_ERROR(log, "Concurrent uncommittable snapshot locks appeared for table {} during DROP; deleting anyway",
+                    zookeeper_path);
+
             LOG_INFO(log, "Removing directory {} of table {} from disk {}", path_on_disk, zookeeper_path, disk->getName());
             disk->removeRecursiveWithLimit(path_on_disk);
         }
@@ -1448,6 +1630,8 @@ void StorageSharedMergeTree::startup()
     /// the wait below: the server shutdown may destroy its own references meanwhile.
     auto parts_killer_thread = getContext()->getPartsKillerThread();
     auto snapshot_cleaner_thread = getContext()->getSnapshotCleanerThread();
+    /// The dead-lock reclaimer is server-wide and not per-table; asking for it here (once) starts its schedule task.
+    auto snapshot_dead_lock_reclaimer = getContext()->getSnapshotDeadLockReclaimer();
 
     /// As StorageReplicatedMergeTree::startup / StorageMergeTree::startup (stateless fix plan item 17, 04518).
     startStatisticsCache();
@@ -1979,6 +2163,33 @@ SinkToStoragePtr StorageSharedMergeTree::write(const ASTPtr & /*query*/, const S
         async_insert, *this, metadata_snapshot, local_context->getSettingsRef()[Setting::max_partitions_per_insert_block], local_context);
 }
 
+void StorageSharedMergeTree::checkTableCanBeDropped(ContextPtr query_context) const
+{
+    MergeTreeData::checkTableCanBeDropped(query_context);
+
+    /// The early snapshot-lock gate (design 4.7, agy P0.3): refuse the DROP (and TRUNCATE, which also removes the parts the
+    /// snapshots reference) while this table has live snapshot locks. Read without the commit mutex; the atomic gate in
+    /// `drop()` re-checks under the mutex, so a snapshot appearing after this check is still caught there.
+    ///
+    /// Fail-closed like `drop()`: if Keeper is not reachable the table must not be detached on the assumption that there are
+    /// no locks. TRUNCATE has no second mutex gate, but it is still safe: TRUNCATE publishes a drop range and bumps
+    /// `alter_partition_version`, which any in-flight snapshot's revalidation rejects (so it rolls back and never commits);
+    /// a snapshot that is already committed keeps the parts' snapshot locks, which is exactly what this check refuses and
+    /// what stops the PartsKiller/cleaner from deleting the referenced objects.
+    auto zookeeper = getZooKeeperIfTableShutDown();
+    if (!zookeeper || zookeeper->expired())
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Can't check SharedMergeTree table snapshot locks without Keeper");
+
+    const String locks_root = std::string(SNAPSHOT_ROOT_PATH) + "/" + toString(getStorageID().uuid);
+    Strings locks;
+    const auto code = zookeeper->tryGetChildren(locks_root, locks);
+    if (code == Coordination::Error::ZOK && !locks.empty())
+        throw Exception(ErrorCodes::PART_IS_TEMPORARILY_LOCKED,
+            "Table {} has live snapshot locks; unlock the snapshots before DROP", getStorageID().getNameForLogs());
+    if (code != Coordination::Error::ZOK && code != Coordination::Error::ZNONODE)
+        throw zkutil::KeeperException::fromPath(code, locks_root);
+}
+
 void StorageSharedMergeTree::drop()
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::drop");
@@ -2011,6 +2222,28 @@ void StorageSharedMergeTree::drop()
         }
         expected_path_on_disk = readPathOnDisk(zookeeper);
     }
+
+    /// The DROP gate of design 4.7: acquire the commit mutex shared with the snapshot commit, then refuse the DROP when this
+    /// table still has live snapshot locks (also in-progress ones: they are written under `<table_uuid>` before the commit).
+    /// The mutex stays held through `dropReplica` (and `removeTableNodesFromZooKeeper`), so a snapshot that starts meanwhile
+    /// cannot pass its revalidation and commit between the lock check and the removal; it is released by RAII at the end.
+    /// The wait is cancellable only by the query itself (a cancelled DROP) and by the Keeper session: the table's own
+    /// `shutdown_called`/`shutdown_prepared_called` flags are NOT a cancellation signal here — InterpreterDropQuery runs
+    /// `flushAndShutdown` before `drop()`, so they are already set for every normal DROP.
+    auto drop_mutex = acquireSnapshotCommitMutex(zookeeper, [this]()
+    {
+        if (const auto process_list_element = getContext()->getProcessListElementSafe())
+            return !process_list_element->checkTimeLimitSoft();
+        return false;
+    });
+    const String locks_root = std::string(SNAPSHOT_ROOT_PATH) + "/" + toString(getStorageID().uuid);
+    Strings locks;
+    const auto locks_code = zookeeper->tryGetChildren(locks_root, locks);
+    if (locks_code == Coordination::Error::ZOK && !locks.empty())
+        throw Exception(ErrorCodes::PART_IS_TEMPORARILY_LOCKED,
+            "Table {} has live snapshot locks; unlock the snapshots before DROP", getStorageID().getNameForLogs());
+    if (locks_code != Coordination::Error::ZOK && locks_code != Coordination::Error::ZNONODE)
+        throw zkutil::KeeperException::fromPath(locks_code, locks_root);
 
     /// The parts belong to all replicas; only the last one removes them, under the removal lock (dropReplica). The local
     /// objects of the parts do not touch the shared disk when they are destroyed.
@@ -3522,6 +3755,107 @@ void StorageSharedMergeTree::backupData(
 
     auto parts_backup_entries = backupParts(data_parts, /* data_path_in_backup */ "", backup_settings, local_context);
 
+    /// Lightweight snapshot: write the part locks and reference single-object files (design 4.1, stage 2). Only the SMT parts
+    /// get locks; the other engines of a mixed BACKUP ALL are copied as usual.
+    if (backup_settings.experimental_lightweight_snapshot)
+    {
+        auto * guard = backup_entries_collector.getSnapshotCreationGuard();
+        if (!guard)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "The snapshot creation guard is missing for a lightweight snapshot backup");
+        const String snapshot_id = backup_entries_collector.getBackupId();
+
+        auto disk = getSharedDisk();
+        /// The encrypted-disk early rejection uses the disk's data-source description (no USE_SSL-only DiskEncrypted include;
+        /// a `cache`-wrapped object-storage disk still reports `is_encrypted` through its underlying disk).
+        if (disk->getDataSourceDescription().is_encrypted)
+            throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Lightweight snapshots do not support encrypted disks");
+        const String endpoint = objectStorageEndpoint(disk);
+        const String namespace_ = objectStorageNamespace(disk);
+
+        /// The one session of the whole creation (design 4.1/4.3): the locks are written here and revalidated by the guard on
+        /// this same session, so a reconnect cannot split the ephemeral markers from the locks.
+        auto zookeeper = guard->getZooKeeper();
+        const String table_uuid = toString(getStorageID().uuid);
+        auto * keeper_metadata = getKeeperMetadataStorage(disk);
+        if (!keeper_metadata)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "The shared disk of a SharedMergeTree table is not a Keeper disk");
+
+        /// Table-level revalidation state, read once per table and re-checked in `revalidateSnapshotLock`.
+        const fs::path table_path = zookeeper_path;
+        Coordination::Stat metadata_stat;
+        zookeeper->get(table_path / "metadata", &metadata_stat);
+        Coordination::Stat apv_stat;
+        zookeeper->get(table_path / "alter_partition_version", &apv_stat);
+
+        for (size_t i = 0; i < data_parts.size(); ++i)
+        {
+            const auto & part = data_parts[i];
+            auto & part_backup_entries = parts_backup_entries[i];
+
+            const String part_dir = fs::path(getRelativeDataPath()) / part->name;
+            const String part_dir_node = keeper_metadata->keeperPath(part_dir);
+            Coordination::Stat dir_stat;
+            if (!zookeeper->exists(part_dir_node, &dir_stat))
+                throw Exception(ErrorCodes::LOGICAL_ERROR,
+                    "The directory of part {} has no Keeper node; cannot take a snapshot", part->name);
+
+            const String parts_record_path = table_path / "parts" / part->info.getPartitionId() / part->name;
+            String record_text;
+            Coordination::Stat record_stat;
+            if (!zookeeper->tryGet(parts_record_path, record_text, &record_stat))
+                throw Exception(ErrorCodes::LOGICAL_ERROR,
+                    "The parts record of part {} is gone; cannot take a snapshot", part->name);
+
+            const SnapshotLockRecord sizes{part->getBytesOnDisk(), part->getBytesUncompressedOnDisk()};
+            const String child_data = serializeSnapshotLockRecord(sizes);
+
+            const auto established = establishSnapshotPartLock(zookeeper, table_uuid, part->name, snapshot_id, child_data);
+
+            SnapshotWrittenLock written;
+            written.table = std::static_pointer_cast<StorageSharedMergeTree>(shared_from_this());
+            written.table_uuid = table_uuid;
+            written.partition_id = part->info.getPartitionId();
+            written.part_name = part->name;
+            written.parent_path = snapshotLockParentPath(table_uuid, part->name);
+            written.parent_czxid = established.parent_czxid;
+            written.parent_version = established.parent_version;
+            written.parent_owned = established.parent_owned;
+            written.child_path = snapshotLockChildPath(table_uuid, part->name, snapshot_id);
+            written.child_czxid = established.child_czxid;
+            written.child_version = established.child_version;
+            written.child_data = child_data;
+            written.part_dir_keeper_path = part_dir_node;
+            written.part_dir_czxid = dir_stat.czxid;
+            written.parts_record_path = parts_record_path;
+            written.parts_record_czxid = record_stat.czxid;
+            written.parts_record_version = record_stat.version;
+            written.parts_record_text = record_text;
+            written.metadata_version = metadata_stat.version;
+            written.alter_partition_version = apv_stat.version;
+            guard->recordLock(std::move(written));
+
+            /// S3 (a crash part-way through writing the locks, design S3): injected AFTER this part's lock was written and
+            /// recorded, so the guard's rollback has at least one written lock to remove.
+            fiu_do_on(FailPoints::smt_lightweight_snapshot_fail,
+                { throw Exception(ErrorCodes::LOGICAL_ERROR, "Injected failure while writing a snapshot lock"); });
+
+            /// Reference the single-object files; the inline and multi-object files keep their copying entry.
+            for (auto & [relative_path, entry] : part_backup_entries.backup_entries)
+            {
+                if (!entry->isFromImmutableFile())
+                    continue;
+                auto entry_disk = entry->getDisk();
+                if (!entry_disk)
+                    continue;
+                auto object_key = singleObjectKey(entry_disk, entry->getFilePath());
+                if (!object_key)
+                    continue;
+                entry = std::make_shared<BackupEntryFromSnapshot>(
+                    *object_key, entry->getSize(), endpoint, namespace_, entry_disk->getDataSourceDescription());
+            }
+        }
+    }
+
     auto coordination = backup_entries_collector.getBackupCoordination();
     coordination->addReplicatedDataPath(zookeeper_path, data_path_in_backup);
 
@@ -3619,6 +3953,134 @@ void StorageSharedMergeTree::backupData(
     };
 
     backup_entries_collector.addPostTask(post_collecting_task);
+}
+
+void StorageSharedMergeTree::revalidateSnapshotLock(const SnapshotWrittenLock & lock, const zkutil::ZooKeeperPtr & raw_zookeeper) const
+{
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::revalidateSnapshotLock");
+    /// The guard's session, wrapped only for the forced session-loss failpoint; the wrapper shares the same Keeper session.
+    auto zookeeper = std::make_shared<ZooKeeperWithFaultInjection>(raw_zookeeper);
+    const fs::path table_path = zookeeper_path;
+
+    /// S4 (a session loss during the revalidation, design 4.3): the next operation fails with ZSESSIONEXPIRED.
+    fiu_do_on(FailPoints::smt_lightweight_snapshot_table_path_session_expired, { zookeeper->forceFailureBeforeOperation(); });
+
+    SnapshotRevalidationCurrent current;
+
+    /// 1. The lock parent is still the instance stage 2 created (only its czxid: concurrent snapshots of the same part add
+    /// and remove children, which changes version/cversion without invalidating the parent — agy memo).
+    Coordination::Stat parent_stat;
+    current.parent_exists = zookeeper->exists(lock.parent_path, &parent_stat);
+    current.parent_czxid = parent_stat.czxid;
+
+    /// 2. Our own child: instance, version and data.
+    Coordination::Stat child_stat;
+    current.child_exists = zookeeper->tryGet(lock.child_path, current.child_data, &child_stat);
+    current.child_czxid = child_stat.czxid;
+    current.child_version = child_stat.version;
+
+    /// 3. The Keeper node of the part directory on the shared disk (a concurrent removal/rebuild is caught by its czxid).
+    Coordination::Stat dir_stat;
+    current.part_dir_exists = zookeeper->exists(lock.part_dir_keeper_path, &dir_stat);
+    current.part_dir_czxid = dir_stat.czxid;
+
+    /// 4. The table's parts record: instance, version and the exact record text (the directory alone cannot prove the record).
+    Coordination::Stat record_stat;
+    current.parts_record_exists = zookeeper->tryGet(lock.parts_record_path, current.parts_record_text, &record_stat);
+    current.parts_record_czxid = record_stat.czxid;
+    current.parts_record_version = record_stat.version;
+
+    /// 5. The structure version of the table (`metadata` node version). A missing node is a failure, not a match of version 0.
+    Coordination::Stat metadata_stat;
+    current.metadata_exists = zookeeper->exists(table_path / "metadata", &metadata_stat);
+    if (current.metadata_exists)
+        current.metadata_version = metadata_stat.version;
+
+    /// 6. `alter_partition_version`: a concurrent partition command invalidates the snapshot (a missing node is a failure).
+    Coordination::Stat apv_stat;
+    current.apv_exists = zookeeper->exists(table_path / "alter_partition_version", &apv_stat);
+    if (current.apv_exists)
+        current.alter_partition_version = apv_stat.version;
+
+    /// 7. The part must neither be covered by a drop range nor have an unapplied patch above it (design 4.3). A lightweight
+    /// UPDATE publishes patch parts whose data version is above the base part; a snapshot must not reference a part whose
+    /// semantics a concurrent patch is about to change while metadata / alter_partition_version / the parts record stay put.
+    if (const auto part_info = MergeTreePartInfo::tryParsePartName(lock.part_name, format_version))
+    {
+        current.drop_range_covers = ReduceBlockingPartsTask::coveredByDropRange(*this, zookeeper->getKeeper(), *part_info);
+        current.unapplied_patch = hasUnappliedPatch(lock.partition_id, part_info->getDataVersion(), zookeeper->getKeeper());
+    }
+
+    /// 8. A concurrent DROP TABLE must not commit a snapshot of the table being removed.
+    current.table_dropped = zookeeper->exists(table_path / "dropped");
+
+    switch (computeSnapshotRevalidationFailure(lock, current))
+    {
+        case SnapshotRevalidationFailure::None:
+            return;
+        case SnapshotRevalidationFailure::ParentInstance:
+            throw Exception(ErrorCodes::ABORTED,
+                "The snapshot lock parent of part {} was removed and created again; not committing", lock.part_name);
+        case SnapshotRevalidationFailure::Child:
+            throw Exception(ErrorCodes::ABORTED,
+                "The snapshot lock of part {} was changed concurrently; not committing", lock.part_name);
+        case SnapshotRevalidationFailure::PartDir:
+            throw Exception(ErrorCodes::ABORTED,
+                "The directory of part {} was removed or replaced concurrently; not committing", lock.part_name);
+        case SnapshotRevalidationFailure::PartsRecord:
+            throw Exception(ErrorCodes::ABORTED,
+                "The parts record of part {} was changed concurrently; not committing", lock.part_name);
+        case SnapshotRevalidationFailure::Metadata:
+            throw Exception(ErrorCodes::ABORTED,
+                "The structure of table {} changed during the snapshot; not committing", getStorageID().getNameForLogs());
+        case SnapshotRevalidationFailure::AlterPartitionVersion:
+            throw Exception(ErrorCodes::ABORTED,
+                "A partition command changed table {} during the snapshot; not committing", getStorageID().getNameForLogs());
+        case SnapshotRevalidationFailure::DropRange:
+            throw Exception(ErrorCodes::ABORTED,
+                "Part {} is covered by a drop range now; not committing", lock.part_name);
+        case SnapshotRevalidationFailure::UnappliedPatch:
+            throw Exception(ErrorCodes::ABORTED,
+                "Part {} has an unapplied patch now; not committing", lock.part_name);
+        case SnapshotRevalidationFailure::TableDropped:
+            throw Exception(ErrorCodes::ABORTED,
+                "Table {} is being dropped concurrently; not committing", getStorageID().getNameForLogs());
+    }
+}
+
+bool StorageSharedMergeTree::hasUnappliedPatch(const String & partition_id, Int64 data_version, const zkutil::ZooKeeperPtr & zookeeper) const
+{
+    /// The same Keeper judgment as SharedMergeTreePartCheckThread::countUnappliedPatches / assertNoPatchesForSources: a patch
+    /// part above the base part (a patch partition of the same original partition, with a data version above the base part's).
+    const fs::path parts_root = fs::path(zookeeper_path) / "parts";
+
+    Strings parts_root_children;
+    const auto root_code = zookeeper->tryGetChildren(parts_root, parts_root_children);
+    if (root_code == Coordination::Error::ZNONODE)
+        return false;
+    if (root_code != Coordination::Error::ZOK)
+        throw zkutil::KeeperException::fromPath(root_code, parts_root);
+
+    for (const String & patch_partition : parts_root_children)
+    {
+        if (!isPatchPartitionId(patch_partition) || getOriginalPartitionIdOfPatch(patch_partition) != partition_id)
+            continue;
+        Strings names;
+        const auto code = zookeeper->tryGetChildren(parts_root / patch_partition, names);
+        if (code == Coordination::Error::ZNONODE)
+            continue;   /// The patch partition is gone.
+        if (code != Coordination::Error::ZOK)
+            throw zkutil::KeeperException::fromPath(code, parts_root / patch_partition);
+        for (const String & name : names)
+        {
+            if (MergeMutateIntention::isIntention(name))
+                continue;
+            const auto patch_info = MergeTreePartInfo::tryParsePartName(name, format_version);
+            if (patch_info && !patch_info->isFakeDropRangePart() && patch_info->getDataVersion() > data_version)
+                return true;
+        }
+    }
+    return false;
 }
 
 void StorageSharedMergeTree::restoreDataFromBackup(RestorerFromBackup & restorer, const String & data_path_in_backup, const std::optional<ASTs> & partitions)

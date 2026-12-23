@@ -1,0 +1,105 @@
+#pragma once
+
+#include "config.h"
+
+#include <Backups/SnapshotCommon.h>
+#include <Common/ZooKeeper/Types.h>
+#include <Common/ZooKeeper/ZooKeeper.h>
+#include <Common/Logger.h>
+
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+namespace DB
+{
+
+class QueryStatus;
+using QueryStatusPtr = std::shared_ptr<QueryStatus>;
+
+/// The outcome of the commit multi (design 4.1 stage 5), so the caller can tell "definitely failed" (safe to remove the
+/// `.backup`) from "result unknown" (a lost reply / session loss: keep the `.backup` and the locks for inspection).
+enum class SnapshotCommitOutcome : UInt8
+{
+    Committed,        /// The committed marker is there and is provably ours; the guard is disarmed.
+    DefinitelyFailed, /// The multi did not apply (a definite user error, or the committed marker is provably absent).
+    Unknown,          /// Cannot prove either way (connection/session loss during the multi or the re-read).
+};
+
+/// The RAII guard of one lightweight-snapshot creation (design 4.1). It is held by `BackupsWorker::doBackup` across the
+/// whole collection/writing/revalidation/commit life: the collector writes the part locks through it (stage 2), any
+/// non-commit exit rolls them back (the destructor), and the commit multi is the only path that disarms it.
+///
+/// The guard owns three pieces of shared Keeper state, all created by one session:
+///   - `in_progress/<id>` (ephemeral): the "not committed yet" marker, written in the constructor;
+///   - `commit_mutex` (ephemeral): acquired once before the revalidation and released by the commit multi;
+///   - the part lock children, recorded in `written`.
+class SnapshotCreationGuard
+{
+public:
+    /// Creates `/clickhouse/snapshot`, `in_progress` and `committed` lazily, runs the lock-free `max_held_snapshots`
+    /// precheck (optional fast fail), then creates the `in_progress/<id>` marker. Throws when the same id is in
+    /// progress (ZNODEEXISTS) or the quick precheck already sees the limit reached.
+    SnapshotCreationGuard(
+        zkutil::ZooKeeperPtr zookeeper_, const String & snapshot_id_, UInt64 max_held_snapshots_, QueryStatusPtr process_list_element_ = {});
+
+    ~SnapshotCreationGuard();
+
+    SnapshotCreationGuard(const SnapshotCreationGuard &) = delete;
+    SnapshotCreationGuard & operator=(const SnapshotCreationGuard &) = delete;
+
+    /// Appends one written lock (stage 2). Thread-safe: the collector writes the locks of different tables in parallel.
+    void recordLock(SnapshotWrittenLock && lock);
+
+    /// Stage 4: acquires the shared commit mutex (ephemeral, same session). Blocks briefly on ZNODEEXISTS while a
+    /// concurrent snapshot commit or a last-replica DROP holds it. Must be called before `revalidateAll`/`checkMaxHeld`/`commit`.
+    void acquireCommitMutex();
+
+    /// Re-validates every written lock (design 4.3). Throws on the first failure; the destructor then rolls back.
+    void revalidateAll();
+
+    /// The authoritative `max_held_snapshots` check, inside the commit mutex: counts only `committed` children.
+    void checkMaxHeldSnapshots();
+
+    /// Stage 5: one multi that checks the ownership of `commit_mutex` and `in_progress/<id>`, creates
+    /// `committed/<id>` with the credential-free info and removes both ephemeral markers. Disarms the guard only when the
+    /// commit is proven to have applied.
+    SnapshotCommitOutcome commit(const String & info);
+
+    /// Only the commit multi success disarms the guard; everything else leaves `armed` and rolls back.
+    void disarm() noexcept { armed.store(false, std::memory_order_release); }
+
+    bool isArmed() const { return armed.load(std::memory_order_acquire); }
+
+    /// The one Keeper session the whole creation uses: the `in_progress` marker, the `commit_mutex`, the part locks
+    /// (`backupData` writes them through this session) and the revalidation must all talk to the same session (design 4.1/4.3),
+    /// so a reconnect cannot split the ephemeral markers from the locks.
+    const zkutil::ZooKeeperPtr & getZooKeeper() const { return zookeeper; }
+
+private:
+    void lazyInitialize();
+    void rollback() noexcept;
+    /// Re-reads the commit point after an uncertain multi to prove whether this very multi committed (design 4.1 stage 5, the
+    /// lost-reply oracle). Only disarms when the proof is positive.
+    SnapshotCommitOutcome proveCommitOutcome();
+
+    zkutil::ZooKeeperPtr zookeeper;
+    String snapshot_id;
+    UInt64 max_held_snapshots = 0;
+    QueryStatusPtr process_list_element;
+
+    std::atomic<bool> armed{true};
+    std::atomic<bool> owns_mutex{false};
+    /// Set by `commit` before it returns DefinitelyFailed: the multi provably did not apply, so this guard's locks are orphaned
+    /// and the rollback must delete them without the `checkNotExists(committed/<id>)` fence (a foreign committed marker of the
+    /// same id would otherwise keep them alive forever).
+    std::atomic<bool> commit_definitely_failed{false};
+
+    std::mutex written_mutex;
+    std::vector<SnapshotWrittenLock> written;
+
+    LoggerPtr log;
+};
+
+}

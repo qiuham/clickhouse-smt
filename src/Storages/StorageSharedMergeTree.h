@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Backups/SnapshotCommon.h>
 #include <Common/AggregatedMetrics.h>
 #include <Common/ActionBlocker.h>
 #include <Storages/MergeTree/AsyncBlockIDsCache.h>
@@ -215,6 +216,10 @@ public:
     DataPartsVector getActivePartsForColumnDefaultnessStats(ContextPtr query_context) const override;
 
     void drop() override;
+    /// The early, synchronous DROP/TRUNCATE gate (design 4.7, agy P0.3): InterpreterDropQuery calls this before
+    /// flushAndShutdown()/detaching the table, so a live snapshot lock refuses the operation while the table is still intact
+    /// and queryable. It reads the lock tree without the commit mutex; the atomic gate in `drop()` stays authoritative.
+    void checkTableCanBeDropped(ContextPtr query_context) const override;
     void rename(const String & new_path_to_table_data, const StorageID & new_table_id) override;
     /// As StorageReplicatedMergeTree: a Keeper path built from the `{database}` / `{table}` (or `{uuid}`) macros forbids the
     /// renames that would make the path inconsistent with the table name (the hook of DatabaseAtomic and of rename()).
@@ -335,6 +340,11 @@ public:
     /// A CheckStat request that compares only the given fields (-1: not compared).
     static Coordination::RequestPtr makeCheckStatRequest(
         const String & path, int32_t version, int64_t czxid, int64_t ephemeral_owner = -1, int32_t cversion = -1);
+
+    /// Re-validates one part lock written for a lightweight snapshot, immediately before the commit (design 4.3). Runs on the
+    /// guard's Keeper session (`zookeeper`, the same one that wrote the lock and holds the `commit_mutex`/`in_progress`
+    /// markers). Throws on the first failed check; the guard then rolls the locks back and no committed marker is written.
+    void revalidateSnapshotLock(const SnapshotWrittenLock & lock, const zkutil::ZooKeeperPtr & zookeeper) const;
     /// An INSERT or a patch of a lightweight update made with this structure version can not be published any more.
     [[noreturn]] static void throwStructureChangedDuringUpdate();
     [[noreturn]] static void throwStructureTooOld(Int32 metadata_version, const SharedMergeTreeAlterHistory & history);
@@ -516,6 +526,11 @@ private:
     };
     /// A non-blocking, exact-type Atomic/Replicated database startup query for recovery before replacing the local .sql.
     DatabaseStartupState getDatabaseStartupState() const;
+
+    /// Whether a patch part above the part (`partition_id`, `data_version`) is still unapplied (design 4.3 check 7), judged
+    /// from Keeper like SharedMergeTreePartCheckThread::countUnappliedPatches / SharedMergeTreePartitionCommands::
+    /// assertNoPatchesForSources: a base part with a patch whose data version is above it must not be committed into a snapshot.
+    bool hasUnappliedPatch(const String & partition_id, Int64 data_version, const zkutil::ZooKeeperPtr & zookeeper) const;
 
     friend class SharedMergeTreeRestartingThread;
     friend class SharedMergeTreePartsUpdater;

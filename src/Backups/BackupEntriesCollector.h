@@ -25,6 +25,7 @@ struct IAccessEntity;
 using AccessEntityPtr = std::shared_ptr<const IAccessEntity>;
 class QueryStatus;
 using QueryStatusPtr = std::shared_ptr<QueryStatus>;
+class SnapshotCreationGuard;
 
 
 /// Collects backup entries for all databases and tables which should be put to a backup.
@@ -52,6 +53,11 @@ public:
     const ReadSettings & getReadSettings() const { return read_settings; }
     ContextPtr getContext() const { return context; }
     const ZooKeeperRetriesInfo & getZooKeeperRetriesInfo() const { return zookeeper_retries_info; }
+
+    /// The RAII guard of a lightweight-snapshot creation (nullptr for ordinary backups): `backupData` writes the part
+    /// locks through it. Set by `BackupsWorker::doBackup` before `run()`.
+    void setSnapshotCreationGuard(SnapshotCreationGuard * guard_) { snapshot_guard = guard_; }
+    SnapshotCreationGuard * getSnapshotCreationGuard() const { return snapshot_guard; }
 
     /// Returns all access entities which can be put into a backup.
     std::unordered_map<UUID, AccessEntityPtr> getAllAccessEntities();
@@ -191,6 +197,8 @@ private:
 
     ThreadPool & threadpool;
     std::mutex mutex;
+
+    SnapshotCreationGuard * snapshot_guard = nullptr;
 };
 
 }

@@ -648,7 +648,7 @@ BlockIO InterpreterAlterQuery::executeToTable(const ASTAlterQuery & alter)
     {
         ContextPtr context = getContext();
         auto & backups_worker = context->getBackupsWorker();
-        backups_worker.unlockSnapshot(query_ptr, context);
+        backups_worker.unlockSnapshot(query_ptr, context, table->getStorageID().uuid);
         return res;
     }
 #endif

@@ -112,6 +112,13 @@ public:
     bool setIsCorrupted() noexcept override;
     bool tryRemoveAllFiles() noexcept override;
     void setOriginalEndpointAndNamespaceIfEmpty(const String & endpoint_, const String & namespace_) noexcept override;
+#if CLICKHOUSE_CLOUD
+    /// Removes the files of a backup that was finalized but whose lightweight-snapshot commit then provably failed (no
+    /// committed marker): the readers key off the committed marker so the backup is invisible, but its `.backup` must not
+    /// block a retry of the same destination. Unlike `tryRemoveAllFiles`, it does not require `setIsCorrupted` (which refuses
+    /// a finalized backup), and it does not touch the lock file (already removed by `finalizeWriting`).
+    bool removeBackupFilesAfterFailedSnapshotCommit() noexcept override;
+#endif
 
 private:
     void open();
@@ -157,6 +164,11 @@ private:
     /// Both return true only when the destination no longer holds this backup's lock file.
     bool removeLockFile();
     bool tryRemoveOwnLockFile() noexcept;
+
+    /// The shared body of the file removal, without the `corrupted`/lock preconditions (the caller holds `mutex`).
+    /// `check_and_remove_lock_file`: a pre-finalize cleanup also owns the destination lock and must fence and remove it; a
+    /// post-finalize cleanup must not (the lock is already gone).
+    bool removeAllFilesUnlocked(bool check_and_remove_lock_file) noexcept TSA_REQUIRES(mutex);
 
     /// Calculates and sets `compressed_size`.
     void setCompressedSize();

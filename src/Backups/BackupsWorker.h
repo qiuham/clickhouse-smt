@@ -9,6 +9,7 @@
 #include <Parsers/IAST_fwd.h>
 
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 
 
@@ -76,7 +77,9 @@ public:
     std::vector<BackupOperationInfo> getAllInfos() const;
 
 #if CLICKHOUSE_CLOUD
-    void unlockSnapshot(ASTPtr unlock_query, ContextPtr context);
+    /// `SYSTEM UNLOCK SNAPSHOT '<id>'` (no table UUID: scans the whole lock tree) or
+    /// `ALTER TABLE t UNLOCK SNAPSHOT '<id>'` (scans only `<table_uuid>`; the committed marker is left alone).
+    void unlockSnapshot(ASTPtr unlock_query, ContextPtr context, const std::optional<UUID> & table_uuid = std::nullopt);
 #endif
 
 private:
@@ -97,7 +100,8 @@ private:
         std::shared_ptr<IBackupCoordination> backup_coordination,
         ContextMutablePtr context,
         bool on_cluster,
-        const ClusterPtr & cluster);
+        const ClusterPtr & cluster,
+        const BackupInfo & backup_info);
 
     enum class ThreadPoolId : uint8_t;
 

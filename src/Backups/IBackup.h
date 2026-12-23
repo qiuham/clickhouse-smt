@@ -185,6 +185,13 @@ public:
 
     /// Try to remove all files copied to the backup. Could be used after setIsCorrupted().
     virtual bool tryRemoveAllFiles() noexcept = 0;
+
+#if CLICKHOUSE_CLOUD
+    /// Removes the files of a backup that was finalized but whose lightweight-snapshot commit then provably failed (no
+    /// committed marker). Unlike `tryRemoveAllFiles`, this works after `finalizeWriting` (which removed the lock file). The
+    /// default is a no-op that reports false: non-BackupImpl backups never reach this path.
+    virtual bool removeBackupFilesAfterFailedSnapshotCommit() noexcept { return false; }
+#endif
 };
 
 using BackupPtr = std::shared_ptr<const IBackup>;

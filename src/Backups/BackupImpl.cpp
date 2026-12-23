@@ -76,6 +76,7 @@ namespace ErrorCodes
     extern const int LOGICAL_ERROR;
     extern const int INSECURE_PATH;
     extern const int FAULT_INJECTED;
+    extern const int WRONG_BACKUP_SETTINGS;
 }
 
 namespace fs = std::filesystem;
@@ -246,6 +247,14 @@ BackupImpl::~BackupImpl()
 void BackupImpl::open()
 {
     std::lock_guard lock{mutex};
+
+#if CLICKHOUSE_CLOUD
+    /// Early rejection of an archive destination for a lightweight snapshot (design 4.1, stage 0): the object-key manifest
+    /// only makes sense as a directory of files, never packed into a .tar/.zip. Checked before the destination is touched.
+    if (open_mode == OpenMode::WRITE && params.is_lightweight_snapshot && use_archive)
+        throw Exception(ErrorCodes::WRONG_BACKUP_SETTINGS,
+            "Lightweight snapshots do not support archive destinations (.tar/.zip)");
+#endif
 
 #if CLICKHOUSE_CLOUD && USE_SSL
     encryption_sidecar = std::make_unique<BackupEncryptionSidecar>(*this);
@@ -1757,7 +1766,19 @@ bool BackupImpl::tryRemoveAllFiles() noexcept
             chassert(false, "Backup is not set as corrupted when tryRemoveAllFiles() is called");
             return false;
         }
+        return removeAllFilesUnlocked(/* check_and_remove_lock_file = */ true);
+    }
+    catch (...)
+    {
+        DB::tryLogCurrentException(log, "Caught exception while removing files of a corrupted backup");
+        return false;
+    }
+}
 
+bool BackupImpl::removeAllFilesUnlocked(bool check_and_remove_lock_file) noexcept
+{
+    try
+    {
         LOG_INFO(log, "Removing all files of backup {}", backup_name_for_logging);
 
         Strings files_to_remove;
@@ -1784,22 +1805,51 @@ bool BackupImpl::tryRemoveAllFiles() noexcept
             files_to_remove.push_back(encryption_sidecar->fileName());
 #endif
 
-        if (!checkLockFile(false))
-            return false;
+        if (check_and_remove_lock_file)
+        {
+            if (!checkLockFile(false))
+                return false;
+        }
 
         writer->removeFiles(files_to_remove);
-        /// The lock is the last thing to go, and it can survive its removal: `removeLockFile` gives up
-        /// when it cannot verify the lock is still ours. Returning true then would tell the caller the
-        /// destination is empty while it is still fenced by a lock no later attempt can match.
-        const bool removed_lock_file = removeLockFile();
+
+        if (check_and_remove_lock_file)
+        {
+            /// The lock is the last thing to go, and it can survive its removal: `removeLockFile` gives up
+            /// when it cannot verify the lock is still ours. Returning true then would tell the caller the
+            /// destination is empty while it is still fenced by a lock no later attempt can match.
+            const bool removed_lock_file = removeLockFile();
+            writer->removeEmptyDirectories();
+            return removed_lock_file;
+        }
+
         writer->removeEmptyDirectories();
-        return removed_lock_file;
+        return true;
     }
     catch (...)
     {
-        DB::tryLogCurrentException(log, "Caught exception while removing files of a corrupted backup");
+        DB::tryLogCurrentException(log, "Caught exception while removing files of a backup");
         return false;
     }
 }
+
+#if CLICKHOUSE_CLOUD
+bool BackupImpl::removeBackupFilesAfterFailedSnapshotCommit() noexcept
+{
+    try
+    {
+        std::lock_guard lock{mutex};
+        /// Only a finalized write backup reaches this path; the lock file is already gone, so it is not touched here.
+        if (open_mode != OpenMode::WRITE || !writing_finalized)
+            return false;
+        return removeAllFilesUnlocked(/* check_and_remove_lock_file = */ false);
+    }
+    catch (...)
+    {
+        DB::tryLogCurrentException(log, "Caught exception while removing files of a backup whose snapshot commit failed");
+        return false;
+    }
+}
+#endif
 
 }

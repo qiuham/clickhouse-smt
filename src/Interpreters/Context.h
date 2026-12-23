@@ -74,6 +74,7 @@ struct ContextSharedPart;
 struct SnapshotMountProvenance;
 class StatelessWorkersProvider;
 class SharedMergeTreeServerThread;
+class SnapshotDeadLockReclaimer;
 #endif
 class ContextAccess;
 class ContextAccessWrapper;
@@ -1257,6 +1258,8 @@ public:
     /// Shared ownership: the server shutdown moves them out and destroys them, a caller keeps them alive while it uses them.
     std::shared_ptr<SharedMergeTreeServerThread> getPartsKillerThread() const;
     std::shared_ptr<SharedMergeTreeServerThread> getSnapshotCleanerThread() const;
+    /// The reclaimer of dead lightweight-snapshot locks (design 4.6), a single schedule-pool task created on first use.
+    std::shared_ptr<SnapshotDeadLockReclaimer> getSnapshotDeadLockReclaimer() const;
     /// Removes the table from both server-wide threads if they are still there. Never throws: after the threads are shut down
     /// (or were never created) it is a no-op, so the shutdown of a delayed table is never interrupted.
     void unregisterSharedMergeTreeTable(const class StorageSharedMergeTree & table) const;
