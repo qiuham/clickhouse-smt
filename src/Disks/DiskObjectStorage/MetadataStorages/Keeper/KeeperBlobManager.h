@@ -116,6 +116,11 @@ public:
     /// request size limit of this client (`max_request_size`), with `path_bytes` per path. At least 1.
     static size_t multiReadBatch(const zkutil::ZooKeeper & zookeeper, size_t total, size_t path_bytes);
 
+    /// The object keys of a dead-queue batch node (the inverse of serializeBatch). Throws UNKNOWN_FORMAT on a foreign version.
+    /// Narrow read-only helper: exposed for the read-only orphan inventory (KeeperBlobReferenceWalker), which must not
+    /// re-implement the batch format.
+    static StoredObjects deserializeBatch(const String & data);
+
 private:
     struct LeasedBatch
     {
@@ -147,7 +152,6 @@ private:
     std::vector<Batch> readBatchPage(zkutil::ZooKeeper & zookeeper, const Strings & names, size_t begin, size_t page_size) const;
 
     static String serializeBatch(const StoredObjects & objects);
-    static StoredObjects deserializeBatch(const String & data);
 
     const String root;
     const String links_path;

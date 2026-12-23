@@ -62,6 +62,12 @@ public:
     /// `<root>/<normalized path>`; the root directory of the disk is `root` itself. The service nodes are not files of the disk.
     String keeperPath(const String & path) const;
 
+    /// A file node whose value is `link:<id>` refers to the hard-link record `<root>/_blob_manager/links/<id>`.
+    /// Narrow read-only helpers, exposed for the read-only orphan inventory (KeeperBlobReferenceWalker), which must not
+    /// re-implement the hard-link value layout.
+    static constexpr std::string_view LINK_PREFIX = "link:";
+    static bool isLink(const String & data) { return data.starts_with(LINK_PREFIX); }
+
     /// The namespace of the pending copy records of this disk instance:
     /// `<root>/_blob_manager/pending_copies/<ServerUUID>/<escaped disk name>`. Only this instance writes records here;
     /// another disk with the same prefix (an alias) has another namespace. The background cleanup reclaims only this namespace.
@@ -247,9 +253,6 @@ private:
     /// The record of a file; follows `link:<id>`. Throws if there is no file at `path`.
     DiskObjectStorageMetadataPtr readRecord(const String & path) const;
     DiskObjectStorageMetadataPtr parseRecord(const String & path, const String & data) const;
-
-    static bool isLink(const String & data) { return data.starts_with(LINK_PREFIX); }
-    static constexpr std::string_view LINK_PREFIX = "link:";
 
     const String name;
     const String zookeeper_name;
