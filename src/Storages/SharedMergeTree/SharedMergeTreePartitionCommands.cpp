@@ -1954,7 +1954,10 @@ void StorageSharedMergeTree::movePartitionToTable(const StoragePtr & dest_table,
             targets.push_back(std::move(target));
         }
         notify(ops, *this, partition_id);
-        notify(ops, *dest, partition_id);
+        /// An empty source publishes no record in the destination (no block number is taken there): its `parts/<p>` node
+        /// may not exist, so it is notified only when a target part was written into it.
+        if (!targets.empty())
+            notify(ops, *dest, partition_id);
         addDatabaseDDL(*this, zookeeper, database_ddl.get(), check, ops);
 
         FailPointInjection::pauseFailPoint(FailPoints::smt_clone_partition_pause_before_commit);
