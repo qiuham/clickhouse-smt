@@ -1,7 +1,7 @@
 #pragma once
 
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
-#include <Storages/MergeTree/ReplicatedMergeTreeCleanupThread.h>
+#include <Storages/SharedMergeTree/ReduceBlockingPartsTask.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeReplicaSet.h>
 #include <Core/Types.h>
 #include <Common/Logger.h>
@@ -89,14 +89,17 @@ private:
     void runImpl();
     /// Removes the patch parts that no active base part (or intention, or committing block) needs any more (design 5.9, as
     /// MergeTreeData::clearUnusedPatchParts, checked directly in Keeper): the record leaves as one batch of `outdated_parts`.
-    void cleanupUnusedPatches(const zkutil::ZooKeeperPtr & zookeeper);
+    /// Returns the number of patch parts that the virtual parts know but this replica has not loaded (they cannot be cleaned
+    /// here); `missing_example` is one of them.
+    size_t cleanupUnusedPatches(const zkutil::ZooKeeperPtr & zookeeper, String & missing_example);
     /// Returns the active replicas (name -> host value), or nothing if a replica that is inactive since less than the cutoff
     /// blocks the removal now.
     std::optional<std::map<String, String>> readReplicas(const zkutil::ZooKeeperPtr & zookeeper, int32_t & replicas_version);
     /// Remembers since when the inactive replicas are inactive. False if one of them blocks the removal now.
     bool updateInactiveReplicas(const SharedMergeTreeReplicaSet::Snapshot & snapshot, UInt64 session_timeout_ms);
-    /// Whether this replica is one of those that handle the batch.
-    bool isInGroup(const String & batch_name, const Strings & active_replicas) const;
+    /// Records the outcome of one table-wide cleanup: the consecutive failed rounds are logged with a fixed text, so a cleaner
+    /// that keeps failing is distinguishable from a transient one. A success (or losing the role) resets the counter.
+    void noteCleanup(const String & work, bool ok, const String & detail = "");
     /// Moves the confirmed parts (name, record czxid) of a batch to `condemned_parts`.
     void moveToCondemned(const zkutil::ZooKeeperPtr & zookeeper, const String & batch_name, int64_t batch_czxid,
         int32_t replicas_version, const std::set<std::pair<String, int64_t>> & confirmed);
@@ -114,9 +117,16 @@ private:
         int64_t host_mzxid = 0;
     };
     std::map<String, Inactivity> inactive_replicas;
-    /// The cache of ReplicatedMergeTreeCleanupThread::clearOldBlocks for `deduplication_hashes`; used by the task only, cleared
-    /// when this replica is not a parts update leader and after stop().
-    ReplicatedMergeTreeCleanupThread::NodeCTimeAndVersionCache cached_stats_for_deduplication_hashes;
+    /// The cache of the old-hash cleanup (ReduceBlockingPartsTask::clearOldDeduplicationHashes) for `deduplication_hashes`;
+    /// used by the task only, cleared when this replica is not the table cleaner and after stop().
+    DeduplicationHashesCache cached_stats_for_deduplication_hashes;
+    /// The table-wide cleanups that failed: how many rounds in a row, since when. Used by the task only.
+    struct CleanupFailure
+    {
+        size_t rounds = 0;
+        time_t since = 0;
+    };
+    std::map<String, CleanupFailure> cleanup_failures;
 };
 
 }

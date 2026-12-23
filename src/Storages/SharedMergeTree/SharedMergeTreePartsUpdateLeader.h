@@ -135,6 +135,8 @@ private:
     bool update();
     void resetState(bool release_node);
     void scheduleNext(UInt64 milliseconds);
+    /// Whether at least one parts-update leader is allowed: 0 means 0 (no leaders, every replica reads Keeper itself).
+    bool leadersAllowed() const;
     void collectCandidates(const zkutil::ZooKeeperPtr & zookeeper, const std::filesystem::path & root, const Strings & zones,
         std::map<String, std::vector<Candidate>, std::less<>> & by_zone,
         const std::map<String, int64_t> * active_generations = nullptr) const;

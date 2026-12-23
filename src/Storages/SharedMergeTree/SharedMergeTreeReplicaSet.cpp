@@ -11,11 +11,14 @@
 #include <Common/thread_local_rng.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
+#include <Common/SipHash.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <future>
 #include <map>
 #include <random>
+#include <ranges>
 
 namespace fs = std::filesystem;
 
@@ -43,6 +46,16 @@ std::vector<String> SharedMergeTreeReplicaSet::Snapshot::getActive() const
         if (replica.active)
             res.push_back(replica.name);
     return res;
+}
+
+std::optional<size_t> SharedMergeTreeReplicaSet::getRendezvousRank(const String & key, const Strings & replicas, const String & replica)
+{
+    if (std::ranges::find(replicas, replica) == replicas.end())
+        return {};
+    /// The largest hash first; a tie is broken by the name, so the order is total and stable.
+    auto score = [&](const String & name) { return std::pair<UInt64, String>{sipHash64(key + "/" + name), name}; };
+    const auto own = score(replica);
+    return std::ranges::count_if(replicas, [&](const String & other) { return score(other) > own; });
 }
 
 SharedMergeTreeReplicaSet::SharedMergeTreeReplicaSet(StorageSharedMergeTree & storage_)

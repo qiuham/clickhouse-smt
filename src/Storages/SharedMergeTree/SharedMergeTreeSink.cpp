@@ -1105,14 +1105,23 @@ size_t SharedMergeTreeSink::clearOldMemoIds(
             ops.push_back(StorageSharedMergeTree::makeCheckStatRequest(bucket.path, bucket.stat.version, bucket.stat.czxid));
             ops.push_back(zkutil::makeSetRequest(bucket.path, MEMO_BUCKET_CLOSED, bucket.stat.version));
             Coordination::Responses close_responses;
-            if (zookeeper->tryMulti(ops, close_responses) != Coordination::Error::ZOK)
-                continue;   /// Closed, removed or created again by someone else: the next round reads it again.
+            const auto close_code = zookeeper->tryMulti(ops, close_responses);
+            if (close_code != Coordination::Error::ZOK)
+            {
+                /// ZBADVERSION: the bucket changed (closed or re-created); ZNONODE: it was removed. Both are someone else's
+                /// work: the next round reads it again. Any other user error is not normal competition.
+                if (close_code != Coordination::Error::ZBADVERSION && close_code != Coordination::Error::ZNONODE)
+                    throw zkutil::KeeperException::fromPath(close_code, bucket.path);
+                continue;
+            }
             closed_version = dynamic_cast<const Coordination::SetResponse &>(*close_responses[1]).stat.version;
         }
         else if (bucket.data != MEMO_BUCKET_CLOSED)
             continue;
 
         /// 2. Remove the children in batches, each checking that the bucket is still the instance closed above.
+        /// tryGetChildren returns only ZOK or ZNONODE (it throws for anything else): a non-ZOK here is the bucket removed by
+        /// another cleaner meanwhile.
         Strings children;
         if (zookeeper->tryGetChildren(bucket.path, children) != Coordination::Error::ZOK)
             continue;
@@ -1124,14 +1133,19 @@ size_t SharedMergeTreeSink::clearOldMemoIds(
             for (size_t i = begin; i < std::min(children.size(), begin + zkutil::MULTI_BATCH_SIZE); ++i)
                 ops.push_back(zkutil::makeRemoveRequest(fs::path(bucket.path) / children[i], -1, try_remove));
             Coordination::Responses responses;
-            /// A hardware error throws: the round ends and the next one starts again from the list of buckets.
+            /// A hardware error (or an unexpected user error below) throws: the round ends and the next one starts again from
+            /// the list of buckets.
             const auto code = zookeeper->tryMulti(ops, responses);
             if (code == Coordination::Error::ZOK)
                 continue;
+            /// ZBADVERSION: the bucket is not the closed instance any more; ZNONODE: the bucket or a child was already removed
+            /// by another cleaner (without TryRemove a removed child fails the batch with ZNONODE). Both are left to the next
+            /// round. Any other user error is not normal competition.
+            if (code != Coordination::Error::ZBADVERSION && code != Coordination::Error::ZNONODE)
+                throw zkutil::KeeperException::fromPath(code, bucket.path);
             all_removed = false;
             if (!responses.empty() && zkutil::getFailedOpIndex(code, responses) == 0)
                 break;   /// Not the closed instance any more.
-            /// Without TryRemove a child removed by another cleaner fails the batch (ZNONODE): left to the next round.
         }
         if (!all_removed)
             continue;
@@ -1141,8 +1155,13 @@ size_t SharedMergeTreeSink::clearOldMemoIds(
         ops.push_back(StorageSharedMergeTree::makeCheckStatRequest(bucket.path, closed_version, bucket.stat.czxid));
         ops.push_back(zkutil::makeRemoveRequest(bucket.path, closed_version));
         Coordination::Responses responses;
-        if (zookeeper->tryMulti(ops, responses) == Coordination::Error::ZOK)
+        const auto code = zookeeper->tryMulti(ops, responses);
+        if (code == Coordination::Error::ZOK)
             ++removed;
+        /// ZBADVERSION / ZNONODE: the bucket changed or was removed by another cleaner (left as not removed). Anything else —
+        /// a child appearing in a closed bucket (ZNOTEMPTY), for example — is not normal competition.
+        else if (code != Coordination::Error::ZBADVERSION && code != Coordination::Error::ZNONODE)
+            throw zkutil::KeeperException::fromPath(code, bucket.path);
     }
     if (removed)
         LOG_DEBUG(log, "Removed {} old memo buckets", removed);

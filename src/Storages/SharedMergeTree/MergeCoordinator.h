@@ -98,6 +98,8 @@ private:
     void filter();
     /// Selects merges up to `merges_prepare_count`; returns how many were added.
     size_t selectMerges();
+    /// Selects merges up to `limit` (the shared slots this round gives to merges); returns how many were added.
+    size_t prepareMerges(size_t limit, size_t request_size, size_t active_count);
     /// Assigns prepared merges to workers (under the exclusive lock); returns how many.
     size_t distribute();
     void updateMetrics();
@@ -137,6 +139,8 @@ private:
     };
     std::optional<PendingFetch> pending_fetch;
     bool waiting_for_view = false;   /// Only the coordinator task.
+    /// When both merges and mutations wait, they take turns to choose first. Only the coordinator task.
+    bool mutations_first = false;
     UInt64 period_ms = 0;
 
     AggregatedMetrics::GlobalSum reported_running{CurrentMetrics::CoordinatedMergesCoordinatorRunningMerges};

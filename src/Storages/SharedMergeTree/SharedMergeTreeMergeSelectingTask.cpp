@@ -11,7 +11,6 @@
 #include <Core/BackgroundSchedulePool.h>
 #include <Common/FailPoint.h>
 #include <Common/ProfileEvents.h>
-#include <Common/SipHash.h>
 #include <Common/thread_local_rng.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
@@ -401,13 +400,8 @@ std::expected<MergeSelectorChoices, SelectMergeFailure> SharedMergeTreeMergeSele
         {
             const auto & first = range.front().info;
             const String window = first.getPartitionId() + "_" + std::to_string(first.min_block / window_size);
-            std::vector<std::pair<UInt64, String>> ranked;
-            for (const auto & replica : replicas)
-                ranked.emplace_back(sipHash64(window + "/" + replica), replica);
-            std::partial_sort(ranked.begin(), ranked.begin() + replicas_per_range, ranked.end(), std::greater<>());
-            for (size_t i = 0; i < replicas_per_range; ++i)
-                if (ranked[i].second == me)
-                    return true;
+            if (auto rank = SharedMergeTreeReplicaSet::getRendezvousRank(window, replicas, me); rank && *rank < replicas_per_range)
+                return true;
             return false;
         };
     }
@@ -495,7 +489,7 @@ FutureMergedMutatedPartPtr SharedMergeTreeMergeSelectingTask::makeMutationFuture
     return future_part;
 }
 
-std::vector<MergeAssignment> SharedMergeTreeMergeSelectingTask::selectMutations(size_t count)
+std::vector<MergeAssignment> SharedMergeTreeMergeSelectingTask::selectMutations(size_t count, const std::set<String> & busy)
 {
     std::vector<MergeAssignment> result;
     if (count == 0 || !storage.mutations.hasEntries())
@@ -505,25 +499,51 @@ std::vector<MergeAssignment> SharedMergeTreeMergeSelectingTask::selectMutations(
         return result;
     auto metadata_handle = storage.getInMemoryMetadataPtr(storage.getContext(), false);
     const Int32 local_metadata_version = metadata_handle->getMetadataVersion();
+    auto get_parts = [&]
+    {
+        return storage.getDataPartsVectorForInternalUsage({MergeTreeDataPartState::Active}, {MergeTreeData::DataPartKind::Regular});
+    };
+
+    /// In memory only: a part that needs a mutation now. The finished entries are kept for a while, so `hasEntries()` does not
+    /// mean there is something to do; it is decided by the parts, not by `is_done` (an old part attached again still needs the
+    /// finished mutations). Keeper is not read when nothing does. The expected version is looked up before the background
+    /// operation: the latter copies the virtual records, so it is skipped when there is nothing to do.
+    auto get_expected = [&](const MergeTreeData::DataPartPtr & part) -> std::optional<SharedMergeTreeMutations::Expected>
+    {
+        if (busy.contains(part->name) || part->getBytesOnDisk() > max_source_bytes)
+            return {};
+        auto expected = storage.mutations.getExpectedMutationVersion(part);
+        if (!expected)
+            return {};
+        /// Under an intention (merged or mutated already) or a drop range (being removed).
+        if (storage.partIsAssignedToBackgroundOperation(part))
+            return {};
+        /// The data part of ALTER k runs with the structure of version k exactly (ReplicatedMergeTreeAltersSequence).
+        if (expected->alter_version != -1 && expected->alter_version != local_metadata_version)
+            return {};
+        return expected;
+    };
+    /// The pre-filter only decides whether to read Keeper; the first part that needs a mutation stops it. Its batch of parts is
+    /// not kept until the Keeper requests below are done.
+    {
+        const auto parts = get_parts();
+        if (std::ranges::none_of(parts, [&](const auto & part) { return get_expected(part).has_value(); }))
+            return result;
+    }
+
     /// An in-flight Op::Update below a mutation must finish (and its patch be applied) before the mutation executes,
     /// otherwise the patch would be silently lost (design 5.9, agy M7).
     auto zookeeper = storage.getZooKeeper();
     std::optional<PartitionIdsHint> all_partitions_hint;
     auto committing = getCommittingBlocks(zookeeper, storage.zookeeper_path, all_partitions_hint, /*with_data=*/ true);
-    for (const auto & part : storage.getDataPartsVectorForInternalUsage({MergeTreeDataPartState::Active}, {MergeTreeData::DataPartKind::Regular}))
+    /// Decided again, after the committing blocks were read: the parts are fetched again, so what was committed meanwhile is
+    /// seen (the pre-filter above only decides whether to read Keeper).
+    for (const auto & part : get_parts())
     {
         if (result.size() >= count)
             break;
-        if (part->getBytesOnDisk() > max_source_bytes)
-            continue;
-        /// Under an intention (merged or mutated already) or a drop range (being removed).
-        if (storage.partIsAssignedToBackgroundOperation(part))
-            continue;
-        auto expected = storage.mutations.getExpectedMutationVersion(part);
+        auto expected = get_expected(part);
         if (!expected)
-            continue;
-        /// The data part of ALTER k runs with the structure of version k exactly (ReplicatedMergeTreeAltersSequence).
-        if (expected->alter_version != -1 && expected->alter_version != local_metadata_version)
             continue;
         /// No in-flight Op::Update below the mutation version in this partition (agy M7).
         if (auto cit = committing.find(part->info.getPartitionId()); cit != committing.end())

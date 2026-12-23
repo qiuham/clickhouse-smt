@@ -181,6 +181,7 @@ void MergeCoordinator::runElection()
                         last_fetch.reset();
                         pending_fetch.reset();
                         period_ms = 0;
+                        mutations_first = false;
                     }
                     term = election_node_czxid;
                     LOG_INFO(log, "This replica is the merge coordinator now (term {})", election_node_czxid);
@@ -520,46 +521,77 @@ size_t MergeCoordinator::selectMerges()
     if ((*settings)[MergeTreeSetting::merge_selector_algorithm] == MergeSelectorAlgorithm::TRIVIAL)
         request_size = 1;
 
-    /// Step 11 D3: the merge and the mutation preparation quotas are separate. A reserved mutation share of the target
-    /// (at least one slot, a fifth of the target otherwise) keeps high merge pressure from starving mutations, and mutations
-    /// cannot take more than their share so a flood of mutations does not starve ordinary merges.
-    const size_t mutation_quota = target > 1 ? std::max<size_t>(1, target / 5) : 1;
-    const size_t merge_quota = target > 1 ? target - mutation_quota : target;
-    auto count_prepared = [&]
+    /// Merges and mutations share `merges_prepare_count` (the official setting is one number). Either may take all of it. If both
+    /// wait, they take turns to choose first, and the first one takes at most half of the free slots [推断].
+    std::set<String> busy;
+    size_t have = 0;
     {
-        size_t merges = 0;
-        size_t mutations = 0;
-        for (const auto & entry : prepared)
+        auto lock = lockForShare();
+        have = prepared.size() + assigned.size();
+        busy = busySources();
+    }
+    if (have >= target)
+        return 0;
+    const size_t slots = target - have;
+    const size_t half = slots - slots / 2;
+
+    auto mutations = storage.merge_selecting_task.selectMutations(slots, busy);
+    const bool mutations_choose = !mutations.empty() && mutations_first;
+
+    size_t added_mutations = 0;
+    auto next_mutation = mutations.begin();
+    auto add_mutations = [&](size_t limit)
+    {
+        if (limit == 0 || next_mutation == mutations.end())
+            return;
+        auto lock = lockExclusively();
+        auto busy_now = busySources();
+        for (; next_mutation != mutations.end() && limit > 0; ++next_mutation)
         {
-            if (entry.merge.isMutation())
-                ++mutations;
-            else
-                ++merges;
+            if (assigned.contains(next_mutation->result_name)
+                || std::ranges::any_of(next_mutation->sources, [&](const String & name) { return busy_now.contains(name); }))
+                continue;
+            busy_now.insert(next_mutation->sources.begin(), next_mutation->sources.end());
+            prepared.push_back({std::move(*next_mutation)});
+            ++added_mutations;
+            --limit;
         }
-        for (const auto & [_, entry] : assigned)
-        {
-            if (entry.merge.isMutation())
-                ++mutations;
-            else
-                ++merges;
-        }
-        return std::pair<size_t, size_t>{merges, mutations};
     };
 
+    if (mutations_choose)
+        add_mutations(half);
+
+    /// What the merges may take now: everything the mutations do not need, and at least half if it is their turn.
+    const size_t merge_limit = mutations_choose
+        ? slots - added_mutations
+        : std::max(half, slots - std::min(slots, mutations.size()));
+    const size_t added_merges = prepareMerges(merge_limit, request_size, active_count);
+
+    chassert(added_mutations + added_merges <= slots);
+    add_mutations(slots - added_mutations - added_merges);
+
+    const size_t added = added_merges + added_mutations;
+    if (added && !mutations.empty())
+        mutations_first = !mutations_first;
+    if (added)
+        LOG_DEBUG(log, "Prepared {} merges and {} mutations ({} of {} slots were free)", added_merges, added_mutations, slots, target);
+    return added;
+}
+
+size_t MergeCoordinator::prepareMerges(size_t limit, size_t request_size, size_t active_count)
+{
+    if (limit == 0)
+        return 0;
+
     size_t added = 0;
-    for (size_t round = 0; round < target; ++round)
+    for (size_t round = 0; round < limit; ++round)
     {
         std::set<String> busy;
-        size_t have = 0;
-        size_t have_merges = 0;
-        size_t have_mutations = 0;
         {
             auto lock = lockForShare();
-            std::tie(have_merges, have_mutations) = count_prepared();
-            have = have_merges + have_mutations;
             busy = busySources();
         }
-        if (have >= target || have_merges >= merge_quota)
+        if (added >= limit)
             break;
 
         /// Ranges with a source that is prepared or assigned already are not offered again; those of intentions are refused
@@ -586,7 +618,7 @@ size_t MergeCoordinator::selectMerges()
         const UInt64 max_source_bytes = CompactionStatistics::getMaxSourcePartsBytesForMerge(
             storage, total_slots, std::min(total_load, total_slots));
         auto choices = storage.merge_selecting_task.selectForCoordinator(
-            std::min({request_size, target - have, merge_quota - have_merges}), std::move(range_filter), max_source_bytes);
+            std::min(request_size, limit - added), std::move(range_filter), max_source_bytes);
         if (!choices || choices->empty())
             break;
 
@@ -595,6 +627,8 @@ size_t MergeCoordinator::selectMerges()
         auto busy_now = busySources();
         for (const auto & choice : *choices)
         {
+            if (added + added_now >= limit)
+                break;
             auto future_part = constructFuturePart(storage, choice, {MergeTreeDataPartState::Active});
             if (!future_part || assigned.contains(future_part->name))
                 continue;
@@ -617,34 +651,6 @@ size_t MergeCoordinator::selectMerges()
         if (added_now == 0)
             break;
     }
-
-    /// The part mutations, with the same selection as way A (design 5.7: the coordinator assigns them too), bounded by the
-    /// reserved mutation quota (step 11 D3).
-    size_t have = 0;
-    size_t have_merges = 0;
-    size_t have_mutations = 0;
-    {
-        auto lock = lockForShare();
-        std::tie(have_merges, have_mutations) = count_prepared();
-        have = have_merges + have_mutations;
-    }
-    if (have < target && have_mutations < mutation_quota)
-    {
-        auto mutations = storage.merge_selecting_task.selectMutations(std::min(target - have, mutation_quota - have_mutations));
-        auto lock = lockExclusively();
-        auto busy_now = busySources();
-        for (auto & mutation : mutations)
-        {
-            if (assigned.contains(mutation.result_name)
-                || std::ranges::any_of(mutation.sources, [&](const String & name) { return busy_now.contains(name); }))
-                continue;
-            busy_now.insert(mutation.sources.begin(), mutation.sources.end());
-            prepared.push_back({std::move(mutation)});
-            ++added;
-        }
-    }
-    if (added)
-        LOG_DEBUG(log, "Prepared {} merges and mutations", added);
     return added;
 }
 

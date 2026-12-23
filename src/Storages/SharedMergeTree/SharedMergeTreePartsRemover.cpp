@@ -12,7 +12,6 @@
 #include <Common/CurrentMetrics.h>
 #include <Common/ElapsedTimeProfileEventIncrement.h>
 #include <Common/ProfileEvents.h>
-#include <Common/SipHash.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
@@ -218,14 +217,8 @@ SharedMergeTreeServerThread::PartJobs SharedMergeTreePartsRemover::collect(Kind 
         /// every replica), over the active replicas read now.
         const size_t max_replicas = (*storage.getSettings())[MergeTreeSetting::shared_merge_tree_max_replicas_for_parts_deletion];
         Strings active = storage.getActiveReplicas(zookeeper);
-        std::vector<std::pair<UInt64, String>> ranked;
-        for (const auto & replica : active)
-            ranked.emplace_back(sipHash64(storage.zookeeper_path + "/" + replica), replica);
-        std::sort(ranked.begin(), ranked.end(), std::greater<>());
-        bool participates = false;
-        for (size_t i = 0; i < std::min(max_replicas, ranked.size()); ++i)
-            participates |= ranked[i].second == storage.replica_name;
-        if (!participates)
+        const auto rank = SharedMergeTreeReplicaSet::getRendezvousRank(storage.zookeeper_path, active, storage.replica_name);
+        if (!rank || *rank >= max_replicas)
         {
             storage.condemned_leftovers.clear();
             storage.reported_condemned_parts.set(0);

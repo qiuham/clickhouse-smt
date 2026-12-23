@@ -7,11 +7,13 @@
 #include <Storages/MergeTree/MergeTreePartInfo.h>
 #include <Interpreters/Context.h>
 #include <Core/BackgroundSchedulePool.h>
+#include <Core/Names.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
 #include <IO/ReadHelpers.h>
 #include <algorithm>
+#include <limits>
 #include <set>
 
 
@@ -24,6 +26,8 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsUInt64 reduce_blocking_parts_sleep_ms;
     extern const MergeTreeSettingsBool shared_merge_tree_enable_automatic_empty_partitions_cleanup;
     extern const MergeTreeSettingsSeconds shared_merge_tree_empty_partition_lifetime;
+    extern const MergeTreeSettingsUInt64 replicated_deduplication_window;
+    extern const MergeTreeSettingsUInt64 replicated_deduplication_window_seconds;
 }
 
 ReduceBlockingPartsTask::ReduceBlockingPartsTask(StorageSharedMergeTree & storage_)
@@ -406,12 +410,6 @@ bool ReduceBlockingPartsTask::clearDeduplicationHashes(
         throw zkutil::KeeperException::fromPath(code, hashes_path);
     std::ranges::sort(hashes);
 
-    struct Removal
-    {
-        String path;
-        int32_t version = 0;
-        int64_t czxid = 0;
-    };
     bool complete = true;
 
     for (const auto & range : ranges)
@@ -421,7 +419,7 @@ bool ReduceBlockingPartsTask::clearDeduplicationHashes(
         /// The hashes of `paths` that are ended by the range.
         auto find_removals = [&](const Strings & paths)
         {
-            std::vector<Removal> removals;
+            std::vector<HashRemoval> removals;
             const auto nodes = tryGetInBatches(zookeeper, paths);
             for (size_t i = 0; i < paths.size(); ++i)
             {
@@ -457,32 +455,122 @@ bool ReduceBlockingPartsTask::clearDeduplicationHashes(
                 paths.push_back(hashes_path / *it);
 
         const auto all_removals = find_removals(paths);
-        for (size_t begin = 0; begin < all_removals.size(); begin += HASHES_BATCH)
-        {
-            std::vector<Removal> batch(
-                all_removals.begin() + begin, all_removals.begin() + std::min(all_removals.size(), begin + HASHES_BATCH));
-            for (size_t round = 0; !batch.empty(); ++round)
-            {
-                Coordination::Requests ops;
-                Strings batch_paths;
-                for (const auto & removal : batch)
-                {
-                    ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(removal.path, removal.version, removal.czxid));
-                    ops.emplace_back(zkutil::makeRemoveRequest(removal.path, removal.version));
-                    batch_paths.push_back(removal.path);
-                }
-                Coordination::Responses responses;
-                const auto code = zookeeper->tryMulti(ops, responses);
-                if (code == Coordination::Error::ZOK)
-                    break;
-                if (!Coordination::isUserError(code) || round >= 100)
-                    throw zkutil::KeeperException::fromPath(code, hashes_path);
-                /// One of them changed and the batch was rolled back: read it again (never "already handled" by guess).
-                batch = find_removals(batch_paths);
-            }
-        }
+        removeDeduplicationHashes(zookeeper, all_removals, [&](const Strings & paths_) { return find_removals(paths_); });
     }
     return complete;
+}
+
+void ReduceBlockingPartsTask::removeDeduplicationHashes(
+    const zkutil::ZooKeeperPtr & zookeeper, const std::vector<HashRemoval> & removals,
+    const std::function<std::vector<HashRemoval>(const std::vector<String> & paths)> & read_again)
+{
+    for (size_t begin = 0; begin < removals.size(); begin += HASHES_BATCH)
+    {
+        std::vector<HashRemoval> batch(
+            removals.begin() + begin, removals.begin() + std::min(removals.size(), begin + HASHES_BATCH));
+        for (size_t round = 0; !batch.empty(); ++round)
+        {
+            Coordination::Requests ops;
+            Strings batch_paths;
+            for (const auto & removal : batch)
+            {
+                ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(removal.path, removal.version, removal.czxid));
+                ops.emplace_back(zkutil::makeRemoveRequest(removal.path, removal.version));
+                batch_paths.push_back(removal.path);
+            }
+            Coordination::Responses responses;
+            const auto code = zookeeper->tryMulti(ops, responses);
+            if (code == Coordination::Error::ZOK)
+                break;
+            if (!Coordination::isUserError(code) || round >= 100)
+                throw zkutil::KeeperException::fromPath(code, batch.front().path);
+            /// One of them changed and the batch was rolled back: read it again (never "already handled" by guess).
+            batch = read_again(batch_paths);
+        }
+    }
+}
+
+size_t ReduceBlockingPartsTask::clearOldDeduplicationHashes(
+    const zkutil::ZooKeeperPtr & zookeeper, const StorageSharedMergeTree & storage, DeduplicationHashesCache & cache)
+{
+    const auto settings = storage.getSettings();
+    const LoggerPtr log = getLogger(storage.getStorageID().getFullTableName() + " (ReduceBlockingPartsTask)");
+    const fs::path hashes_path = fs::path(storage.zookeeper_path) / "deduplication_hashes";
+    Strings names;
+    const auto list_code = zookeeper->tryGetChildren(hashes_path, names);
+    if (list_code == Coordination::Error::ZNONODE)
+        return 0;   /// No hashes yet: nothing to remove.
+    if (list_code != Coordination::Error::ZOK)
+        throw zkutil::KeeperException::fromPath(list_code, hashes_path);
+    const NameSet listed(names.begin(), names.end());
+    std::erase_if(cache, [&](const auto & entry) { return !listed.contains(entry.first); });
+
+    /// Reads the nodes into the cache; what is gone leaves it.
+    auto refresh = [&](const Strings & paths)
+    {
+        const auto stats = existsInBatches(zookeeper, paths);
+        for (size_t i = 0; i < paths.size(); ++i)
+        {
+            const String name = fs::path(paths[i]).filename();
+            if (stats[i].error == Coordination::Error::ZOK)
+                cache[name] = {stats[i].stat.ctime, stats[i].stat.czxid, stats[i].stat.version};
+            else if (stats[i].error == Coordination::Error::ZNONODE)
+                cache.erase(name);
+            else
+                throw zkutil::KeeperException::fromPath(stats[i].error, paths[i]);
+        }
+    };
+    Strings unknown;
+    for (const auto & name : names)
+        if (!cache.contains(name))
+            unknown.push_back(hashes_path / name);
+    refresh(unknown);
+    if (cache.empty())
+        return 0;
+
+    /// The newest first. The newest ctime is "now".
+    std::vector<std::pair<String, HashInstance>> hashes(cache.begin(), cache.end());
+    std::ranges::sort(hashes, std::greater<>(), [](const auto & hash) { return std::pair(hash.second.ctime, hash.second.czxid); });
+    /// Saturating multiply: the window is a plain number, so 1000 * it may overflow.
+    const UInt64 window_seconds = (*settings)[MergeTreeSetting::replicated_deduplication_window_seconds];
+    const UInt64 window_milliseconds = window_seconds > static_cast<UInt64>(std::numeric_limits<Int64>::max()) / 1000
+        ? static_cast<UInt64>(std::numeric_limits<Int64>::max())
+        : window_seconds * 1000;
+    /// The ctime of a node can be negative for the earliest nodes; the guarded difference cannot overflow.
+    const Int64 newest_ctime = hashes.front().second.ctime;
+    const Int64 threshold = newest_ctime > static_cast<Int64>(window_milliseconds)
+        ? newest_ctime - static_cast<Int64>(window_milliseconds)
+        : 0;
+    const size_t window = (*settings)[MergeTreeSetting::replicated_deduplication_window];
+
+    std::vector<HashRemoval> removals;
+    for (size_t i = 0; i < hashes.size(); ++i)
+        if (i >= window || hashes[i].second.ctime < threshold)
+            removals.push_back({hashes_path / hashes[i].first, hashes[i].second.version, hashes[i].second.czxid});
+
+    std::map<String, int64_t> judged;   /// Path -> the instance that is expired.
+    for (const auto & removal : removals)
+        judged.emplace(removal.path, removal.czxid);
+    removeDeduplicationHashes(zookeeper, removals, [&](const Strings & paths)
+    {
+        refresh(paths);
+        std::vector<HashRemoval> same;
+        for (const auto & path : paths)
+        {
+            if (auto it = cache.find(fs::path(path).filename()); it != cache.end())
+            {
+                if (it->second.czxid == judged.at(path))
+                    same.push_back({path, it->second.version, it->second.czxid});
+                else
+                    /// The node was removed and re-created under the same name while this round judged the old instance: the
+                    /// new one is newer and is left for the next round.
+                    LOG_DEBUG(log, "Deduplication hash {} (table {}) was re-created while judged as an old instance (czxid {} -> {}): kept for the next round",
+                        path, storage.zookeeper_path, judged.at(path), it->second.czxid);
+            }
+        }
+        return same;
+    });
+    return removals.size();
 }
 
 bool ReduceBlockingPartsTask::reduceRange(

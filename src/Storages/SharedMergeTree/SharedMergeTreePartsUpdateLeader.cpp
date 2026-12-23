@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <limits>
 #include <random>
 
 namespace fs = std::filesystem;
@@ -278,8 +279,9 @@ std::vector<SharedMergeTreePartsUpdateLeader::Candidate> SharedMergeTreePartsUpd
     const Strings & zones, const std::map<String, std::vector<Candidate>, std::less<>> & by_zone) const
 {
     const auto settings = storage.getSettings();
-    const size_t per_az = std::max<UInt64>(1, (*settings)[MergeTreeSetting::shared_merge_tree_max_parts_update_leaders_per_az]);
-    const size_t total = std::max<UInt64>(1, (*settings)[MergeTreeSetting::shared_merge_tree_max_parts_update_leaders_in_total]);
+    /// 0 is 0: no leaders are selected when either maximum is 0.
+    const size_t per_az = (*settings)[MergeTreeSetting::shared_merge_tree_max_parts_update_leaders_per_az];
+    const size_t total = (*settings)[MergeTreeSetting::shared_merge_tree_max_parts_update_leaders_in_total];
     std::vector<Candidate> selected;
     for (size_t rank = 0; rank < per_az && selected.size() < total; ++rank)
     {
@@ -296,8 +298,18 @@ std::vector<SharedMergeTreePartsUpdateLeader::Candidate> SharedMergeTreePartsUpd
     return selected;
 }
 
+bool SharedMergeTreePartsUpdateLeader::leadersAllowed() const
+{
+    const auto settings = storage.getSettings();
+    return (*settings)[MergeTreeSetting::shared_merge_tree_max_parts_update_leaders_per_az] != 0
+        && (*settings)[MergeTreeSetting::shared_merge_tree_max_parts_update_leaders_in_total] != 0;
+}
+
 std::optional<SharedMergeTreePartsUpdateLeader::LeaderInfo> SharedMergeTreePartsUpdateLeader::findLeader(const zkutil::ZooKeeperPtr & zookeeper) const
 {
+    /// Before any read: with the limit 0 there is no leader and every replica reads Keeper itself.
+    if (!leadersAllowed())
+        return {};
     const fs::path root = fs::path(storage.zookeeper_path) / "parts_update_leaders";
     Strings zones;
     auto code = zookeeper->tryGetChildren(root, zones);
@@ -449,18 +461,34 @@ void SharedMergeTreePartsUpdateLeader::run()
         if (expired)
             resetState(/*release_node=*/ false);
     }
-    const UInt64 base = (*settings)[MergeTreeSetting::shared_merge_tree_leader_update_period_seconds];
-    const UInt64 add = (*settings)[MergeTreeSetting::shared_merge_tree_leader_update_period_random_add_seconds];
-    const UInt64 random_add = add ? std::uniform_int_distribution<UInt64>(0, add - 1)(thread_local_rng) : 0;
-    scheduleNext((base + random_add) * 1000);
+    /// The recheck period plus a jitter in [0, random_add] seconds, both inclusive (MergeTreeSettings.cpp:1577-1581), in
+    /// milliseconds; at least 200 ms, so that a period and a jitter of 0 are not a busy loop [推断: the minimum of
+    /// shared_merge_tree_replica_set_max_lifetime_seconds]. Saturating arithmetic: the settings are plain numbers, so the
+    /// * 1000 and the + jitter may overflow.
+    const UInt64 period_seconds = (*settings)[MergeTreeSetting::shared_merge_tree_leader_update_period_seconds];
+    UInt64 delay_ms = period_seconds > std::numeric_limits<UInt64>::max() / 1000
+        ? std::numeric_limits<UInt64>::max()
+        : period_seconds * 1000;
+    if (UInt64 random_add = (*settings)[MergeTreeSetting::shared_merge_tree_leader_update_period_random_add_seconds])
+    {
+        const UInt64 jitter_max_ms = random_add > std::numeric_limits<UInt64>::max() / 1000
+            ? std::numeric_limits<UInt64>::max()
+            : random_add * 1000;
+        const UInt64 jitter_ms = std::uniform_int_distribution<UInt64>(0, jitter_max_ms)(thread_local_rng);
+        delay_ms = jitter_ms > std::numeric_limits<UInt64>::max() - delay_ms
+            ? std::numeric_limits<UInt64>::max()
+            : delay_ms + jitter_ms;
+    }
+    scheduleNext(std::max<UInt64>(delay_ms, 200));
 }
 
 bool SharedMergeTreePartsUpdateLeader::update()
 {
     auto zookeeper = storage.getZooKeeper();
     const auto settings = storage.getSettings();
-    const size_t per_az = std::max<UInt64>(1, (*settings)[MergeTreeSetting::shared_merge_tree_max_parts_update_leaders_per_az]);
-    const size_t total = std::max<UInt64>(1, (*settings)[MergeTreeSetting::shared_merge_tree_max_parts_update_leaders_in_total]);
+    /// 0 is 0: the full flow still runs (it removes our own old node), but no leader is created.
+    const size_t per_az = (*settings)[MergeTreeSetting::shared_merge_tree_max_parts_update_leaders_per_az];
+    const size_t total = (*settings)[MergeTreeSetting::shared_merge_tree_max_parts_update_leaders_in_total];
 
     const fs::path root = fs::path(storage.zookeeper_path) / "parts_update_leaders";
     const fs::path az_path = root / availability_zone;

@@ -7,6 +7,7 @@
 #include <Storages/MergeTree/MergeTreePartInfo.h>
 
 #include <chrono>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -27,6 +28,23 @@ struct KeeperDropRange
     int64_t czxid = 0;
 
     bool endsHash(const MergeTreePartInfo & part, int64_t hash_czxid) const { return hash_czxid < czxid && info.contains(part); }
+};
+
+/// A deduplication hash node, as cached by the old-hash cleanup (the instance it was judged by).
+struct HashInstance
+{
+    int64_t ctime = 0;
+    int64_t czxid = 0;
+    int32_t version = 0;
+};
+using DeduplicationHashesCache = std::map<String, HashInstance>;
+
+/// A deduplication hash to remove, by the exact instance it was judged by (version and czxid).
+struct HashRemoval
+{
+    String path;
+    int32_t version = 0;
+    int64_t czxid = 0;
 };
 
 /** Reduces the blocking parts (drop ranges) of a SharedMergeTree table (design 5.6): the background task that removes the
@@ -74,6 +92,19 @@ public:
     /// would be a duplicate for ever.
     [[nodiscard]] static bool clearDeduplicationHashes(
         const zkutil::ZooKeeperPtr & zookeeper, const StorageSharedMergeTree & storage, const std::vector<KeeperDropRange> & ranges);
+
+    /// Removes exactly these instances of the deduplication hashes, in batches. `read_again` gives those of the paths that are
+    /// still to be removed after a conflict: only the same instance (the same czxid) is retried, a newer one is left to the next
+    /// round (it was not the one judged expired).
+    static void removeDeduplicationHashes(
+        const zkutil::ZooKeeperPtr & zookeeper, const std::vector<HashRemoval> & removals,
+        const std::function<std::vector<HashRemoval>(const std::vector<String> & paths)> & read_again);
+
+    /// Removes the hashes outside the deduplication window, by the rules of ReplicatedMergeTreeCleanupThread::clearOldBlocks.
+    /// That one removes by the version only, with a cached ctime: here DROP PARTITION removes hashes too, and the same hash
+    /// inserted again (version 0 as well) would be removed as the old one. Returns the number of the expired.
+    static size_t clearOldDeduplicationHashes(
+        const zkutil::ZooKeeperPtr & zookeeper, const StorageSharedMergeTree & storage, DeduplicationHashesCache & cache);
 
 private:
     void run();

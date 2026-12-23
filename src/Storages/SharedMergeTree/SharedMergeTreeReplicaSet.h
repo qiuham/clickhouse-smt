@@ -92,6 +92,11 @@ public:
     /// Forget the cached snapshot (a new session: the watches of the old one are gone).
     void invalidate();
 
+    /// The place of `replica` in the rendezvous hash order of `key` over `replicas`: 0 is the first (the largest hash, then the
+    /// largest name). Nothing if `replica` is not one of `replicas`. One implementation for the division of the batches
+    /// (OutdatedPartsQuorumThread), the part removal (SharedMergeTreePartsRemover) and the table-wide cleanup.
+    static std::optional<size_t> getRendezvousRank(const String & key, const Strings & replicas, const String & replica);
+
 private:
     void run();
     void scheduleNext();

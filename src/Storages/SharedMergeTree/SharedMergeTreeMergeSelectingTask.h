@@ -7,6 +7,7 @@
 #include <Common/Logger.h>
 
 #include <expected>
+#include <set>
 
 
 namespace DB
@@ -53,7 +54,9 @@ public:
     /// The part mutations to do now (design 5.7), the same selection for way A and way B: up to `count` local active parts
     /// that are not under an intention or a drop range, with the expected mutation version of SharedMergeTreeMutations, whose
     /// ALTER part (if any) is at the structure version of this replica (ReplicatedMergeTreeAltersSequence).
-    std::vector<MergeAssignment> selectMutations(size_t count);
+    /// `busy`: the parts that are taken already but have no intention yet (prepared or assigned by the coordinator), skipped
+    /// so a repeated call does not select the same parts again.
+    std::vector<MergeAssignment> selectMutations(size_t count, const std::set<String> & busy = {});
 
 private:
     void run();

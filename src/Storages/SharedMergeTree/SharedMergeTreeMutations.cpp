@@ -1169,8 +1169,13 @@ void SharedMergeTreeMutations::truncate(const zkutil::ZooKeeperPtr & zookeeper)
     auto code = zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
     if (code == Coordination::Error::ZOK)
         LOG_INFO(log, "Removed {} finished mutations", remove_count);
-    else
+    /// ZBADVERSION / ZNONODE: an entry, the partition version or the history changed or was removed meanwhile (a normal race).
+    /// Any other user error is not normal competition: tryMulti returns only ZOK or a user error, so this throw is the
+    /// unexpected-user-error path.
+    else if (code == Coordination::Error::ZBADVERSION || code == Coordination::Error::ZNONODE)
         LOG_DEBUG(log, "Cannot remove finished mutations now ({}): a later round", code);
+    else
+        throw zkutil::KeeperException::fromPath(code, mutationsPath(storage));
 }
 
 SharedMergeTreeStartupResult SharedMergeTreeMutations::restoreMetadataVersionAfterRestart(

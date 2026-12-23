@@ -15,7 +15,6 @@
 #include <IO/WriteHelpers.h>
 #include <Common/CurrentMetrics.h>
 #include <Common/ProfileEvents.h>
-#include <Common/SipHash.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
@@ -151,6 +150,7 @@ void OutdatedPartsQuorumThread::stop()
     /// After deactivate(): the task does not run now.
     storage.reported_outdated_parts.set(0);
     cached_stats_for_deduplication_hashes.clear();
+    cleanup_failures.clear();
 }
 
 void OutdatedPartsQuorumThread::trigger()
@@ -164,10 +164,12 @@ void OutdatedPartsQuorumThread::run()
     try
     {
         runImpl();
+        noteCleanup("round", true);
     }
     catch (...)
     {
         tryLogCurrentException(log, "Failed to confirm outdated parts");
+        noteCleanup("round", false);
     }
     /// The period of the cleanup thread of ReplicatedMergeTree ([推断]: no setting of its own is known).
     const auto settings = storage.getSettings();
@@ -232,25 +234,31 @@ std::optional<std::map<String, String>> OutdatedPartsQuorumThread::readReplicas(
     return result;
 }
 
-bool OutdatedPartsQuorumThread::isInGroup(const String & batch_name, const Strings & active_replicas) const
+void OutdatedPartsQuorumThread::noteCleanup(const String & work, bool ok, const String & detail)
 {
-    /// The group of the batch: rendezvous hash of the batch name and the replica name ([推断] of the key).
-    const size_t group_size = std::max<UInt64>(1, (*storage.getSettings())[MergeTreeSetting::shared_merge_tree_outdated_parts_group_size]);
-    std::vector<std::pair<UInt64, String>> ranked;
-    ranked.reserve(active_replicas.size());
-    for (const auto & replica : active_replicas)
-        ranked.emplace_back(sipHash64(batch_name + "/" + replica), replica);
-    std::sort(ranked.begin(), ranked.end(), std::greater<>());
-    for (size_t i = 0; i < std::min(group_size, ranked.size()); ++i)
-        if (ranked[i].second == storage.replica_name)
-            return true;
-    return false;
+    if (ok)
+    {
+        if (auto it = cleanup_failures.find(work); it != cleanup_failures.end() && it->second.rounds)
+        {
+            LOG_INFO(log, "Table cleanup '{}' recovered after {} failed rounds", work, it->second.rounds);
+            cleanup_failures.erase(it);
+        }
+        return;
+    }
+    auto & failure = cleanup_failures[work];
+    if (failure.rounds == 0)
+        failure.since = time(nullptr);
+    ++failure.rounds;
+    if (detail.empty())
+        LOG_ERROR(log, "Table cleanup '{}' failed {} rounds in a row, since {}", work, failure.rounds, failure.since);
+    else
+        LOG_ERROR(log, "Table cleanup '{}' failed {} rounds in a row, since {} ({})", work, failure.rounds, failure.since, detail);
 }
 
-void OutdatedPartsQuorumThread::cleanupUnusedPatches(const zkutil::ZooKeeperPtr & zookeeper)
+size_t OutdatedPartsQuorumThread::cleanupUnusedPatches(const zkutil::ZooKeeperPtr & zookeeper, String & missing_example)
 {
     if (!(*storage.getSettings())[MergeTreeSetting::remove_unused_patch_parts])
-        return;
+        return 0;
     const fs::path table_path = storage.zookeeper_path;
     const auto referenced = storage.patchesReferencedByActiveMerges();
     for (const auto & patch : storage.getPatchPartsVectorForInternalUsage())
@@ -327,44 +335,86 @@ void OutdatedPartsQuorumThread::cleanupUnusedPatches(const zkutil::ZooKeeperPtr 
         code = zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
         if (code == Coordination::Error::ZOK)
             LOG_INFO(log, "Removed the unused patch part {} of partition {}", patch->name, orig);
-        else
+        /// ZBADVERSION / ZNONODE: the patch record changed or was removed meanwhile (a normal race). Any other user error
+        /// (ZNOTEMPTY, ZNODEEXISTS, ...) is not normal competition: tryMulti returns only ZOK or a user error, so this throw
+        /// is the unexpected-user-error path.
+        else if (code == Coordination::Error::ZBADVERSION || code == Coordination::Error::ZNONODE)
             LOG_DEBUG(log, "The unused patch part {} is not removed now: {}", patch->name, code);
+        else
+            throw zkutil::KeeperException::fromPath(code, partition_path / patch->name);
     }
+
+    /// The patches this replica has not loaded cannot be cleaned by it (the loop above iterates the local patches only). Count
+    /// the patch parts of the virtual parts that are not local, so a cleaner that cannot load them is visible: a hint, not a
+    /// promise to cover every patch of a stopped virtual-parts update.
+    size_t missing = 0;
+    for (const auto & [_, partition] : storage.parts_updater.getVirtualParts())
+    {
+        for (const auto & [name, _] : partition.records)
+        {
+            if (MergeMutateIntention::isIntention(name))
+                continue;
+            auto info = MergeTreePartInfo::tryParsePartName(name, storage.format_version);
+            if (!info || !info->isPatch() || info->isFakeDropRangePart())
+                continue;
+            /// Covered by a drop range it is being reduced, not "not loaded" here: counting it would overstate the backlog.
+            if (storage.partCoveredByDropRange(*info))
+                continue;
+            if (!storage.getPartIfExists(name, {MergeTreeDataPartState::Active}))
+            {
+                if (missing == 0)
+                    missing_example = name;
+                ++missing;
+            }
+        }
+    }
+    return missing;
 }
 
 void OutdatedPartsQuorumThread::runImpl()
 {
+    /// Read-only or not loaded once: nothing of an earlier responsibility is kept (the metric and the hash cache).
     if (storage.is_readonly || !storage.parts_loaded_once)
+    {
+        storage.reported_outdated_parts.set(0);
+        cached_stats_for_deduplication_hashes.clear();
+        cleanup_failures.clear();
         return;
+    }
 
     auto zookeeper = storage.getZooKeeper();
     const fs::path table_path = storage.zookeeper_path;
     const auto settings = storage.getSettings();
 
-    /// The table-wide work (the truncation of the mutations, the unused patches, the old hashes and memo ids) belongs to the
-    /// parts update leaders, as RMT gives it to its leader ("a loose condition": several cleaners at a time are safe).
-    const bool is_leader = storage.parts_update_leader.isLeader();
-
     /// The cached set says which batches are for this replica and since when the others are inactive. It is only a division of
     /// the work: the decision below reads the replicas from Keeper.
     auto cached_replicas = storage.replica_set.get(zookeeper);
     updateInactiveReplicas(*cached_replicas, zookeeper->getSessionTimeoutMS());
+    const Strings active_replicas = cached_replicas->getActive();
 
-    Strings batch_names = zookeeper->getChildren(table_path / "outdated_parts");
-    std::sort(batch_names.begin(), batch_names.end());
-
-    /// Off: the outdated records are not advanced (design 6.2 item 6, [推断]).
-    std::set<String> own_batches;
-    if ((*settings)[MergeTreeSetting::shared_merge_tree_enable_outdated_parts_check])
+    /// The table-wide work (the truncation of the mutations, the unused patches, the old hashes and memo ids) belongs to one
+    /// replica: the first by the rendezvous hash of the table over the active replicas, as the batches are divided. When it is
+    /// gone, the next one takes over. Two of them for a moment (different cached sets) are safe: every removal checks what it
+    /// removes.
+    const auto cleaner_rank = SharedMergeTreeReplicaSet::getRendezvousRank(storage.zookeeper_path, active_replicas, storage.replica_name);
+    const bool is_table_cleaner = cleaner_rank && *cleaner_rank == 0;
+    if (!is_table_cleaner)
     {
-        const Strings active_replicas = cached_replicas->getActive();
-        for (const auto & name : batch_names)
-            if (isInGroup(name, active_replicas))
-                own_batches.insert(name);
+        /// The table-wide cleanups belong to the cleaner: their failure counters reset when the role is lost.
+        cleanup_failures.erase("mutations");
+        cleanup_failures.erase("patches");
+        cleanup_failures.erase("hashes");
+        cleanup_failures.erase("memo ids");
     }
-    /// A leader reads every batch, for the metric of the table; the others only their own.
-    if (!is_leader)
-        std::erase_if(batch_names, [&](const String & name) { return !own_batches.contains(name); });
+
+    /// The batches of this replica -> whether it is the first of its group: the first one counts the parts for the metric. The
+    /// confirmation is off when the setting is off, but the metric is still reported (the backlog is what one wants to see then).
+    const bool check_enabled = (*settings)[MergeTreeSetting::shared_merge_tree_enable_outdated_parts_check];
+    const size_t group_size = std::max<UInt64>(1, (*settings)[MergeTreeSetting::shared_merge_tree_outdated_parts_group_size]);
+    std::map<String, bool> own_batches;
+    for (const auto & name : zookeeper->getChildren(table_path / "outdated_parts"))
+        if (auto rank = SharedMergeTreeReplicaSet::getRendezvousRank(name, active_replicas, storage.replica_name); rank && *rank < group_size)
+            own_batches.emplace(name, *rank == 0);
 
     struct Batch
     {
@@ -375,9 +425,15 @@ void OutdatedPartsQuorumThread::runImpl()
     std::vector<Batch> batches;
     size_t parts_in_keeper = 0;
     {
+        Strings names;
         Strings paths;
-        for (const auto & name : batch_names)
+        std::vector<bool> counts;
+        for (const auto & [name, counts_first] : own_batches)
+        {
+            names.push_back(name);
             paths.push_back(table_path / "outdated_parts" / name);
+            counts.push_back(counts_first);
+        }
         auto responses = tryGetInBatches(zookeeper, paths);
         for (size_t i = 0; i < paths.size(); ++i)
         {
@@ -385,11 +441,14 @@ void OutdatedPartsQuorumThread::runImpl()
                 continue;
             if (responses[i].error != Coordination::Error::ZOK)
                 throw zkutil::KeeperException::fromPath(responses[i].error, paths[i]);
-            Batch batch{.name = batch_names[i], .stat = responses[i].stat, .content = {}};
+            Batch batch{.name = names[i], .stat = responses[i].stat, .content = {}};
             try
             {
                 batch.content = OutdatedPartsBatch::parse(responses[i].data);
-                parts_in_keeper += batch.content->parts.size();
+                /// Only the first of the group counts, the others read but do not count: the metric is the sum over the
+                /// replicas, eventually consistent.
+                if (counts[i])
+                    parts_in_keeper += batch.content->parts.size();
             }
             catch (...)
             {
@@ -399,61 +458,71 @@ void OutdatedPartsQuorumThread::runImpl()
             batches.push_back(std::move(batch));
         }
     }
-    storage.reported_outdated_parts.set(is_leader ? static_cast<Int64>(parts_in_keeper) : 0);
-    if (!is_leader)
+    storage.reported_outdated_parts.set(static_cast<Int64>(parts_in_keeper));
+    if (!is_table_cleaner)
         cached_stats_for_deduplication_hashes.clear();
-    if (!is_leader && batches.empty())
+    if (!is_table_cleaner && (!check_enabled || own_batches.empty()))
         return;
 
     int32_t replicas_version = 0;
     auto replicas = readReplicas(zookeeper, replicas_version);
     /// The finished mutations are truncated by this thread too (design 5.7), when no inactive replica within the cutoff
     /// blocks it (MergeTreeSettings.cpp:1685-1691).
-    if (is_leader && replicas)
+    if (is_table_cleaner && replicas)
     {
         try
         {
             storage.mutations.truncate(zookeeper);
+            noteCleanup("mutations", true);
         }
         catch (...)
         {
             tryLogCurrentException(log, "Failed to remove finished mutations");
+            noteCleanup("mutations", false);
         }
         try
         {
-            cleanupUnusedPatches(zookeeper);
+            String missing_example;
+            const size_t missing_patches = cleanupUnusedPatches(zookeeper, missing_example);
+            String detail;
+            if (missing_patches)
+                detail = fmt::format("{} patch parts in the virtual parts are not loaded here, e.g. {}", missing_patches, missing_example);
+            noteCleanup("patches", missing_patches == 0, detail);
         }
         catch (...)
         {
             tryLogCurrentException(log, "Failed to remove unused patch parts");
+            noteCleanup("patches", false);
         }
     }
 
     /// The old deduplication hashes and memo ids. Each in its own try: one does not stop the other.
-    if (is_leader)
+    if (is_table_cleaner)
     {
         try
         {
-            ReplicatedMergeTreeCleanupThread::clearOldBlocks(storage.zookeeper_path, "deduplication_hashes", *zookeeper,
-                (*settings)[MergeTreeSetting::replicated_deduplication_window_seconds],
-                (*settings)[MergeTreeSetting::replicated_deduplication_window],
-                cached_stats_for_deduplication_hashes,
-                log);
+            ReduceBlockingPartsTask::clearOldDeduplicationHashes(zookeeper, storage, cached_stats_for_deduplication_hashes);
+            noteCleanup("hashes", true);
         }
         catch (...)
         {
             tryLogCurrentException(log, "Failed to remove old deduplication hashes");
+            noteCleanup("hashes", false);
         }
         try
         {
             SharedMergeTreeSink::clearOldMemoIds(zookeeper, storage.zookeeper_path,
                 (*settings)[MergeTreeSetting::shared_merge_tree_memo_ids_remove_timeout_seconds], log);
+            noteCleanup("memo ids", true);
         }
         catch (...)
         {
             tryLogCurrentException(log, "Failed to remove old memo ids");
+            noteCleanup("memo ids", false);
         }
     }
+    if (!check_enabled)
+        return;
     if (!replicas || !replicas->contains(storage.replica_name))
         return;
 
@@ -461,7 +530,7 @@ void OutdatedPartsQuorumThread::runImpl()
 
     for (const auto & batch : batches)
     {
-        if (!batch.content || !own_batches.contains(batch.name))
+        if (!batch.content)
             continue;
 
         ProfileEvents::increment(ProfileEvents::SharedMergeTreeOutdatedPartsConfirmationInvocations);
