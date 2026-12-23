@@ -97,7 +97,7 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsBool always_use_copy_instead_of_hardlinks;
 }
 
-String partName(const MergeTreePartInfo & part_info)
+static String partName(const MergeTreePartInfo & part_info)
 {
     /// As StorageReplicatedMergeTree::getPartNamePossiblyFake (R:7226); the shared directory is always format version 1.
     return part_info.getPartNameV1();

@@ -431,6 +431,7 @@ SharedMergeTreePartsRemover::Result SharedMergeTreePartsRemover::removeDirectory
     const Coordination::Requests & checks, const Coordination::Requests & removal)
 {
     auto disk = storage.getSharedDisk();
+    auto metadata = disk->getMetadataStorage();
     const auto * keeper_metadata = getKeeperMetadataStorage(disk);
     if (!keeper_metadata)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "The shared disk of a SharedMergeTree table is not a Keeper disk");

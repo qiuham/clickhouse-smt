@@ -213,7 +213,7 @@ int32_t loadErrorCode(std::exception_ptr error)
 #if USE_AWS_S3
     catch (const S3Exception & e)
     {
-        return e.code();
+        return static_cast<const Exception &>(e).code();
     }
 #endif
     catch (const Exception & e)
@@ -243,20 +243,14 @@ LoadFailure::Kind classifyLoadError(std::exception_ptr error)
 #endif
     catch (const Exception & e)
     {
-        switch (e.code())
-        {
-            /// These two only *screen* the part as suspected: an HTTP interruption also throws UNEXPECTED_END_OF_FILE, and a
-            /// missing checksum entry also throws CHECKSUM_DOESNT_MATCH. Neither authorizes a detach by itself.
-            case ErrorCodes::CHECKSUM_DOESNT_MATCH:
-            case ErrorCodes::UNEXPECTED_END_OF_FILE:
-                return LoadFailure::Kind::SuspectedCorrupt;
-            case ErrorCodes::FILE_DOESNT_EXIST:
-            case ErrorCodes::DIRECTORY_DOESNT_EXIST:
-            case ErrorCodes::NO_FILE_IN_DATA_PART:
-                return LoadFailure::Kind::Missing;
-            default:
-                return LoadFailure::Kind::Other;
-        }
+        /// These two only *screen* the part as suspected: an HTTP interruption also throws UNEXPECTED_END_OF_FILE, and a
+        /// missing checksum entry also throws CHECKSUM_DOESNT_MATCH. Neither authorizes a detach by itself.
+        const int code = e.code();
+        if (code == ErrorCodes::CHECKSUM_DOESNT_MATCH || code == ErrorCodes::UNEXPECTED_END_OF_FILE)
+            return LoadFailure::Kind::SuspectedCorrupt;
+        if (code == ErrorCodes::FILE_DOESNT_EXIST || code == ErrorCodes::DIRECTORY_DOESNT_EXIST || code == ErrorCodes::NO_FILE_IN_DATA_PART)
+            return LoadFailure::Kind::Missing;
+        return LoadFailure::Kind::Other;
     }
     catch (...)
     {

@@ -13,6 +13,7 @@
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/PatchParts/PatchPartsUtils.h>
 #include <Disks/SingleDiskVolume.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
 #include <Interpreters/Context.h>
 #include <Core/BackgroundSchedulePool.h>
 #include <Compression/CompressedReadBuffer.h>
@@ -43,6 +44,9 @@ namespace ProfileEvents
     extern const Event SharedMergeTreeBrokenPartsDetached;
 }
 
+namespace DB
+{
+
 namespace MergeTreeSetting
 {
     extern const MergeTreeSettingsUInt64 shared_merge_tree_max_suspicious_broken_parts;
@@ -55,9 +59,6 @@ namespace ErrorCodes
 {
     extern const int CHECKSUM_DOESNT_MATCH;
 }
-
-namespace DB
-{
 
 namespace
 {
@@ -608,7 +609,8 @@ void SharedMergeTreePartCheckThread::runImpl()
             .info = part_info,
             .kind = failure.kind,
             .attempts = failure.attempts,
-            .first_error_code = failure.first_error_code});
+            .first_error_code = failure.first_error_code,
+            .broken_record = {}});
     }
     if (confirmed.empty())
         return;
