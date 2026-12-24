@@ -3843,7 +3843,7 @@ void StorageSharedMergeTree::backupData(
             /// Reference the single-object files; the inline and multi-object files keep their copying entry.
             for (auto & [relative_path, entry] : part_backup_entries.backup_entries)
             {
-                if (!entry->isFromImmutableFile())
+                if (!isSnapshotRemoteCandidate(entry))
                     continue;
                 auto entry_disk = entry->getDisk();
                 if (!entry_disk)

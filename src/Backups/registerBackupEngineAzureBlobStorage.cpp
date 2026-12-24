@@ -305,15 +305,21 @@ void registerBackupEngineAzureBlobStorage(BackupFactory & factory)
                 params.context);
 
 #if CLICKHOUSE_CLOUD
-            auto snapshot_reader_creator = [&](const String & endpoint, const String & blob_namespace)
+            /// `BackupImpl` keeps the creator, so it captures by value everything it needs.
+            auto snapshot_reader_creator = [
+                backup_connection_params = connection_params,
+                allow_azure_native_copy = params.allow_azure_native_copy,
+                read_settings = params.read_settings,
+                write_settings = params.write_settings,
+                context = params.context](const String & endpoint, const String & blob_namespace)
             {
                 return std::make_shared<BackupReaderAzureBlobStorage>(
-                    makeSnapshotSourceConnectionParams(connection_params, endpoint, blob_namespace),
+                    makeSnapshotSourceConnectionParams(backup_connection_params, endpoint, blob_namespace),
                     "",
-                    params.allow_azure_native_copy,
-                    params.read_settings,
-                    params.write_settings,
-                    params.context);
+                    allow_azure_native_copy,
+                    read_settings,
+                    write_settings,
+                    context);
             };
 
             return std::make_unique<BackupImpl>(params, archive_params, reader, snapshot_reader_creator);

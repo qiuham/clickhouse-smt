@@ -156,6 +156,10 @@ struct RestoreSettings
     /// Whether native copy is allowed for AzureBlobStorage
     bool allow_azure_native_copy = true;
 
+    /// Restore a lightweight snapshot taken by this very service: the objects of the snapshot are read directly via the
+    /// destination disk instead of going through a remote snapshot reader. Ignored for other backups.
+    bool snapshot_from_current_service = false;
+
     /// Whether base backup from S3 should inherit credentials from the RESTORE query.
     bool use_same_s3_credentials_for_base_backup = false;
 

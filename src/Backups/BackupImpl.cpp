@@ -15,6 +15,8 @@
 #include <Common/logger_useful.h>
 #include <Common/quoteString.h>
 #include <Core/UUID.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
+#include <Disks/IDisk.h>
 #include <IO/Archives/IArchiveReader.h>
 #include <IO/Archives/IArchiveWriter.h>
 #include <IO/Archives/createArchiveReader.h>
@@ -77,6 +79,7 @@ namespace ErrorCodes
     extern const int INSECURE_PATH;
     extern const int FAULT_INJECTED;
     extern const int WRONG_BACKUP_SETTINGS;
+    extern const int NOT_IMPLEMENTED;
 }
 
 namespace fs = std::filesystem;
@@ -114,6 +117,13 @@ namespace
         if (path.starts_with('/'))
             return path.substr(1);
         return path;
+    }
+
+    String removeTrailingSlashes(String str)
+    {
+        while (str.ends_with('/'))
+            str.pop_back();
+        return str;
     }
 
     /// Validate that a file name from a backup does not contain path traversal sequences.
@@ -423,7 +433,7 @@ std::map<String, String> BackupImpl::getEngineSettings() const
     /// base backup, and a RESTORE reads from the base backup (incremental restores) and/or the lightweight
     /// snapshot reader in addition to the top-level backup. Report the engine settings only when a single
     /// engine is involved; otherwise omit them.
-    if (base_backup_info || lightweight_snapshot_reader)
+    if (base_backup_info || lightweight_snapshot_reader || !file_object_keys.empty())
         return {};
 
     if (writer)
@@ -864,7 +874,10 @@ void BackupImpl::readBackupMetadata()
             /// part, which OOMs the server for snapshots with millions of parts.
             if (open_mode != OpenMode::UNLOCK)
             {
-                if (open_mode == OpenMode::READ)
+                /// One reader serves all the entries. It isn't needed to restore through the destination disk, and some
+                /// engines (e.g. `File`) can't create it: then an attempt to read an entry fails, not the opening.
+                if (open_mode == OpenMode::READ && !params.for_file_lookups_only && !params.snapshot_from_current_service
+                    && lightweight_snapshot_reader_creator && !lightweight_snapshot_reader)
                     lightweight_snapshot_reader = lightweight_snapshot_reader_creator(original_endpoint, original_namespace);
 
                 file_names.emplace(info.file_name, size_and_checksum);
@@ -1248,6 +1261,137 @@ std::unique_ptr<ReadBufferFromFileBase> BackupImpl::readFile(const String & file
     return readFileImpl(file_name, size_and_checksum, /* read_encrypted= */ false);
 }
 
+void BackupImpl::checkObjectKeyEntryIsSupported(const BackupFileInfo & info) const
+{
+    if (info.encrypted_by_disk)
+        throw Exception(
+            ErrorCodes::NOT_IMPLEMENTED,
+            "Backup {}: File {} is encrypted by disk, restoring encrypted entries of a lightweight snapshot is not supported",
+            backup_name_for_logging, quoteString(info.file_name));
+
+    if (info.size == 0)
+        throw Exception(
+            ErrorCodes::BACKUP_DAMAGED,
+            "Backup {}: File {}: zero-sized object-key entry is not supported",
+            backup_name_for_logging, quoteString(info.file_name));
+}
+
+BackupFileInfo BackupImpl::getObjectKeyEntry(const String & object_key) const
+{
+    if (open_mode != OpenMode::READ)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The backup file should be opened for reading. Something is wrong internally");
+
+    if (params.for_file_lookups_only)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Backup {}: Opened only to look up its files, it can't be read from", backup_name_for_logging);
+
+    BackupFileInfo info;
+    {
+        std::lock_guard lock{mutex};
+        auto it = lightweight_snapshot_file_infos.find(object_key);
+        if (it == lightweight_snapshot_file_infos.end())
+            throw Exception(
+                ErrorCodes::BACKUP_ENTRY_NOT_FOUND,
+                "Backup {}: Entry with object key {} not found in the backup",
+                backup_name_for_logging, object_key);
+        info = it->second;
+    }
+
+    checkObjectKeyEntryIsSupported(info);
+    return info;
+}
+
+BackupImpl::SameServiceSource
+BackupImpl::validateSameServiceDestination(const DiskPtr & destination_disk, const BackupFileInfo & info) const
+{
+    if (!isDiskObjectStorage(destination_disk) || !destination_disk->isRemote())
+        throw Exception(
+            ErrorCodes::BAD_ARGUMENTS,
+            "Backup {}: snapshot_from_current_service requires a remote object storage destination disk, but disk {} is not",
+            backup_name_for_logging, quoteString(destination_disk->getName()));
+
+    auto storage = destination_disk->getObjectStorage();
+    if (storage->getType() != ObjectStorageType::S3 && storage->getType() != ObjectStorageType::Azure)
+        throw Exception(
+            ErrorCodes::NOT_IMPLEMENTED,
+            "Backup {}: snapshot_from_current_service supports only S3 and Azure disks, but disk {} uses {}",
+            backup_name_for_logging, quoteString(destination_disk->getName()), storage->getName());
+
+    if (removeTrailingSlashes(storage->getDescription()) != removeTrailingSlashes(original_endpoint))
+        throw Exception(
+            ErrorCodes::BAD_ARGUMENTS,
+            "Backup {}: The snapshot was taken from another endpoint ({}) than the endpoint of the destination disk {} ({}), "
+            "it can't be restored with snapshot_from_current_service",
+            backup_name_for_logging, original_endpoint, quoteString(destination_disk->getName()), storage->getDescription());
+
+    if (storage->getObjectsNamespace() != original_namespace)
+        throw Exception(
+            ErrorCodes::BAD_ARGUMENTS,
+            "Backup {}: The snapshot was taken from another namespace ({}) than the namespace of the destination disk {} ({}), "
+            "it can't be restored with snapshot_from_current_service",
+            backup_name_for_logging, original_namespace, quoteString(destination_disk->getName()), storage->getObjectsNamespace());
+
+    auto metadata = storage->tryGetObjectMetadata(info.object_key, /*with_tags=*/ false);
+    if (!metadata)
+        throw Exception(
+            ErrorCodes::BACKUP_ENTRY_NOT_FOUND,
+            "Backup {}: Object {} of file {} doesn't exist in the object storage",
+            backup_name_for_logging, info.object_key, quoteString(info.file_name));
+
+    if (!metadata->is_size_known || metadata->size_bytes != info.size)
+        throw Exception(
+            ErrorCodes::BACKUP_DAMAGED,
+            "Backup {}: Object {} of file {} has unexpected size {}, must be {}",
+            backup_name_for_logging, info.object_key, quoteString(info.file_name),
+            metadata->is_size_known ? std::to_string(metadata->size_bytes) : "unknown", info.size);
+
+    return {std::move(storage), std::move(metadata->etag)};
+}
+
+std::unique_ptr<ReadBufferFromFileBase>
+BackupImpl::readSameServiceObject(const SameServiceSource & source, const BackupFileInfo & info) const
+{
+    /// Without an ETag a replacement of the object during the read can't be detected.
+    if (source.etag.empty())
+        throw Exception(
+            ErrorCodes::BACKUP_DAMAGED,
+            "Backup {}: Object {} of file {} has no ETag, can't read it safely",
+            backup_name_for_logging, info.object_key, quoteString(info.file_name));
+
+    StoredObject object(info.object_key, /*local_path_=*/ "", info.size);
+    object.etag = source.etag;
+    return source.storage->readObject(object, params.read_settings);
+}
+
+std::shared_ptr<IBackupReader> BackupImpl::requireLightweightSnapshotReader() const
+{
+    if (!lightweight_snapshot_reader)
+        throw Exception(
+            ErrorCodes::NOT_IMPLEMENTED,
+            "Backup {}: RESTORE of a lightweight snapshot requires a snapshot reader (S3/Azure backup source)",
+            backup_name_for_logging);
+    return lightweight_snapshot_reader;
+}
+
+std::shared_ptr<IBackupReader> BackupImpl::requireLightweightSnapshotReaderFor(const BackupFileInfo & info) const
+{
+    auto snapshot_reader = requireLightweightSnapshotReader();
+
+    if (!snapshot_reader->fileExists(info.object_key))
+        throw Exception(
+            ErrorCodes::BACKUP_ENTRY_NOT_FOUND,
+            "Backup {}: Object {} of file {} doesn't exist in the object storage",
+            backup_name_for_logging, info.object_key, quoteString(info.file_name));
+
+    const UInt64 object_size = snapshot_reader->getFileSize(info.object_key);
+    if (object_size != info.size)
+        throw Exception(
+            ErrorCodes::BACKUP_DAMAGED,
+            "Backup {}: Object {} of file {} has unexpected size {}, must be {}",
+            backup_name_for_logging, info.object_key, quoteString(info.file_name), object_size, info.size);
+
+    return snapshot_reader;
+}
+
 std::unique_ptr<ReadBufferFromFileBase> BackupImpl::readFileByObjectKey(const BackupFileInfo & info) const
 {
     if (open_mode == OpenMode::WRITE)
@@ -1256,7 +1400,26 @@ std::unique_ptr<ReadBufferFromFileBase> BackupImpl::readFileByObjectKey(const Ba
     if (info.object_key.empty())
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Object key of {} is empty string", info.data_file_name);
 
-    return lightweight_snapshot_reader->readFile(info.object_key);
+    checkObjectKeyEntryIsSupported(info);
+
+    if (params.snapshot_from_current_service)
+        throw Exception(
+            ErrorCodes::NOT_IMPLEMENTED,
+            "Backup {}: File {} of a lightweight snapshot can't be read with snapshot_from_current_service, "
+            "it can only be copied to a disk",
+            backup_name_for_logging, quoteString(info.file_name));
+
+    return requireLightweightSnapshotReaderFor(info)->readFile(info.object_key);
+}
+
+void BackupImpl::copyObjectKeyEntryData(ReadBufferFromFileBase & in, WriteBufferFromFileBase & out, const BackupFileInfo & info) const
+{
+    copyData(in, out, info.size);
+    if (!in.eof())
+        throw Exception(
+            ErrorCodes::BACKUP_DAMAGED,
+            "Backup {}: Object {} of file {} is longer than expected {} bytes",
+            backup_name_for_logging, info.object_key, quoteString(info.file_name), info.size);
 }
 
 std::unique_ptr<ReadBufferFromFileBase>
@@ -1268,6 +1431,31 @@ BackupImpl::readFileImpl(const String & file_name, const SizeAndChecksum & size_
 
     if (params.for_file_lookups_only)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Backup {}: Opened only to look up its files, it can't be read from", backup_name_for_logging);
+
+    /// The entries of a lightweight snapshot have no checksums, so `size_and_checksum` can't tell files of the same size apart.
+    /// They are looked up by name, before anything that relies on the size and checksum.
+    std::optional<BackupFileInfo> object_key_info;
+    {
+        std::lock_guard lock{mutex};
+        if (auto it = file_object_keys.find(removeLeadingSlash(file_name)); it != file_object_keys.end())
+            object_key_info = lightweight_snapshot_file_infos.at(it->second);
+    }
+
+    if (object_key_info)
+    {
+        if (object_key_info->size != size_and_checksum.first)
+            throw Exception(
+                ErrorCodes::BACKUP_ENTRY_NOT_FOUND,
+                "Backup {}: Entry {} for file '{}' not found in the backup",
+                backup_name_for_logging, formatSizeAndChecksum(size_and_checksum), file_name);
+
+        auto object_read_buffer = readFileByObjectKey(*object_key_info);
+
+        std::lock_guard lock{mutex};
+        ++num_read_files;
+        num_read_bytes += object_key_info->size;
+        return object_read_buffer;
+    }
 
     // Zero-sized files are not inserted into `file_infos` during metadata load,
     // but they are present in `file_names`. Short-circuit them here and return
@@ -1387,6 +1575,8 @@ size_t BackupImpl::copyFileToDisk(const String & file_name,
             return copyObjectKeyEntryToDiskSynced(object_key, destination_disk, destination_path, write_mode);
 #if CLICKHOUSE_CLOUD
         return copyFileToDiskByObjectKey(object_key, destination_disk, destination_path, write_mode);
+#else
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Lightweight snapshots are not supported in this build");
 #endif
     }
     return copyFileToDisk(getFileSizeAndChecksum(file_name), destination_disk, destination_path, write_mode, sync);
@@ -1395,39 +1585,21 @@ size_t BackupImpl::copyFileToDisk(const String & file_name,
 size_t BackupImpl::copyObjectKeyEntryToDiskSynced(
     const String & object_key, DiskPtr destination_disk, const String & destination_path, WriteMode write_mode) const
 {
-    if (open_mode == OpenMode::WRITE)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "The backup file should not be opened for writing. Something is wrong internally");
+    const BackupFileInfo info = getObjectKeyEntry(object_key);
 
-    BackupFileInfo info;
-    {
-        std::lock_guard lock{mutex};
-        auto it = lightweight_snapshot_file_infos.find(object_key);
-        if (it == lightweight_snapshot_file_infos.end())
-            throw Exception(
-                ErrorCodes::BACKUP_ENTRY_NOT_FOUND,
-                "Backup {}: Entry with object key {} not found in the backup",
-                backup_name_for_logging, object_key);
-        info = it->second;
-    }
+    if (write_mode != WriteMode::Rewrite)
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Files of a lightweight snapshot can only be restored in the rewrite mode");
 
-    if (info.encrypted_by_disk && !destination_disk->getDataSourceDescription().is_encrypted)
-    {
-        throw Exception(
-            ErrorCodes::CANNOT_RESTORE_TO_NONENCRYPTED_DISK,
-            "File {} is encrypted in the backup, it can be restored only to an encrypted disk",
-            info.data_file_name);
-    }
-
-    auto read_buffer = readFileByObjectKey(info);
-    size_t buf_size = std::min<size_t>(info.size ? info.size : DBMS_DEFAULT_BUFFER_SIZE, reader->getWriteBufferSize());
-    std::unique_ptr<WriteBufferFromFileBase> write_buffer;
-    /// readFileByObjectKey returns the bytes as stored (still encrypted for encrypted-by-disk entries),
-    /// so write them through writeEncryptedFile to avoid re-encrypting, mirroring the generic copy path.
-    if (info.encrypted_by_disk)
-        write_buffer = destination_disk->writeEncryptedFile(destination_path, buf_size, write_mode, reader->getWriteSettings());
+    std::unique_ptr<ReadBufferFromFileBase> read_buffer;
+    if (params.snapshot_from_current_service)
+        read_buffer = readSameServiceObject(validateSameServiceDestination(destination_disk, info), info);
     else
-        write_buffer = destination_disk->writeFile(destination_path, buf_size, write_mode, reader->getWriteSettings());
-    copyData(*read_buffer, *write_buffer, info.size);
+        read_buffer = readFileByObjectKey(info);
+
+    /// The source isn't encrypted, so an encrypted destination disk encrypts the data in writeFile() as usual.
+    auto write_buffer = destination_disk->writeFile(
+        destination_path, std::min<size_t>(info.size, DBMS_DEFAULT_BUFFER_SIZE), write_mode, params.write_settings);
+    copyObjectKeyEntryData(*read_buffer, *write_buffer, info);
     write_buffer->finalize();
     /// fdatasync the contents so a restored part survives power loss (see copyFileToDisk above).
     write_buffer->sync();

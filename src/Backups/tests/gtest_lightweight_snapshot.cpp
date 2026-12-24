@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <Backups/BackupEntryFromSnapshot.h>
 #include <Backups/SnapshotCommon.h>
 
 using namespace DB;
@@ -291,6 +292,39 @@ TEST(LightweightSnapshot, RevalidationFailures)
         current.table_dropped = true;
         EXPECT_EQ(computeSnapshotRevalidationFailure(lock, current), SnapshotRevalidationFailure::TableDropped);
     }
+}
+
+namespace
+{
+
+/// An entry with the given size and immutability; its data is never read.
+class FakeBackupEntry : public IBackupEntry
+{
+public:
+    FakeBackupEntry(UInt64 size_, bool immutable_) : size(size_), immutable(immutable_) {}
+
+    UInt64 getSize() const override { return size; }
+    UInt128 getChecksum(const ReadSettings &) const override { return {}; }
+    std::unique_ptr<SeekableReadBuffer> getReadBuffer(const ReadSettings &) const override { return nullptr; }
+    bool isFromImmutableFile() const override { return immutable; }
+    DataSourceDescription getDataSourceDescription() const override { return {}; }
+
+private:
+    UInt64 size;
+    bool immutable;
+};
+
+}
+
+TEST(LightweightSnapshot, RemoteCandidate)
+{
+    EXPECT_FALSE(isSnapshotRemoteCandidate(nullptr));
+    EXPECT_FALSE(isSnapshotRemoteCandidate(std::make_shared<FakeBackupEntry>(0, true)));
+    EXPECT_FALSE(isSnapshotRemoteCandidate(std::make_shared<FakeBackupEntry>(10, false)));
+    EXPECT_TRUE(isSnapshotRemoteCandidate(std::make_shared<FakeBackupEntry>(10, true)));
+
+    /// An entry that already references an object isn't replaced again.
+    EXPECT_FALSE(isSnapshotRemoteCandidate(std::make_shared<BackupEntryFromSnapshot>("key", 10, "endpoint", "bucket", DataSourceDescription{})));
 }
 
 #endif

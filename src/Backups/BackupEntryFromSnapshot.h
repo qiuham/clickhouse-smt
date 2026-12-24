@@ -45,4 +45,11 @@ private:
     DataSourceDescription data_source_description;
 };
 
+/// Whether a backup entry of a part may be replaced with a reference to its object. An empty file is never referenced: it
+/// stays an ordinary entry, and a restore rejects zero-sized object-key entries.
+inline bool isSnapshotRemoteCandidate(const BackupEntryPtr & entry)
+{
+    return entry && entry->getSize() != 0 && entry->isFromImmutableFile();
+}
+
 }

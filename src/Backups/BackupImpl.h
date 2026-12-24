@@ -6,6 +6,7 @@
 #include <Backups/IBackupCoordination.h>
 #include <Backups/BackupInfo.h>
 #include <Common/Logger_fwd.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage_fwd.h>
 #include <atomic>
 #include <map>
 #include <memory>
@@ -18,6 +19,7 @@ class IBackupCoordination;
 class IBackupReader;
 class IBackupWriter;
 class SeekableReadBuffer;
+class WriteBufferFromFileBase;
 class IArchiveReader;
 class IArchiveWriter;
 #if CLICKHOUSE_CLOUD && USE_SSL
@@ -144,7 +146,39 @@ private:
 #else
     String getObjectKey(const String & file_name) const;
 #endif
+
+    /// The helpers of the lightweight-snapshot (object-key) entries are defined in BackupImpl.cpp unconditionally, because
+    /// copyObjectKeyEntryToDiskSynced() and readFileImpl() need them in every build.
+
+    /// Returns the entry with this object key. Throws unless it can be restored: encrypted and zero-sized entries are rejected.
+    BackupFileInfo getObjectKeyEntry(const String & object_key) const;
+    void checkObjectKeyEntryIsSupported(const BackupFileInfo & info) const;
+
+    /// The object storage of the destination disk, proven to hold the source object, and the ETag of that object.
+    struct SameServiceSource
+    {
+        ObjectStoragePtr storage;
+        String etag;
+    };
+
+    /// `snapshot_from_current_service`: checks that the destination disk writes to the same endpoint and namespace the snapshot
+    /// was taken from, and that the source object exists there with the expected size.
+    SameServiceSource validateSameServiceDestination(const DiskPtr & destination_disk, const BackupFileInfo & info) const;
+
+    /// Reads the source object pinned to the ETag seen by validateSameServiceDestination().
+    std::unique_ptr<ReadBufferFromFileBase> readSameServiceObject(const SameServiceSource & source, const BackupFileInfo & info) const;
+
+    /// Returns the remote snapshot reader or throws if this backup has none.
+    std::shared_ptr<IBackupReader> requireLightweightSnapshotReader() const;
+
+    /// The same, and checks that the source object exists with the expected size.
+    std::shared_ptr<IBackupReader> requireLightweightSnapshotReaderFor(const BackupFileInfo & info) const;
+
+    /// Reads the source object with the remote snapshot reader, after all the checks above.
     std::unique_ptr<ReadBufferFromFileBase> readFileByObjectKey(const BackupFileInfo & info) const;
+
+    /// Copies exactly `info.size` bytes, throws if the source is shorter or longer. Doesn't finalize the destination.
+    void copyObjectKeyEntryData(ReadBufferFromFileBase & in, WriteBufferFromFileBase & out, const BackupFileInfo & info) const;
 
     /// Copies a lightweight-snapshot (object-key) entry to the destination through a live write buffer
     /// and fsyncs it (the optimized object-key copy exposes no buffer to fsync). Reached only in the

@@ -37,6 +37,7 @@ BackupFactory::CreateParams BackupFactory::CreateParams::getCreateParamsForBaseB
     read_params.data_file_name_prefix_length = data_file_name_prefix_length;
     read_params.allow_s3_native_copy = allow_s3_native_copy;
     read_params.allow_azure_native_copy = allow_azure_native_copy;
+    read_params.snapshot_from_current_service = snapshot_from_current_service;
     read_params.use_same_s3_credentials_for_base_backup = use_same_s3_credentials_for_base_backup;
     read_params.use_same_password_for_base_backup = use_same_password_for_base_backup;
     if (read_params.use_same_password_for_base_backup)

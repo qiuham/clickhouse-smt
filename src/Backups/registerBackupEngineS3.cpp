@@ -385,7 +385,19 @@ void registerBackupEngineS3(BackupFactory & factory)
                 params.is_internal_backup);
 
 
-            auto snapshot_reader_creator = [&](const String & s3_uri_, const String & s3_bucket_)
+            /// `BackupImpl` keeps the creator, so it captures by value everything it needs.
+            auto snapshot_reader_creator = [
+                access_key_id,
+                secret_access_key,
+                role_arn,
+                role_session_name,
+                external_id,
+                named_collection_auth,
+                allow_s3_native_copy = params.allow_s3_native_copy,
+                read_settings = params.read_settings,
+                write_settings = params.write_settings,
+                context = params.context,
+                is_internal_backup = params.is_internal_backup](const String & s3_uri_, const String & s3_bucket_)
             {
                 String full_uri = std::filesystem::path(s3_uri_) / s3_bucket_;
                 auto uri_for_lightweight = S3::URI{full_uri};
@@ -399,11 +411,11 @@ void registerBackupEngineS3(BackupFactory & factory)
                     role_session_name,
                     external_id,
                     named_collection_auth,
-                    params.allow_s3_native_copy,
-                    params.read_settings,
-                    params.write_settings,
-                    params.context,
-                    params.is_internal_backup);
+                    allow_s3_native_copy,
+                    read_settings,
+                    write_settings,
+                    context,
+                    is_internal_backup);
             };
 
             return std::make_unique<BackupImpl>(params, archive_params, reader, snapshot_reader_creator);
