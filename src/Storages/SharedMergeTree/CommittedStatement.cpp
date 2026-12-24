@@ -37,6 +37,7 @@ namespace ErrorCodes
     extern const int KEEPER_EXCEPTION;
     extern const int MEMORY_LIMIT_EXCEEDED;
     extern const int NOT_A_LEADER;
+    extern const int TABLE_IS_PERMANENTLY_READ_ONLY;
     extern const int TABLE_IS_READ_ONLY;
     extern const int TOO_MANY_SIMULTANEOUS_QUERIES;
     extern const int UNFINISHED;
@@ -179,6 +180,13 @@ std::shared_ptr<CommittedSteps> StorageSharedMergeTree::getCommittedSteps(const 
 Pipe StorageSharedMergeTree::alterPartition(
     const StorageMetadataPtr & metadata_snapshot, const PartitionCommands & commands, ContextPtr query_context)
 {
+    /// No exceptions, so that a command added later is refused too. Among them are commands that would write into the directory of the
+    /// source table (FREEZE), and commands about the detached parts, of which such a table has none.
+    if (isSnapshotMount() && !commands.empty())
+        throw Exception(ErrorCodes::TABLE_IS_PERMANENTLY_READ_ONLY,
+            "Table {} mounts the parts of a lightweight snapshot, it does not support {}",
+            getStorageID().getNameForLogs(), commands.front().typeToString());
+
     /// All the commands in one call: it returns the results of all of them (`alter_partition_verbose_result`).
     const auto steps = std::make_shared<CommittedSteps>();
     {

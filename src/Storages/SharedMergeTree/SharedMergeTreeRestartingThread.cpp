@@ -174,7 +174,15 @@ SharedMergeTreeStartupResult SharedMergeTreeRestartingThread::runImpl(bool user_
     auto current_zookeeper = storage.tryGetZooKeeper();
     const bool expired = !current_zookeeper || current_zookeeper->expired();
     if (!storage.is_readonly && !forced && !expired)
-        return SharedMergeTreeStartupResult::Started;
+    {
+        if (!storage.isSnapshotMount() || !isSnapshotMountPinLost(current_zookeeper))
+            return SharedMergeTreeStartupResult::Started;
+        LOG_ERROR(log, "Pin {} was removed: the mounted parts of the snapshot are not protected any more, the table cannot be used. "
+            "It can only be dropped", storage.getSnapshotMountPinPath());
+        storage.snapshot_mount_broken = true;
+        partialShutdown();
+        return SharedMergeTreeStartupResult::Failed;
+    }
 
     if (first_time)
         LOG_DEBUG(log, "Activating replica.");
@@ -235,6 +243,12 @@ SharedMergeTreeStartupResult SharedMergeTreeRestartingThread::runImpl(bool user_
     if (startup_result != SharedMergeTreeStartupResult::Started)
         return startup_result;
 
+    if (storage.isSnapshotMount())
+    {
+        /// The host of the replica is known now, so the pin is not taken for a leftover of an interrupted creation any more.
+        storage.snapshot_mount_creating_node.reset();
+        storage.snapshot_mount_broken = false;
+    }
     setNotReadonly();
 
     storage.parts_updater.start();
@@ -257,6 +271,22 @@ SharedMergeTreeStartupResult SharedMergeTreeRestartingThread::runImpl(bool user_
     return SharedMergeTreeStartupResult::Started;
 }
 
+bool SharedMergeTreeRestartingThread::isSnapshotMountPinLost(const zkutil::ZooKeeperPtr & zookeeper)
+{
+    try
+    {
+        /// The watch works once, so every run sets it again (the same callback is registered only once). It only wakes this thread up.
+        Coordination::Stat stat;
+        return !zookeeper->existsWatch(storage.getSnapshotMountPinPath(), &stat, task->getWatchCallback()) || stat.czxid != storage.table_czxid;
+    }
+    catch (const Coordination::Exception & e)
+    {
+        /// Not an answer about the pin. A lost session is handled as always, and the next activation checks the pin.
+        LOG_WARNING(log, "Cannot check pin {}: {}", storage.getSnapshotMountPinPath(), e.message());
+        return false;
+    }
+}
+
 SharedMergeTreeStartupResult SharedMergeTreeRestartingThread::tryStartup()
 {
     LOG_DEBUG(log, "Trying to start replica up");
@@ -273,6 +303,20 @@ SharedMergeTreeStartupResult SharedMergeTreeRestartingThread::tryStartup()
         waiting_for_database_startup = false;
         auto path_on_disk = std::move(*load_result);
         storage.initializeSharedDirectory(path_on_disk, /*table_is_visible=*/ true);
+        if (storage.isSnapshotMount())
+        {
+            auto zookeeper = storage.getZooKeeper();
+            /// Sets the watch in the new session before the activation, which checks the pin in its multi: nothing is missed.
+            if (isSnapshotMountPinLost(zookeeper))
+            {
+                LOG_ERROR(log, "Pin {} was removed: the mounted parts of the snapshot are not protected any more, the table cannot be used. "
+                    "It can only be dropped", storage.getSnapshotMountPinPath());
+                storage.snapshot_mount_broken = true;
+                return SharedMergeTreeStartupResult::Failed;
+            }
+            if (!storage.checkPublishedPartsAreHeld(zookeeper))
+                return SharedMergeTreeStartupResult::Failed;
+        }
 
         /// The structure is caught up before the parts are loaded (an ALTER happened while this replica was away, design 5.7),
         /// so the new parts are loaded with the new structure, not read briefly with the old one. On the first activation
@@ -408,6 +452,9 @@ void SharedMergeTreeRestartingThread::activateReplica()
     /// The instances of the table and of the replica that were just checked (loadReplicaFromKeeper).
     ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(storage.zookeeper_path, -1, storage.table_czxid));
     ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(storage.replica_path, -1, storage.replica_czxid));
+    /// Exactly one of the activation and the cleanup of a leftover pin succeeds (6c design 5.6).
+    if (storage.isSnapshotMount())
+        ops.emplace_back(storage.makeCheckSnapshotMountPinRequest());
     ops.emplace_back(zkutil::makeCreateRequest(is_active_path, active_node_identifier, zkutil::CreateMode::Ephemeral));
     /// The advertisement is only declared while the cleaner is enabled (the single source of truth, design 3.x); the periodic
     /// reconciliation converges a later change of the period.

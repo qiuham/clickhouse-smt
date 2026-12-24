@@ -160,6 +160,11 @@ struct RestoreSettings
     /// destination disk instead of going through a remote snapshot reader. Ignored for other backups.
     bool snapshot_from_current_service = false;
 
+    /// Restore the SharedMergeTree tables of a lightweight snapshot as permanently readonly tables that use the parts of the source
+    /// tables, without copying anything. The snapshot can't be unlocked while such a table exists.
+    /// Requires `snapshot_from_current_service`. Tables with other engines are restored as usual.
+    bool mount_readonly_parts_from_snapshot = false;
+
     /// Whether base backup from S3 should inherit credentials from the RESTORE query.
     bool use_same_s3_credentials_for_base_backup = false;
 

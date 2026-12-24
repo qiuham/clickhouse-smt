@@ -394,6 +394,21 @@ void RestorerFromBackup::checkAccessForObjectsFoundInBackup() const
     context->checkAccess(required_access_rights.getElements());
 }
 
+String RestorerFromBackup::getSourceTableUUIDInBackup(const String & data_path_in_backup) const
+{
+    std::lock_guard lock(mutex);
+    for (const auto & [table_name, table_info] : table_infos)
+    {
+        if (table_info.data_path_in_backup != std::filesystem::path(data_path_in_backup))
+            continue;
+        const auto * create = table_info.create_table_query ? table_info.create_table_query->as<ASTCreateQuery>() : nullptr;
+        if (create && create->has_uuid && create->uuid != UUIDHelpers::Nil)
+            return toString(create->uuid);
+        return {};
+    }
+    return {};
+}
+
 AccessEntitiesToRestore RestorerFromBackup::getAccessEntitiesToRestore(const String & data_path_in_backup) const
 {
     std::lock_guard lock{mutex};

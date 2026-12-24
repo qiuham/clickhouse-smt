@@ -455,6 +455,10 @@ protected:
     mutable RuntimeDataflowStatisticsCacheUpdaterPtr dataflow_cache_updater;
 
     bool is_under_restore = false;
+#if CLICKHOUSE_CLOUD
+    /// Only in the context of the CREATE query of a table that RESTORE creates as a mount of a lightweight snapshot.
+    std::shared_ptr<const SnapshotMountProvenance> snapshot_mount_provenance_to_persist;
+#endif
 
     /// This parameter can be set by the HTTP client to tune the behavior of output formats for compatibility.
     UInt64 client_protocol_version = 0;
@@ -1251,6 +1255,7 @@ public:
 
 #if CLICKHOUSE_CLOUD
     void setSnapshotMountProvenanceToPersist(std::shared_ptr<const SnapshotMountProvenance> provenance);
+    std::shared_ptr<const SnapshotMountProvenance> getSnapshotMountProvenanceToPersist() const { return snapshot_mount_provenance_to_persist; }
     void setVersionToWaitSharedCatalog(UInt64 version) const;
     std::shared_ptr<StatelessWorkersProvider> getStatelessWorkersProvider() const;
     /// The server-wide threads of SharedMergeTree (PartsKillerThread, SnapshotCleanerThread): created when the first table asks

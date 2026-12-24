@@ -70,6 +70,9 @@ public:
     /// Returns the list of access entities to restore.
     AccessEntitiesToRestore getAccessEntitiesToRestore(const String & data_path_in_backup) const;
 
+    /// The UUID of the table in the backup, before it is changed for the restored table. Empty if the backup has none.
+    String getSourceTableUUIDInBackup(const String & data_path_in_backup) const;
+
     /// Throws an exception that a specified table is already non-empty.
     [[noreturn]] static void throwTableIsNotEmpty(const StorageID & storage_id);
 

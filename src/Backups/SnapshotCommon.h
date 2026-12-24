@@ -649,4 +649,44 @@ inline std::optional<SnapshotMountSourceInfo> tryParseSnapshotMountSourceInfo(st
     return info;
 }
 
+/// The disk of a mounted table must be the very disk that has the parts (6c design 3.4). Returns the name of the first of the six
+/// fields that differs, or an empty string.
+inline std::string_view findSnapshotMountDiskDifference(const SnapshotMountSourceInfo & lhs, const SnapshotMountSourceInfo & rhs)
+{
+    if (lhs.metadata_type != rhs.metadata_type)
+        return "metadata type";
+    if (lhs.metadata_zookeeper_name != rhs.metadata_zookeeper_name)
+        return "Keeper name";
+    if (lhs.metadata_zookeeper_path != rhs.metadata_zookeeper_path)
+        return "metadata path in Keeper";
+    if (lhs.object_storage_type != rhs.object_storage_type)
+        return "object storage type";
+    if (lhs.objects_namespace != rhs.objects_namespace)
+        return "namespace";
+    if (lhs.endpoint != rhs.endpoint)
+        return "endpoint";
+    return {};
+}
+
+/// What a RESTORE with `mount_readonly_parts_from_snapshot` does with a table, by its engine in the backup (6c design 2.2).
+enum class SnapshotMountEngineDecision : UInt8
+{
+    Mount,
+    NotShared,                       /// Restored as usual.
+    ReplicatedAsShared,              /// Refused: the parts of a Replicated table are copied to a snapshot, they have no locks.
+    ViewWithSharedInnerTable,        /// Refused: not supported.
+};
+
+/// `inner_engine` is the engine of the inner table of a materialized view, empty for everything else.
+inline SnapshotMountEngineDecision computeSnapshotMountEngineDecision(
+    std::string_view engine, std::string_view inner_engine, bool restore_replicated_as_shared)
+{
+    auto is_merge_tree_of = [](std::string_view name, std::string_view prefix) { return name.starts_with(prefix) && name.ends_with("MergeTree"); };
+    if (restore_replicated_as_shared && (is_merge_tree_of(engine, "Replicated") || is_merge_tree_of(inner_engine, "Replicated")))
+        return SnapshotMountEngineDecision::ReplicatedAsShared;
+    if (is_merge_tree_of(inner_engine, "Shared"))
+        return SnapshotMountEngineDecision::ViewWithSharedInnerTable;
+    return is_merge_tree_of(engine, "Shared") ? SnapshotMountEngineDecision::Mount : SnapshotMountEngineDecision::NotShared;
+}
+
 }

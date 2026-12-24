@@ -41,6 +41,7 @@
 #include <functional>
 #include <list>
 #include <map>
+#include <mutex>
 #include <set>
 #include <shared_mutex>
 #include <string_view>
@@ -58,6 +59,10 @@ namespace DB
 
 class CommittedSteps;
 class DatabaseDDLOperations;
+class SnapshotMountHolders;
+struct SnapshotMountProvenance;
+using SnapshotMountProvenancePtr = std::shared_ptr<const SnapshotMountProvenance>;
+class IBackup;
 class IDatabase;
 enum class LoadStatus : uint8_t;
 
@@ -151,6 +156,7 @@ inline std::optional<String> replicaFlagsUnknownChild(const Strings & flags_chil
   *   deduplication_hashes              unified deduplication hashes of inserts (sync and async), value: the part name
   *   memo_ids/{bucket}/<memo id>       one per published insert or patch multi, value: the (first) part name; it decides an unknown outcome
   *   alter_history                     up to which structure version the entries of the ALTERs may be gone (SharedMergeTreeAlterHistory)
+  *   snapshot_mount                    the table mounts the parts of a lightweight snapshot (SharedMergeTreeSnapshotMount.cpp)
   *   mutations, lightweight_updates, alter_partition_version, outdated_parts, condemned_parts, snapshot_parts,
   *   parts_update_leaders, merge_coordinator    used by merges, mutations, partition commands and part removal
   */
@@ -168,7 +174,8 @@ public:
         ContextMutablePtr context_,
         const String & date_column_name,
         const MergingParams & merging_params_,
-        std::unique_ptr<MergeTreeSettings> settings_);
+        std::unique_ptr<MergeTreeSettings> settings_,
+        const SnapshotMountProvenancePtr & snapshot_mount_provenance = nullptr);
 
     ~StorageSharedMergeTree() override;
 
@@ -243,18 +250,24 @@ public:
     /// The number of partitions the last listing (or leader snapshot) had, without the patch partitions; empty before the
     /// first listing (the async metrics do not count a table that knows nothing yet).
     std::optional<size_t> getNumberOfPartitionsInKeeper() const { return parts_updater.getNumberOfPartitionsInKeeper(); }
-    /// The setting `table_readonly`: as StorageMergeTree, no foreground modifications and no merges or mutations.
+    /// The setting `table_readonly`: as StorageMergeTree, no foreground modifications and no merges or mutations. A table that mounts
+    /// a snapshot is always like that.
     bool isReadonlyBySetting() const;
     Int32 getMinMetadataVersionOfLocalParts() const;
     /// Neither the replica nor the table (the setting) is readonly.
     void assertNotReadonly() const;
     /// The table in Keeper mounts the parts of a lightweight snapshot, which are in the directory of another table (6c). Known
-    /// after `{table}/path_on_disk` was read; this build does not open such a table (see readPathOnDisk).
+    /// after `{table}/path_on_disk` was read, that is, before any part is loaded or written.
     bool isSnapshotMount() const { return is_snapshot_mount; }
+    /// The directory with the parts, in the form of `relative_data_path`. For a table that mounts a snapshot it is the directory of the
+    /// source table: only for reading and for the caches. Everything the table writes or removes is in its own directory.
+    String getPartsRootOnDisk() const;
     String getSchemaCacheNamespace() const override;
     void assertCanBeSourceOfPartitionCommands() const override;
     bool arePartsLoadedOnce() const { return parts_loaded_once; }
 
+    /// Creates block_numbers/{p} and parts/{p} if they are not there.
+    void createPartitionIfNotExists(const String & partition_id, const ZooKeeperWithFaultInjectionPtr & zookeeper) const;
     /// Block number locks: `{table}/block_numbers/{partition_id}/block-`. Creates the partition (block_numbers/{p} and
     /// parts/{p}) on first use, as StorageReplicatedMergeTree::allocateBlockNumber does. Returns a lock without a number (with the
     /// conflict path) if one of `deduplication_paths` exists.
@@ -731,14 +744,19 @@ private:
 
     /// CREATE: creates the table nodes (if they are not there) and this replica. Returns the directory of the table.
     String createTableAndReplicaIfNotExist(const StorageMetadataPtr & metadata_snapshot);
+    /// Whether a table can be created at the path; removes the leftovers of an incompletely dropped one.
+    enum class TablePathState : uint8_t { Exists, Free, BeingRemoved };
+    TablePathState prepareTablePath(const zkutil::ZooKeeperPtr & zookeeper);
+    void addCreateTableRequests(Coordination::Requests & ops, const StorageMetadataPtr & metadata_snapshot, const String & path_on_disk) const;
+    void addCreateReplicaRequests(Coordination::Requests & ops, const StorageMetadataPtr & metadata_snapshot) const;
     /// ATTACH and every activation: validates the replica and resolves its real local structure. The result carries
     /// `path_on_disk` on success, or distinguishes waiting for database startup from a real failure.
     std::expected<String, SharedMergeTreeStartupResult> loadReplicaFromKeeper(
         const zkutil::ZooKeeperPtr & zookeeper, bool allow_structure_replace);
     /// The shared directory of the table, once `path_on_disk` is known: the table touches no other directory of the disk.
     void initializeSharedDirectory(const String & path_on_disk, bool table_is_visible);
-    /// Reads `path_on_disk` (and the instance of the table) and refuses a layout that is not ours (the v1 layout has `manifests` or no `path_on_disk`)
-    /// and a table that mounts a snapshot.
+    /// Reads `path_on_disk` (and the instance of the table, and `snapshot_mount` if it is there) and refuses a layout that is not ours
+    /// (the v1 layout has `manifests` without `snapshot_mount`, or no `path_on_disk`).
     String readPathOnDisk(const zkutil::ZooKeeperPtr & zookeeper);
     /// Compares the local structure with `{table}/metadata` and `{table}/columns`; returns the version of `metadata`.
     Int32 checkTableStructure(const zkutil::ZooKeeperPtr & zookeeper, const StorageMetadataPtr & metadata_snapshot, bool strict) const;
@@ -754,6 +772,42 @@ private:
     /// against `expected_path_on_disk` if it is given). Returns whether the table was removed completely.
     bool removeTableNodesFromZooKeeper(
         const zkutil::ZooKeeperPtr & zookeeper, const zkutil::EphemeralNodeHolderPtr & metadata_drop_lock, const String & expected_path_on_disk);
+
+    /// A table that mounts the parts of a lightweight snapshot (SharedMergeTreeSnapshotMount.cpp).
+
+    /// RESTORE with `mount_readonly_parts_from_snapshot`: protects the parts, then creates the table with this replica. Returns the
+    /// directory of the table.
+    String createSnapshotMountTable(const StorageMetadataPtr & metadata_snapshot, const SnapshotMountProvenance & provenance);
+    /// One attempt, with a new `mount_id`. Returns it, or nothing if the session was lost and nothing was created.
+    std::optional<String> tryCreateSnapshotMountTable(
+        const StorageMetadataPtr & metadata_snapshot, const SnapshotMountProvenance & provenance, const std::function<void()> & check_cancelled);
+    /// Throws if there is a table at the path already.
+    void requireFreePathForSnapshotMount(const zkutil::ZooKeeperPtr & zookeeper, const std::function<void()> & check_cancelled);
+    /// After a lost answer to the multi that creates the table.
+    bool decideSnapshotMountCreated(SnapshotMountHolders & holders, const String & mount_id);
+    /// `snapshot_mount` was read for the first time or again: it never changes.
+    void setSnapshotMountSource(const String & data);
+    /// Why the parts of the table cannot be read: the pin is not there, or the disk is another one. Errors of Keeper are thrown.
+    std::optional<String> findSnapshotMountProblem(const zkutil::ZooKeeperPtr & zookeeper) const;
+    /// The parts without a holder of this mount.
+    Strings findPartsWithoutSnapshotMountHolder(const zkutil::ZooKeeperPtr & zookeeper, const Strings & part_names) const;
+    /// Every activation: all the published parts are still protected. Logs an error if not.
+    bool checkPublishedPartsAreHeld(const zkutil::ZooKeeperPtr & zookeeper);
+    /// The pin of the table, as it was created together with the table.
+    String getSnapshotMountPinPath() const;
+    Coordination::RequestPtr makeCheckSnapshotMountPinRequest() const;
+    /// SELECT and BACKUP: refuses them until all the parts are published and this replica has loaded them.
+    void assertSnapshotMountIsReadable(const ContextPtr & query_context) const;
+
+    /// The data stage of the RESTORE: publishes the parts of the source table as the parts of this one.
+    void mountPartsFromBackup(RestorerFromBackup & restorer, const String & data_path_in_backup, const std::optional<ASTs> & partitions);
+    void checkMountedFiles(const IBackup & backup, const String & data_path_in_backup, const Strings & part_names,
+        const std::function<void()> & check_cancelled) const;
+    void publishMountedParts(const Strings & part_names, const std::function<void()> & check_cancelled);
+    /// Returns false if something changed meanwhile and it has to be repeated from the beginning.
+    bool tryPublishMountedParts(const zkutil::ZooKeeperPtr & zookeeper, const Strings & part_names, const std::function<void()> & check_cancelled);
+    /// DROP, before the nodes of the table are removed.
+    void removeSnapshotMountPinAndHolders(const zkutil::ZooKeeperPtr & zookeeper);
 
     void partialShutdown();
 
@@ -849,6 +903,16 @@ private:
     int64_t table_czxid = 0;
     int64_t replica_czxid = 0;
     std::atomic<bool> is_snapshot_mount {false};
+    /// `snapshot_mount` of the table. Set once, before `is_snapshot_mount`, and never changed after that.
+    std::shared_ptr<const SnapshotMountSourceInfo> snapshot_mount_source;
+    /// The parts are not protected any more (or it is another disk): nothing is read until an activation finds everything in order.
+    std::atomic<bool> snapshot_mount_broken {false};
+    /// `snapshot_mount/ready` was seen and this replica has loaded everything up to it. Never goes back.
+    mutable std::atomic<bool> snapshot_mount_ready {false};
+    /// The first queries wait for one update of the parts, not each for its own.
+    mutable std::timed_mutex snapshot_mount_ready_mutex;
+    /// `snapshot_mount/creating`: the table is created and not activated yet, its pin is not a leftover.
+    zkutil::EphemeralNodeHolderPtr snapshot_mount_creating_node;
     /// The first full load of the parts finished: reads are allowed from then on.
     std::atomic<bool> parts_loaded_once {false};
     /// The replica was away for so long that ALTER entries its parts need are gone: no reads until a complete round of the parts

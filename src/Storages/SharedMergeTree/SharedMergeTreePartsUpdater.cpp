@@ -11,6 +11,7 @@
 #include <Interpreters/ProcessList.h>
 #include <IO/S3Common.h>
 #include <Common/CurrentThread.h>
+#include <Common/FailPoint.h>
 #include <Common/ThreadStatus.h>
 #include <Core/BackgroundSchedulePool.h>
 #include <Common/CurrentMetrics.h>
@@ -59,6 +60,11 @@ namespace CurrentMetrics
 
 namespace DB
 {
+
+namespace FailPoints
+{
+    extern const char smt_snapshot_mount_pause_part_load[];
+}
 
 namespace ErrorCodes
 {
@@ -1459,6 +1465,8 @@ MergeTreeData::MutableDataPartPtr SharedMergeTreePartsUpdater::loadPart(
     const String & partition_id, const String & name, const String & record, int64_t record_czxid, bool startup)
 {
     CurrentMetrics::Increment fetch_metric(CurrentMetrics::SharedMergeTreeFetch);
+    if (storage.isSnapshotMount())
+        FailPointInjection::pauseFailPoint(FailPoints::smt_snapshot_mount_pause_part_load);
     /// Step 11 (design 5.4): try the peer fetch of the in-memory metadata / index files first (transient file contents only,
     /// never written into the disk metadata cache), then the metadata hint cache, then the normal shared disk load. The source
     /// of the fetch follows the path actually taken.

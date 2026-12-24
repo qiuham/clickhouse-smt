@@ -344,6 +344,14 @@ static struct InitFiu
     PAUSEABLE_ONCE(smt_clone_partition_pause_before_commit) \
     PAUSEABLE_ONCE(smt_check_part_pause_after_check_data) \
     PAUSEABLE_ONCE(smt_check_part_pause_in_check_data) \
+    PAUSEABLE_ONCE(smt_snapshot_mount_pause_between_holder_batches) \
+    PAUSEABLE_ONCE(smt_snapshot_mount_pause_before_create_multi) \
+    ONCE(smt_snapshot_mount_lose_create_answer) \
+    PAUSEABLE_ONCE(smt_snapshot_mount_pause_after_create) \
+    PAUSEABLE_ONCE(smt_snapshot_mount_pause_before_publish) \
+    ONCE(smt_snapshot_mount_fail_between_batches) \
+    ONCE(smt_snapshot_mount_drop_fail_after_pin) \
+    PAUSEABLE(smt_snapshot_mount_pause_part_load) \
     REGULAR(transaction_force_unknown_state_after_commit) \
     ONCE(attach_to_group_failure) \
     ONCE(thread_group_switcher_post_attach_failure) \

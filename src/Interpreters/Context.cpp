@@ -1486,6 +1486,9 @@ ContextData::ContextData(const ContextData &o) :
     parallel_replicas_group_uuid(o.parallel_replicas_group_uuid),
     block_marshalling_callback(o.block_marshalling_callback),
     is_under_restore(o.is_under_restore),
+#if CLICKHOUSE_CLOUD
+    snapshot_mount_provenance_to_persist(o.snapshot_mount_provenance_to_persist),
+#endif
     client_protocol_version(o.client_protocol_version),
     partition_id_to_max_block(o.partition_id_to_max_block),
     query_access_info(std::make_shared<QueryAccessInfo>(*o.query_access_info)),
@@ -9464,15 +9467,13 @@ Poco::Timespan HTTPContext::getSendTimeout() const
 
 
 #if CLICKHOUSE_CLOUD
-/// The Context members that Context.h declares under CLICKHOUSE_CLOUD. The features behind them (snapshot mounts, Shared Catalog,
-/// stateless workers) are not supported in this build.
 void Context::setSnapshotMountProvenanceToPersist(std::shared_ptr<const SnapshotMountProvenance> provenance)
 {
-    /// computeSnapshotMountProvenance() never produces one in this build.
-    if (provenance)
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Restoring a table as a mount of a snapshot is not supported in this build");
+    snapshot_mount_provenance_to_persist = std::move(provenance);
 }
 
+/// The Context members that Context.h declares under CLICKHOUSE_CLOUD. The features behind them (Shared Catalog, stateless workers)
+/// are not supported in this build.
 void Context::setVersionToWaitSharedCatalog(UInt64) const
 {
     throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Shared Catalog is not supported in this build");

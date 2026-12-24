@@ -1229,7 +1229,9 @@ static StoragePtr create(const StorageFactory::Arguments & args)
             context,
             date_column_name,
             merging_params,
-            std::move(storage_settings));
+            std::move(storage_settings),
+            /// Only a table that is created now (RESTORE creates it with SECONDARY_CREATE): an attached one finds its source in Keeper.
+            args.mode < LoadingStrictnessLevel::ATTACH ? args.getLocalContext()->getSnapshotMountProvenanceToPersist() : nullptr);
     }
 #endif
 

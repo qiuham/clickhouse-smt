@@ -2,6 +2,7 @@
 
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
 #include <Common/Logger.h>
+#include <Common/ZooKeeper/ZooKeeper.h>
 #include <base/types.h>
 
 #include <atomic>
@@ -54,6 +55,9 @@ private:
     SharedMergeTreeStartupResult runImpl(bool user_restart = false);
     SharedMergeTreeStartupResult tryStartup();
     void activateReplica();
+    /// The pin of a table that mounts a snapshot does not exist, or it is another one. Wakes this thread up when the pin is removed.
+    /// An error of Keeper is not an answer: false.
+    bool isSnapshotMountPinLost(const zkutil::ZooKeeperPtr & zookeeper);
     void partialShutdown(bool part_of_full_shutdown = false);
     void setReadonly(bool on_shutdown = false);
     void setNotReadonly();

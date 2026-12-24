@@ -194,6 +194,7 @@ namespace
     M(Bool, allow_azure_native_copy) \
     M(Bool, allow_s3_native_copy) \
     M(Bool, snapshot_from_current_service) \
+    M(Bool, mount_readonly_parts_from_snapshot) \
     M(Bool, use_same_s3_credentials_for_base_backup) \
     M(Bool, use_same_password_for_base_backup) \
     M(Bool, restore_broken_parts_as_detached) \

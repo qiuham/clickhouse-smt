@@ -7,6 +7,7 @@
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
+#include <Storages/SharedMergeTree/KeeperMultiRead.h>
 #include <Storages/StorageSharedMergeTree.h>
 
 #include <algorithm>
@@ -388,6 +389,93 @@ SnapshotMountHolderRemoval removeOrphanSnapshotMountHolder(
     if (zkutil::getFailedOpIndex(code, responses) < fence.size())
         return SnapshotMountHolderRemoval::FenceFailed;
     return code == Coordination::Error::ZNONODE ? SnapshotMountHolderRemoval::Removed : SnapshotMountHolderRemoval::Kept;
+}
+
+size_t getSnapshotMountBatchBytes(const zkutil::ZooKeeper & zookeeper)
+{
+    const size_t max_request_size = zookeeper.getArgs().max_request_size;
+    return max_request_size ? std::max<size_t>(1024, max_request_size / 2) : 512 * 1024;
+}
+
+void removeSnapshotMountHolders(
+    const zkutil::ZooKeeperPtr & zookeeper, const String & source_table_uuid, const SnapshotMountHolder & mount, const LoggerPtr & log)
+{
+    const String table_root = std::string(SNAPSHOT_ROOT_PATH) + "/" + source_table_uuid;
+    Strings parts;
+    const auto list_code = zookeeper->tryGetChildren(table_root, parts);
+    if (list_code == Coordination::Error::ZNONODE)
+        return;
+    if (list_code != Coordination::Error::ZOK)
+        throw zkutil::KeeperException::fromPath(list_code, table_root);
+
+    const String holder_name = snapshotMountHolderName(mount.mount_id);
+    const String expected_data = serializeSnapshotMountHolder(mount);
+    Strings paths;
+    paths.reserve(parts.size());
+    for (const auto & part : parts)
+        paths.push_back(table_root + "/" + part + "/" + holder_name);
+    const auto nodes = tryGetInBatches(zookeeper, paths);
+
+    struct Held
+    {
+        size_t part_index;
+        int32_t version;
+    };
+    std::vector<Held> held;
+    for (size_t i = 0; i < parts.size(); ++i)
+    {
+        if (nodes[i].error == Coordination::Error::ZNONODE)
+            continue;
+        if (nodes[i].error != Coordination::Error::ZOK)
+            throw zkutil::KeeperException::fromPath(nodes[i].error, paths[i]);
+        if (nodes[i].data == expected_data)
+            held.push_back({i, nodes[i].stat.version});
+        else
+            LOG_WARNING(log, "Holder {} is malformed; leaving it alone", paths[i]);
+    }
+
+    const size_t max_batch_bytes = getSnapshotMountBatchBytes(*zookeeper);
+    for (size_t begin = 0; begin < held.size();)
+    {
+        Coordination::Requests ops;
+        Coordination::Responses responses;
+        zkutil::addCheckNotExistsRequest(ops, *zookeeper, snapshotMountPinPath(mount.snapshot_id, mount.mount_id));
+        zkutil::addCheckNotExistsRequest(ops, *zookeeper, snapshotMountGuardPath(mount.mount_id));
+        const size_t fence_size = ops.size();
+        size_t bytes = 0;
+        size_t end = begin;
+        for (; end < held.size() && bytes < max_batch_bytes; ++end)
+        {
+            const String & path = paths[held[end].part_index];
+            ops.emplace_back(zkutil::makeRemoveRequest(path, held[end].version));
+            bytes += estimateSnapshotMountRequestBytes(path.size());
+        }
+
+        const auto code = zookeeper->tryMulti(ops, responses);
+        if (code != Coordination::Error::ZOK)
+        {
+            if (zkutil::getFailedOpIndex(code, responses) < fence_size)
+            {
+                LOG_INFO(log, "Mount {} of snapshot {} exists or is being created, its holders stay", mount.mount_id, mount.snapshot_id);
+                return;
+            }
+            /// Usually the reclaimer has just removed some of them.
+            LOG_DEBUG(log, "Holders of mount {} are changed concurrently ({}), removing them one by one", mount.mount_id, code);
+            for (size_t i = begin; i < end; ++i)
+                removeOrphanSnapshotMountHolder(zookeeper, paths[held[i].part_index], mount, held[i].version);
+        }
+        begin = end;
+    }
+
+    /// Usually the lock of the snapshot is still there. Otherwise nobody else would remove the parent, and the source table could
+    /// not be dropped.
+    Strings parents;
+    for (const auto & holder : held)
+        parents.push_back(table_root + "/" + parts[holder.part_index]);
+    const auto stats = existsInBatches(zookeeper, parents);
+    for (size_t i = 0; i < parents.size(); ++i)
+        if (stats[i].error == Coordination::Error::ZOK && stats[i].stat.numChildren == 0)
+            removeEmptySnapshotLockParent(zookeeper, parents[i], table_root);
 }
 
 std::optional<std::vector<SnapshotLockChild>> readSnapshotLockChildren(

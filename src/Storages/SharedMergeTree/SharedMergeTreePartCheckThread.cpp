@@ -563,6 +563,9 @@ void SharedMergeTreePartCheckThread::runImpl()
     /// block 4). The M7 backoff and warning still run.
     if (storage.is_readonly || storage.shutdown_called)
         return;
+    /// A broken part belongs to the source table and is repaired there. This table has nothing to detach it to.
+    if (storage.isSnapshotMount())
+        return;
     const auto settings = storage.getSettings();
     const UInt64 max_parts = (*settings)[MergeTreeSetting::shared_merge_tree_max_suspicious_broken_parts];
     const UInt64 max_bytes = (*settings)[MergeTreeSetting::shared_merge_tree_max_suspicious_broken_parts_bytes];

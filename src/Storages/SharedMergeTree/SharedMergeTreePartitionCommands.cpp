@@ -87,6 +87,7 @@ namespace ErrorCodes
     extern const int NO_SUCH_DATA_PART;
     extern const int PART_IS_TEMPORARILY_LOCKED;
     extern const int SUPPORT_IS_DISABLED;
+    extern const int TABLE_IS_PERMANENTLY_READ_ONLY;
     extern const int TABLE_IS_READ_ONLY;
     extern const int TIMEOUT_EXCEEDED;
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
@@ -124,6 +125,10 @@ void assertWritable(const StorageSharedMergeTree & table)
 {
     if (table.isTableReadOnly() || table.getSharedPathOnDisk().empty())
         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Table {} is in readonly mode", table.getStorageID().getNameForLogs());
+    /// alterPartition() refuses all the commands of such a table already.
+    if (table.isSnapshotMount())
+        throw Exception(ErrorCodes::TABLE_IS_PERMANENTLY_READ_ONLY,
+            "Table {} mounts the parts of a lightweight snapshot, it cannot be changed", table.getStorageID().getNameForLogs());
 }
 
 /// Cross-table commands need the same Keeper metadata disk (design 5.12: the disk names may differ).
@@ -1058,6 +1063,11 @@ void StorageSharedMergeTree::commitDatabaseDDLAlone(DatabaseDDLOperations & data
 void StorageSharedMergeTree::checkAlterPartitionIsPossible(
     const PartitionCommands & commands, const StorageMetadataPtr & metadata_snapshot, const Settings & settings, ContextPtr local_context) const
 {
+    /// A mounted table is permanently read-only: refuse every partition command before the generic checks (which would
+    /// report, for example, a not empty partition for FORGET PARTITION instead).
+    if (isSnapshotMount())
+        throw Exception(ErrorCodes::TABLE_IS_PERMANENTLY_READ_ONLY,
+            "Table {} mounts the parts of a lightweight snapshot, it cannot be changed", getStorageID().getNameForLogs());
     MergeTreeData::checkAlterPartitionIsPossible(commands, metadata_snapshot, settings, local_context);
 
     /// always_use_copy_instead_of_hardlinks = 1 is refused for the whole statement before its first command runs: a

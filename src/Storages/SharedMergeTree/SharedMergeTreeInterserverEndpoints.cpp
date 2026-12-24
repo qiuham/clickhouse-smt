@@ -593,7 +593,7 @@ void SharedMergeTreeMetadataCacheHintEndpoint::processQuery(const HTMLForm & par
         && request.expected_generation == my_generation
         && partRecordMatches(storage, request.partition_id, request.part_name, request.record_czxid, request.metadata_version))
     {
-        const String part_path = fs::path(storage.getSharedPathOnDisk()) / request.part_name;
+        const String part_path = fs::path(storage.getPartsRootOnDisk()) / request.part_name;
         found = metadata_storage->exportCacheSubtree(part_path, serialized);
     }
     out << "found: " << (found ? 1 : 0) << "\n";
@@ -652,7 +652,7 @@ void SharedMergeTreeDataPartsFetchEndpoint::processQuery(const HTMLForm & params
         && request.expected_generation == response.source_generation
         && partRecordMatches(storage, request.partition_id, request.part_name, request.record_czxid, request.metadata_version))
     {
-        const String part_path = fs::path(storage.getSharedPathOnDisk()) / request.part_name;
+        const String part_path = fs::path(storage.getPartsRootOnDisk()) / request.part_name;
         String serialized;
         if (metadata_storage->exportCacheSubtree(part_path, serialized))
         {

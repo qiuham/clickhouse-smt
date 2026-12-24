@@ -6,9 +6,10 @@
 /// CLICKHOUSE_CLOUD (IBackup.h, BackupImpl.h, BackupsWorker.h) and of BackupsHelper.h.
 ///
 /// 6a implements the producer loop elsewhere (SnapshotCreationGuard, BackupEntryFromSnapshot, StorageSharedMergeTree);
-/// this file implements the unlock orchestration (6c design 6) and the copy by object key of a RESTORE (6b), and keeps the
-/// later milestone (6c mount provenance) as throwing / nullptr stubs.
+/// this file implements the unlock orchestration (6c design 6), the copy by object key of a RESTORE (6b), and the checks of a RESTORE
+/// that mounts the parts of a snapshot (6c design 2).
 
+#include <Access/Common/AccessType.h>
 #include <Backups/BackupFactory.h>
 #include <Backups/BackupFileInfo.h>
 #include <Backups/BackupIO.h>
@@ -17,6 +18,7 @@
 #include <Backups/BackupsHelper.h>
 #include <Backups/BackupsWorker.h>
 #include <Backups/IBackup.h>
+#include <Backups/RestoreSettings.h>
 #include <Backups/SnapshotCommon.h>
 #include <Backups/SnapshotMountCleanup.h>
 #include <Common/Exception.h>
@@ -27,13 +29,22 @@
 #include <Common/quoteString.h>
 #include <Core/UUID.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
+#include <Core/Settings.h>
+#include <Databases/IDatabase.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/getKeeperMetadataStorage.h>
 #include <Disks/IDisk.h>
 #include <IO/ReadBufferFromFileBase.h>
 #include <IO/WriteBufferFromFileBase.h>
 #include <IO/WriteHelpers.h>
+#include <IO/ReadHelpers.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/DatabaseCatalog.h>
 #include <Parsers/ASTAlterQuery.h>
+#include <Parsers/ASTCreateQuery.h>
+#include <Parsers/ASTFunction.h>
 #include <Parsers/ASTSystemQuery.h>
+#include <Storages/SharedMergeTree/KeeperMultiRead.h>
+#include <Storages/StorageProxy.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <base/scope_guard.h>
 #include <base/sleep.h>
@@ -46,11 +57,17 @@
 namespace DB
 {
 
+namespace Setting
+{
+    extern const SettingsBool restore_replicated_merge_tree_to_shared_merge_tree;
+}
+
 namespace ErrorCodes
 {
     extern const int ABORTED;
     extern const int BACKUP_DAMAGED;
     extern const int BAD_ARGUMENTS;
+    extern const int CANNOT_RESTORE_TABLE;
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
     extern const int PART_IS_TEMPORARILY_LOCKED;
@@ -505,16 +522,195 @@ BackupMutablePtr BackupsWorker::openBackupForUnlockSnapshot(const BackupInfo & b
     return BackupFactory::instance().createBackup(params);
 }
 
-SnapshotMountProvenancePtr computeSnapshotMountProvenance(
-    const RestoreSettings &,
-    const BackupPtr &,
-    const BackupInfo &,
-    const ContextPtr &,
-    const ASTCreateQuery &,
-    const String &,
-    const String &)
+namespace
 {
-    return nullptr;
+
+String withoutTrailingSlashes(String str)
+{
+    while (str.size() > 1 && str.back() == '/')
+        str.pop_back();
+    return str;
+}
+
+}
+
+void checkSnapshotMountSettings(const RestoreSettings & restore_settings)
+{
+    if (!restore_settings.snapshot_from_current_service)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "The setting mount_readonly_parts_from_snapshot requires snapshot_from_current_service = 1");
+    if (restore_settings.internal || !restore_settings.cluster_host_ids.empty())
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The setting mount_readonly_parts_from_snapshot is not supported with ON CLUSTER");
+}
+
+SnapshotMountBackup readSnapshotMountBackup(
+    const IBackup & backup, const String & data_path_in_backup, const ContextPtr & context, const String & table_name)
+{
+    SnapshotMountBackup res;
+
+    /// As MergeTreeData::restorePartsFromBackup.
+    res.part_names = backup.listFiles(data_path_in_backup, /*recursive=*/ false);
+    std::erase(res.part_names, "mutations");
+    if (res.part_names.empty())
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "Table {} has no parts in the backup, there is nothing to mount: restore it without mount_readonly_parts_from_snapshot, "
+            "or exclude it with EXCEPT", table_name);
+    for (const auto & part_name : res.part_names)
+        if (!MergeTreePartInfo::tryParsePartName(part_name, MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING))
+            throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE, "File name {}/{} is not a part's name", data_path_in_backup, part_name);
+
+    res.snapshot_id = backup.getBackupId();
+    res.backup_uuid = toString(backup.getUUID());
+    Coordination::Stat stat;
+    if (!isValidSnapshotId(res.snapshot_id) || !context->getZooKeeper()->exists(snapshotCommittedPath(res.snapshot_id), &stat))
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "The backup (id '{}') is not a lightweight snapshot of this service, or the snapshot is unlocked already: "
+            "its parts cannot be mounted", res.snapshot_id);
+    res.committed_czxid = stat.czxid;
+    return res;
+}
+
+std::shared_ptr<StorageSharedMergeTree> getSnapshotMountSourceTable(const String & source_table_uuid, const ContextPtr & context)
+{
+    StoragePtr storage;
+    if (!source_table_uuid.empty())
+        if (const auto uuid = parseFromString<UUID>(source_table_uuid); uuid != UUIDHelpers::Nil)
+            storage = DatabaseCatalog::instance().tryGetByUUID(uuid).second;
+
+    /// Before anything else is told about the table.
+    if (storage)
+        context->checkAccess(AccessType::SELECT, storage->getStorageID());
+
+    auto table = castStorage<StorageSharedMergeTree>(storage, DeferredTable::Load);
+    if (!table)
+        throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
+            "The source SharedMergeTree table (UUID '{}') is not attached on this server, its parts cannot be mounted. Attach it, or "
+            "restore the table without mount_readonly_parts_from_snapshot", source_table_uuid);
+    return table;
+}
+
+std::optional<String> readSnapshotMountDisk(const DiskPtr & disk, SnapshotMountSourceInfo & info)
+{
+    /// Sees through a `cache` disk.
+    const auto * metadata_storage = getKeeperMetadataStorage(disk);
+    if (!metadata_storage)
+        return fmt::format("disk {} does not keep its metadata in Keeper", disk->getName());
+    if (disk->getDataSourceDescription().is_encrypted)
+        return fmt::format("disk {} is encrypted", disk->getName());
+
+    const auto object_storage = disk->getObjectStorage();
+    const auto object_storage_type = object_storage->getType();
+    if (object_storage_type != ObjectStorageType::S3 && object_storage_type != ObjectStorageType::Azure)
+        return fmt::format("disk {} is neither on S3 nor on Azure", disk->getName());
+    info.object_storage_type = object_storage_type == ObjectStorageType::S3 ? "S3" : "Azure";
+    info.metadata_type = "Keeper";
+    info.metadata_zookeeper_name = metadata_storage->getZooKeeperName();
+    info.metadata_zookeeper_path = withoutTrailingSlashes(metadata_storage->getZooKeeperPath());
+    info.objects_namespace = object_storage->getObjectsNamespace();
+    info.endpoint = withoutTrailingSlashes(object_storage->getDescription());
+    return std::nullopt;
+}
+
+void checkSnapshotMountDiskOfBackup(const SnapshotMountSourceInfo & info, const IBackup & backup)
+{
+    /// A snapshot whose files are all inline does not name them.
+    const String endpoint = withoutTrailingSlashes(backup.getOriginalEndpoint());
+    const String objects_namespace = backup.getOriginalNamespace();
+    if ((!endpoint.empty() && endpoint != info.endpoint) || (!objects_namespace.empty() && objects_namespace != info.objects_namespace))
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "The snapshot was taken from endpoint '{}' and namespace '{}', but the parts of the source table are in endpoint '{}' and "
+            "namespace '{}'", endpoint, objects_namespace, info.endpoint, info.objects_namespace);
+}
+
+SnapshotMountProvenancePtr computeSnapshotMountProvenance(
+    const RestoreSettings & restore_settings,
+    const BackupPtr & backup,
+    const BackupInfo & /*backup_info*/,
+    const ContextPtr & context,
+    const ASTCreateQuery & create_query,
+    const String & data_path_in_backup,
+    const String & source_table_uuid)
+{
+    if (!restore_settings.mount_readonly_parts_from_snapshot || !restore_settings.shouldRestoreTableData())
+        return nullptr;
+
+    checkSnapshotMountSettings(restore_settings);
+
+    const String table_name = StorageID(create_query).getNameForLogs();
+    auto engine_of = [](const ASTStorage * storage) { return storage && storage->engine ? storage->engine->name : String(); };
+    const bool has_inner_table = create_query.is_materialized_view_with_inner_table();
+    String engine = engine_of(create_query.storage);
+    String inner_engine;
+    if (has_inner_table)
+    {
+        inner_engine = engine.empty() ? engine_of(create_query.getTargetInnerEngine(ViewTarget::To)) : engine;
+        engine.clear();
+    }
+    switch (computeSnapshotMountEngineDecision(
+        engine, inner_engine, context->getSettingsRef()[Setting::restore_replicated_merge_tree_to_shared_merge_tree]))
+    {
+        case SnapshotMountEngineDecision::NotShared:
+            return nullptr;
+        case SnapshotMountEngineDecision::ReplicatedAsShared:
+            throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                "Table {} is a Replicated table in the backup: its parts were copied to the snapshot and cannot be mounted. Restore it "
+                "without mount_readonly_parts_from_snapshot, or without restore_replicated_merge_tree_to_shared_merge_tree", table_name);
+        case SnapshotMountEngineDecision::ViewWithSharedInnerTable:
+            throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+                "Materialized view {} has an inner SharedMergeTree table, mount_readonly_parts_from_snapshot does not support that",
+                table_name);
+        case SnapshotMountEngineDecision::Mount:
+            break;
+    }
+
+    /// The CREATE query of a Replicated database is executed by a DDL worker, with a context that knows nothing about the mount.
+    const auto database = DatabaseCatalog::instance().getDatabase(create_query.getDatabase());
+    if (database->getEngineName() != "Atomic")
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+            "Table {} cannot be restored with mount_readonly_parts_from_snapshot: the engine of its database is {}, only Atomic is supported",
+            table_name, database->getEngineName());
+
+    auto from_backup = readSnapshotMountBackup(*backup, data_path_in_backup, context, table_name);
+    const auto source_table = getSnapshotMountSourceTable(source_table_uuid, context);
+
+    auto provenance = std::make_shared<SnapshotMountProvenance>();
+    auto & source = provenance->source;
+    source.snapshot_id = std::move(from_backup.snapshot_id);
+    source.committed_czxid = from_backup.committed_czxid;
+    source.backup_uuid = std::move(from_backup.backup_uuid);
+    source.source_table_uuid = source_table_uuid;
+    source.source_path_on_disk = source_table->getSharedPathOnDisk();
+    provenance->part_names = std::move(from_backup.part_names);
+
+    const String source_name = source_table->getStorageID().getNameForLogs();
+    if (source.source_path_on_disk.empty())
+        throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
+            "The source table {} has not read its directory from Keeper yet, its parts cannot be mounted now", source_name);
+    if (!isSafeSnapshotMountDiskPath(source.source_path_on_disk))
+        throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
+            "The directory '{}' of the source table {} is not a canonical relative path", source.source_path_on_disk, source_name);
+    if (source_table->isSnapshotMount())
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The source table {} mounts the parts of a snapshot itself", source_name);
+    if (const auto reason = readSnapshotMountDisk(source_table->getSharedDisk(), source))
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The parts of the source table {} cannot be mounted: {}", source_name, *reason);
+    checkSnapshotMountDiskOfBackup(source, *backup);
+
+    /// Only to fail early: the parts are protected later, by the holders, each of which is created together with a check of the lock.
+    Strings locks;
+    locks.reserve(provenance->part_names.size());
+    for (const auto & part_name : provenance->part_names)
+        locks.push_back(snapshotLockChildPath(source_table_uuid, part_name, source.snapshot_id));
+    const auto stats = existsInBatches(context->getZooKeeper(), locks);
+    for (size_t i = 0; i < locks.size(); ++i)
+    {
+        if (stats[i].error == Coordination::Error::ZNONODE)
+            throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
+                "Part {} of the source table {} is not locked by snapshot {} any more, it cannot be mounted",
+                provenance->part_names[i], source_name, source.snapshot_id);
+        if (stats[i].error != Coordination::Error::ZOK)
+            throw zkutil::KeeperException::fromPath(stats[i].error, locks[i]);
+    }
+    return provenance;
 }
 
 }

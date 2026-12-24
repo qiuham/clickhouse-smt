@@ -143,6 +143,8 @@ private:
 
 #if CLICKHOUSE_CLOUD
     String getObjectKey(const String & file_name) const override;
+    String getOriginalNamespace() const override { return original_namespace; }
+    String getOriginalEndpoint() const override { return original_endpoint; }
 #else
     String getObjectKey(const String & file_name) const;
 #endif

@@ -5,6 +5,7 @@
 #include <Common/ZooKeeper/Types.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 
+#include <algorithm>
 #include <optional>
 #include <vector>
 
@@ -105,6 +106,17 @@ enum class SnapshotMountHolderRemoval : UInt8
 SnapshotMountHolderRemoval removeOrphanSnapshotMountHolder(
     const zkutil::ZooKeeperPtr & zookeeper, const String & holder_path, const SnapshotMountHolder & holder, int32_t holder_version,
     const Coordination::Requests & fence = {});
+
+/// The requests of the mounts are committed in batches of about this size: half of what one request may have.
+size_t getSnapshotMountBatchBytes(const zkutil::ZooKeeper & zookeeper);
+/// The estimate of one request in a batch, with the rest of it that is not the path and the data.
+inline size_t estimateSnapshotMountRequestBytes(size_t path_and_data_bytes) { return std::max<size_t>(256, path_and_data_bytes + 64); }
+
+/// Removes all holders of one mount under the lock tree of its source table, and the lock parents this leaves empty. For the DROP
+/// of the mounted table and for a creation that failed; as for everybody, only if neither the pin nor the guard exists.
+/// It looks for the holders in the lock tree: the parts of a table whose data was not published are not in its `parts`.
+void removeSnapshotMountHolders(
+    const zkutil::ZooKeeperPtr & zookeeper, const String & source_table_uuid, const SnapshotMountHolder & mount, const LoggerPtr & log);
 
 /// A child of a lock parent `{table_uuid}/{part}`: a snapshot lock, or a holder of a mount.
 struct SnapshotLockChild

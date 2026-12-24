@@ -70,6 +70,7 @@ namespace ErrorCodes
 {
     extern const int ABORTED;
     extern const int CANNOT_ASSIGN_ALTER;
+    extern const int TABLE_IS_PERMANENTLY_READ_ONLY;
     extern const int TABLE_IS_READ_ONLY;
     extern const int UNFINISHED;
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
@@ -244,6 +245,25 @@ void StorageSharedMergeTree::setTableStructure(const StorageID & table_id, const
 
 void StorageSharedMergeTree::checkAlterIsPossible(const AlterCommands & commands, ContextPtr local_context) const
 {
+    if (isSnapshotMount())
+    {
+        /// The disk is the one with the parts of the source table, and `table_readonly = 0` would only look as if it did something.
+        auto check_setting = [&](const String & name)
+        {
+            const std::string_view resolved = MergeTreeSettings::resolveName(name);
+            if (resolved == "disk" || resolved == "storage_policy" || resolved == "table_readonly")
+                throw Exception(ErrorCodes::TABLE_IS_PERMANENTLY_READ_ONLY,
+                    "Table {} mounts the parts of a lightweight snapshot, its setting `{}` cannot be changed", getStorageID().getNameForLogs(), name);
+        };
+        for (const auto & command : commands)
+        {
+            for (const auto & change : command.settings_changes)
+                check_setting(change.name);
+            for (const auto & name : command.settings_resets)
+                check_setting(name);
+        }
+    }
+
     MergeTreeData::checkAlterIsPossible(commands, local_context);
 
     SettingsChanges stated;

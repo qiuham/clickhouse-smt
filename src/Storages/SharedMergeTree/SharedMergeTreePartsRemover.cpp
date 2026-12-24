@@ -197,6 +197,10 @@ static Strings listCondemnedParts(zkutil::ZooKeeper & zookeeper, const String & 
 SharedMergeTreeServerThread::PartJobs SharedMergeTreePartsRemover::collect(Kind kind)
 {
     SharedMergeTreeServerThread::PartJobs jobs;
+    /// A table that mounts a snapshot never owns part directories: its parts are the directories of the source table, under
+    /// another path. Nothing in its own tree may touch a directory (6c design: the whole table is read-only).
+    if (storage.isSnapshotMount())
+        return jobs;
     /// Read-only or shutting down: nothing is kept of an earlier responsibility.
     if (storage.is_readonly || storage.shutdown_called)
     {

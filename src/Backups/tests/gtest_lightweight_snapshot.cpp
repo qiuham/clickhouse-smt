@@ -516,4 +516,55 @@ TEST(LightweightSnapshot, MountPinState)
     EXPECT_EQ(judge(state), State::Valid);
 }
 
+TEST(LightweightSnapshot, MountDiskIdentity)
+{
+    const auto info = makeSourceInfo(mount_a);
+    /// Only the disk is compared.
+    auto other = makeSourceInfo(mount_b);
+    other.snapshot_id = "s2";
+    other.source_path_on_disk = "shared_merge_tree/y";
+    EXPECT_EQ(findSnapshotMountDiskDifference(info, other), "");
+
+    auto difference = [&](String SnapshotMountSourceInfo::* field)
+    {
+        auto copy = info;
+        copy.*field += "x";
+        return findSnapshotMountDiskDifference(info, copy);
+    };
+    EXPECT_EQ(difference(&SnapshotMountSourceInfo::metadata_type), "metadata type");
+    EXPECT_EQ(difference(&SnapshotMountSourceInfo::metadata_zookeeper_name), "Keeper name");
+    EXPECT_EQ(difference(&SnapshotMountSourceInfo::metadata_zookeeper_path), "metadata path in Keeper");
+    EXPECT_EQ(difference(&SnapshotMountSourceInfo::object_storage_type), "object storage type");
+    EXPECT_EQ(difference(&SnapshotMountSourceInfo::objects_namespace), "namespace");
+    EXPECT_EQ(difference(&SnapshotMountSourceInfo::endpoint), "endpoint");
+}
+
+TEST(LightweightSnapshot, MountEngineDecision)
+{
+    using Decision = SnapshotMountEngineDecision;
+    const auto decide = computeSnapshotMountEngineDecision;
+
+    for (const bool as_shared : {false, true})
+    {
+        EXPECT_EQ(decide("SharedMergeTree", "", as_shared), Decision::Mount);
+        EXPECT_EQ(decide("SharedReplacingMergeTree", "", as_shared), Decision::Mount);
+        EXPECT_EQ(decide("MergeTree", "", as_shared), Decision::NotShared);
+        EXPECT_EQ(decide("Log", "", as_shared), Decision::NotShared);
+        /// A view with a target table, and a view with an inner table.
+        EXPECT_EQ(decide("", "", as_shared), Decision::NotShared);
+        EXPECT_EQ(decide("", "MergeTree", as_shared), Decision::NotShared);
+        EXPECT_EQ(decide("", "SharedAggregatingMergeTree", as_shared), Decision::ViewWithSharedInnerTable);
+    }
+    EXPECT_EQ(decide("ReplicatedMergeTree", "", false), Decision::NotShared);
+    EXPECT_EQ(decide("ReplicatedMergeTree", "", true), Decision::ReplicatedAsShared);
+    EXPECT_EQ(decide("", "ReplicatedMergeTree", false), Decision::NotShared);
+    EXPECT_EQ(decide("", "ReplicatedMergeTree", true), Decision::ReplicatedAsShared);
+}
+
+TEST(LightweightSnapshot, MountRequestEstimate)
+{
+    EXPECT_EQ(estimateSnapshotMountRequestBytes(0), 256u);
+    EXPECT_EQ(estimateSnapshotMountRequestBytes(1000), 1064u);
+}
+
 #endif
