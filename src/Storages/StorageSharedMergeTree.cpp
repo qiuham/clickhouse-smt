@@ -54,6 +54,7 @@
 #include <Backups/IRestoreCoordination.h>
 #include <Backups/RestorerFromBackup.h>
 #include <Backups/SnapshotCommon.h>
+#include <Backups/SnapshotCreationGuard.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
 #include <Common/ZooKeeper/ZooKeeperRetries.h>
 #include <Databases/DatabasesCommon.h>
@@ -197,7 +198,7 @@ namespace
 {
 
 /// The atomic establishment of one part lock (design 4.1, stage 2): parent + first child in one multi, or
-/// check(parent instance) + create(child) when the parent exists. The `<table_uuid>` directory is created lazily (design 3.3).
+/// check(parent instance) + create(child) when the parent exists. The `{table_uuid}` directory is created lazily (design 3.3).
 /// Returns the instances the rollback and the revalidation need.
 struct EstablishedSnapshotLock
 {
@@ -289,7 +290,7 @@ EstablishedSnapshotLock establishSnapshotPartLock(
             continue;   /// The parent appeared concurrently: fall back to the "parent exists" path.
         if (code == Coordination::Error::ZNONODE)
         {
-            /// `<table_uuid>` is missing (design 3.3): create it lazily and retry; only ZOK/ZNODEEXISTS are tolerable.
+            /// `{table_uuid}` is missing (design 3.3): create it lazily and retry; only ZOK/ZNODEEXISTS are tolerable.
             const auto create_code = zookeeper->tryCreate(table_root, "", zkutil::CreateMode::Persistent);
             if (create_code != Coordination::Error::ZOK && create_code != Coordination::Error::ZNODEEXISTS)
                 throw zkutil::KeeperException::fromPath(create_code, table_root);
@@ -311,14 +312,14 @@ std::optional<String> singleObjectKey(const DiskPtr & disk, const String & file_
     return objects[0].remote_path;
 }
 
-/// The namespace of the source object storage (`<original_namespace>` of the manifest).
+/// The namespace of the source object storage (`{original_namespace}` of the manifest).
 String objectStorageNamespace(const DiskPtr & disk)
 {
     const auto storage = disk->getObjectStorage();
     return storage ? storage->getObjectsNamespace() : String();
 }
 
-/// The endpoint of the source object storage (`<original_endpoint>` of the manifest). Self-defined: `getDescription()` is the
+/// The endpoint of the source object storage (`{original_endpoint}` of the manifest). Self-defined: `getDescription()` is the
 /// endpoint for S3; the exact spelling only needs to identify the source for the later 6b restore.
 String objectStorageEndpoint(const DiskPtr & disk)
 {
@@ -364,7 +365,7 @@ zkutil::EphemeralNodeHolderPtr acquireSnapshotCommitMutex(
 /// the truly expired entries (elapsed >= ms); entries still inside their postpone window are kept even above the limit.
 constexpr size_t LOCAL_MERGED_PARTS_SOFT_LIMIT = 1024;
 
-/// A table without its own storage policy or disk lives on the disk of <shared_merge_tree><disk> (design 5.1). Only for
+/// A table without its own storage policy or disk lives on the disk of {shared_merge_tree}{disk} (design 5.1). Only for
 /// complete settings: a default disk set earlier would hide a storage policy applied after it.
 void setSharedMergeTreeDisk(MergeTreeSettings & settings, const ContextPtr & context)
 {
@@ -1068,7 +1069,7 @@ String StorageSharedMergeTree::createTableAndReplicaIfNotExist(const StorageMeta
             }
         }
 
-        /// Parents before children (design 5.1). Partitions (parts/<p>, block_numbers/<p>) come with their first block number.
+        /// Parents before children (design 5.1). Partitions (parts/{p}, block_numbers/{p}) come with their first block number.
         /// The directory of the table on the shared disk does not depend on the local path of any replica: the local path
         /// of a dropped table is removed by DatabaseCatalog on every disk, which must not touch the shared data.
         const String path_on_disk = fs::path("shared_merge_tree") / toString(UUIDHelpers::generateV4()) / "";
@@ -2224,7 +2225,7 @@ void StorageSharedMergeTree::drop()
     }
 
     /// The DROP gate of design 4.7: acquire the commit mutex shared with the snapshot commit, then refuse the DROP when this
-    /// table still has live snapshot locks (also in-progress ones: they are written under `<table_uuid>` before the commit).
+    /// table still has live snapshot locks (also in-progress ones: they are written under `{table_uuid}` before the commit).
     /// The mutex stays held through `dropReplica` (and `removeTableNodesFromZooKeeper`), so a snapshot that starts meanwhile
     /// cannot pass its revalidation and commit between the lock check and the removal; it is released by RAII at the end.
     /// The wait is cancellable only by the query itself (a cancelled DROP) and by the Keeper session: the table's own
@@ -4151,7 +4152,7 @@ void StorageSharedMergeTree::attachRestoredParts(MutableDataPartsVector && parts
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::attachRestoredParts");
     auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), false);
 
-    /// Each restored part is already a committed directory `tmp_restore_<name>-<rand>` (no active transaction, so it cannot go
+    /// Each restored part is already a committed directory `tmp_restore_{name}-{rand}` (no active transaction, so it cannot go
     /// through SharedMergeTreeSink::commitPart / tryCommitTransaction): publish it through the shared ATTACH path - a new block
     /// number, the directory moved under it in one disk transaction, the record, the notifications and the lock removal in one
     /// Keeper multi. The publish stage is the same as ATTACH PART; only the inputs differ.

@@ -791,7 +791,7 @@ void InterpreterAlterQuery::addRequiredAccessForModifyQuerySQLSecurity(
     if (*metadata_snapshot->sql_security_type != SQLSecurityType::DEFINER || !metadata_snapshot->definer)
         return;
 
-    /// `processSQLSecurityOption` stores an ephemeral definer as a clone named `<user>:definer`, and the grant is
+    /// `processSQLSecurityOption` stores an ephemeral definer as a clone named `{user}:definer`, and the grant is
     /// held on the user it was cloned from. A real user can have the same suffix, so strip it only when the base
     /// user is ephemeral, which is the condition under which the clone is made.
     String definer_name = *metadata_snapshot->definer;
@@ -853,7 +853,7 @@ AccessRightsElements InterpreterAlterQuery::getRequiredAccessForCommand(
             /// Setting the `_row_exists` lightweight-delete marker to 0 is a delete, not an update:
             /// `DELETE FROM` rewrites to `ALTER ... UPDATE _row_exists = 0`. Govern that exact form by
             /// ALTER DELETE so `DELETE FROM` needs only the documented ALTER DELETE privilege. Any other
-            /// assignment - including `_row_exists = <expr>` that resurrects/edits the deletion mask -
+            /// assignment - including `_row_exists = {expr}` that resurrects/edits the deletion mask -
             /// stays a real update requiring ALTER UPDATE. The shortcut applies only when `_row_exists`
             /// is the hidden virtual marker (not an ordinary physical column on some other engine).
             std::vector<std::string_view> updated_columns;
@@ -1022,7 +1022,7 @@ AccessRightsElements InterpreterAlterQuery::getRequiredAccessForCommand(
             required_access.emplace_back(AccessType::ALTER_SETTINGS, database, table);
 
             /// A setting that sends the table's data elsewhere, e.g. the move destination of a queue, is the same data flow as
-            /// `INSERT INTO FUNCTION s3(...) SELECT * FROM <table>`. The creator of the table supplied its source and credentials,
+            /// `INSERT INTO FUNCTION s3(...) SELECT * FROM {table}`. The creator of the table supplied its source and credentials,
             /// so the reading part is `SELECT` on the table. For `ON CLUSTER`, `engine` is empty, so the grants can be checked
             /// without the table.
             if (command.type == ASTAlterCommand::MODIFY_SETTING && command.settings_changes)

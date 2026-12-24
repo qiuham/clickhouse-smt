@@ -770,7 +770,7 @@ void BackupsWorker::doBackup(
     bool is_internal_backup = backup_settings.internal;
 
 #if CLICKHOUSE_CLOUD
-    /// Stage 1 (design 4.1): the RAII guard writes the `in_progress/<id>` marker and owns the rollback + commit of the
+    /// Stage 1 (design 4.1): the RAII guard writes the `in_progress/{id}` marker and owns the rollback + commit of the
     /// part locks for the whole `doBackup` life. The collector writes the locks through it (stage 2); the commit below
     /// (stage 5) is the only path that disarms it.
     std::unique_ptr<SnapshotCreationGuard> snapshot_guard;

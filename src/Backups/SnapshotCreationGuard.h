@@ -32,14 +32,14 @@ enum class SnapshotCommitOutcome : UInt8
 /// non-commit exit rolls them back (the destructor), and the commit multi is the only path that disarms it.
 ///
 /// The guard owns three pieces of shared Keeper state, all created by one session:
-///   - `in_progress/<id>` (ephemeral): the "not committed yet" marker, written in the constructor;
+///   - `in_progress/{id}` (ephemeral): the "not committed yet" marker, written in the constructor;
 ///   - `commit_mutex` (ephemeral): acquired once before the revalidation and released by the commit multi;
 ///   - the part lock children, recorded in `written`.
 class SnapshotCreationGuard
 {
 public:
     /// Creates `/clickhouse/snapshot`, `in_progress` and `committed` lazily, runs the lock-free `max_held_snapshots`
-    /// precheck (optional fast fail), then creates the `in_progress/<id>` marker. Throws when the same id is in
+    /// precheck (optional fast fail), then creates the `in_progress/{id}` marker. Throws when the same id is in
     /// progress (ZNODEEXISTS) or the quick precheck already sees the limit reached.
     SnapshotCreationGuard(
         zkutil::ZooKeeperPtr zookeeper_, const String & snapshot_id_, UInt64 max_held_snapshots_, QueryStatusPtr process_list_element_ = {});
@@ -62,8 +62,8 @@ public:
     /// The authoritative `max_held_snapshots` check, inside the commit mutex: counts only `committed` children.
     void checkMaxHeldSnapshots();
 
-    /// Stage 5: one multi that checks the ownership of `commit_mutex` and `in_progress/<id>`, creates
-    /// `committed/<id>` with the credential-free info and removes both ephemeral markers. Disarms the guard only when the
+    /// Stage 5: one multi that checks the ownership of `commit_mutex` and `in_progress/{id}`, creates
+    /// `committed/{id}` with the credential-free info and removes both ephemeral markers. Disarms the guard only when the
     /// commit is proven to have applied.
     SnapshotCommitOutcome commit(const String & info);
 
@@ -92,7 +92,7 @@ private:
     std::atomic<bool> armed{true};
     std::atomic<bool> owns_mutex{false};
     /// Set by `commit` before it returns DefinitelyFailed: the multi provably did not apply, so this guard's locks are orphaned
-    /// and the rollback must delete them without the `checkNotExists(committed/<id>)` fence (a foreign committed marker of the
+    /// and the rollback must delete them without the `checkNotExists(committed/{id})` fence (a foreign committed marker of the
     /// same id would otherwise keep them alive forever).
     std::atomic<bool> commit_definitely_failed{false};
 

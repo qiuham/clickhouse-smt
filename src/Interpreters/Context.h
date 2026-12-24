@@ -1328,7 +1328,7 @@ public:
     IUserDefinedSQLObjectsStorage & getUserDefinedSQLObjectsStorage();
     void loadOrReloadUserDefinedExecutableFunctions(const Poco::Util::AbstractConfiguration & config);
 
-    /// Load driver definitions from configuration files matching `<user_defined_executable_function_drivers_config>` patterns.
+    /// Load driver definitions from configuration files matching `{user_defined_executable_function_drivers_config}` patterns.
     void loadUserDefinedExecutableFunctionDrivers(const Poco::Util::AbstractConfiguration & config) const;
 
     std::shared_ptr<IWorkloadEntityStorage> getWorkloadEntityStoragePtr() const;
@@ -1544,7 +1544,7 @@ public:
     std::shared_ptr<zkutil::ZooKeeper> getZooKeeper() const;
     /// The server-level lazy pool of ZooKeeper sessions (official setting `max_zookeeper_pooled_connections`, step 11).
     /// `key` (the table's Keeper path) is bound to one fixed slot; the returned generation changes when the session of that
-    /// slot expired and was renewed, or a config reload changed the <zookeeper> section and the slot was rebuilt from the new
+    /// slot expired and was renewed, or a config reload changed the {zookeeper} section and the slot was rebuilt from the new
     /// config (the caller must drop what it cached from the old session and fence again).
     struct PooledZooKeeper
     {
@@ -1972,7 +1972,7 @@ public:
     /// Whether S3 access originating from user SQL must be denied the server's own ambient credentials
     /// (environment, IMDS/IRSA, ECS, instance profile, SSO, AWS config files, role_arn-based STS, and the
     /// GCP OAuth metadata service). Explicitly supplied credentials (in the query, or static keys in a
-    /// named collection or the server `<s3>` config) are unaffected.
+    /// named collection or the server `{s3}` config) are unaffected.
     /// True only in clickhouse-server with the `s3_allow_server_credentials_in_user_queries` setting
     /// disabled (the default). Always false in clickhouse-local, where the user is the operator.
     bool shouldRestrictUserQueryS3Credentials() const;

@@ -48,8 +48,8 @@ Coordination::RequestPtr makeCheckStatRequest(const String & path, int32_t versi
     return zkutil::makeCheckRequest(path, -1, /*not_exists=*/ false, stat);
 }
 
-/// Removes the lock children of `snapshot_id` under one `<table_uuid>` directory (design 4.5), cleaning up the empty parents
-/// and the empty `<table_uuid>` it leaves behind.
+/// Removes the lock children of `snapshot_id` under one `{table_uuid}` directory (design 4.5), cleaning up the empty parents
+/// and the empty `{table_uuid}` it leaves behind.
 ///
 /// The shared scan filter is enforced on every child of a parent before anything is removed: a parent with any unknown /
 /// auxiliary child (not a legal snapshot id, or whose SnapshotLockRecord does not parse) is degraded as a whole and left alone

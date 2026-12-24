@@ -8,8 +8,8 @@ namespace DB
 
 /// A backup entry that references one object of a SharedMergeTree part instead of copying it (docs web/19, design 4.1).
 /// `isFromRemoteFile()` is true, so `buildFileInfoForBackupEntry` records the object key and `writeBackupEntries` skips
-/// copying it (BackupFileInfo.cpp:128-132, BackupsWorker.cpp:891-895). The manifest stores `<object_key>` and, once,
-/// `<original_endpoint>`/`<original_namespace>` (BackupImpl.cpp:557-561).
+/// copying it (BackupFileInfo.cpp:128-132, BackupsWorker.cpp:891-895). The manifest stores `{object_key}` and, once,
+/// `{original_endpoint}`/`{original_namespace}` (BackupImpl.cpp:557-561).
 ///
 /// The entry never reads the object: the read-buffer/checksum entry points throw (they are unreachable because a remote
 /// entry is never read during BACKUP). Only the producer's single-object determination touches the object metadata.

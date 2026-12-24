@@ -15,11 +15,11 @@ namespace DB
 class StorageSharedMergeTree;
 
 /// The Keeper layout of the lightweight-snapshot lock tree (design 3.1).
-/// `/clickhouse/snapshot/` holds three service children and one `<table_uuid>` child per locked table:
-///   in_progress/<snapshot_id>          ephemeral, empty data, written before any part lock
-///   committed/<snapshot_id>            persistent, data = SnapshotCommitRecord; the commit point
+/// `/clickhouse/snapshot/` holds three service children and one `{table_uuid}` child per locked table:
+///   in_progress/{snapshot_id}          ephemeral, empty data, written before any part lock
+///   committed/{snapshot_id}            persistent, data = SnapshotCommitRecord; the commit point
 ///   commit_mutex                       ephemeral, shared by a snapshot commit and a last-replica DROP
-///   <table_uuid>/<part_name>/<snapshot_id>   persistent, data = SnapshotLockRecord
+///   {table_uuid}/{part_name}/{snapshot_id}   persistent, data = SnapshotLockRecord
 inline constexpr std::string_view SNAPSHOT_ROOT_PATH = "/clickhouse/snapshot";
 inline constexpr std::string_view SNAPSHOT_IN_PROGRESS_NAME = "in_progress";
 inline constexpr std::string_view SNAPSHOT_COMMITTED_NAME = "committed";
@@ -188,7 +188,7 @@ struct SnapshotWrittenLock
     String partition_id;
     String part_name;
 
-    /// The lock tree node /clickhouse/snapshot/<uuid>/<part> and its child .../<sid>.
+    /// The lock tree node /clickhouse/snapshot/{uuid}/{part} and its child .../{sid}.
     String parent_path;
     int64_t parent_czxid = 0;
     int32_t parent_version = 0;
@@ -203,7 +203,7 @@ struct SnapshotWrittenLock
     String part_dir_keeper_path;
     int64_t part_dir_czxid = 0;
 
-    /// The table's parts record `parts/<partition>/<name>` (check 4 of the revalidation).
+    /// The table's parts record `parts/{partition}/{name}` (check 4 of the revalidation).
     String parts_record_path;
     int64_t parts_record_czxid = 0;
     int32_t parts_record_version = 0;
@@ -216,7 +216,7 @@ struct SnapshotWrittenLock
 };
 
 /// What the dead-lock reclaimer does with one lock child (design 4.6). Extracted as a pure decision so it is unit-testable
-/// without a Keeper: the live fence (`checkNotExists(committed/<id>)` + `checkNotExists(in_progress/<id>)`) is still added to
+/// without a Keeper: the live fence (`checkNotExists(committed/{id})` + `checkNotExists(in_progress/{id})`) is still added to
 /// the delete multi at run time; this decides the policy from the same inputs.
 enum class ReclaimLockChildDecision : UInt8
 {

@@ -83,7 +83,7 @@ String astToString(const ASTPtr & query)
     return query ? query->formatIgnoringRedundantParentheses() : "";
 }
 
-/// Rewrites `IN PARTITION <expr>` to `IN PARTITION ID <id>` before the command is stored in the entry (design 5.7 item 4):
+/// Rewrites `IN PARTITION {expr}` to `IN PARTITION ID {id}` before the command is stored in the entry (design 5.7 item 4):
 /// the execution on every replica then recomputes the same partition ID, whatever its session settings or time zone.
 void rewritePartitionScopesToIds(MutationCommands & commands, const StorageSharedMergeTree & storage, ContextPtr context)
 {
@@ -942,7 +942,7 @@ void StorageSharedMergeTree::alterImpl(
 void StorageSharedMergeTree::waitForReplicasMetadataVersion(Int32 version, bool only_active, ContextPtr query_context)
 {
     /// Design 5.7: a pure structure ALTER with `alter_sync` 2 (all replicas) or 3 (active ones) waits for
-    /// `replicas/<r>/metadata_version` (official: PR #117365), not over HTTP. An inactive replica is waited for at most
+    /// `replicas/{r}/metadata_version` (official: PR #117365), not over HTTP. An inactive replica is waited for at most
     /// `replication_wait_for_inactive_replica_timeout` (0: not at all, negative: forever).
     const Int64 inactive_timeout = query_context->getSettingsRef()[Setting::replication_wait_for_inactive_replica_timeout];
     const time_t start = time(nullptr);

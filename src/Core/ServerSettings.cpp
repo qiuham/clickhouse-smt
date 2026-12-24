@@ -2314,7 +2314,7 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
         "replicated_merge_tree_paranoid_check_on_startup",
         "test",
         /// Note: a literal top-level `include` key is intentionally NOT allowlisted here.
-        /// `ConfigProcessor::doIncludesRecursive` either throws on an `<include>` element that
+        /// `ConfigProcessor::doIncludesRecursive` either throws on an `{include}` element that
         /// does not carry exactly one substitution attribute (`incl`, `from_env`, `from_zk`)
         /// or removes the node after expanding it, so `include` can never appear as a key of
         /// the merged config this check inspects. The valid substitution forms are handled
@@ -2391,12 +2391,12 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
     /// Do NOT add a blanket `users` prefix here: every legitimate top-level `users_*` key
     /// (`users`, `users_config`, `users_to_ignore_early_memory_limit_check`, ...) is already
     /// covered by `known_keys` (from `ServerSettings`) or by `known_complex_sections`,
-    /// and a prefix would silently accept typos like `<users_cnfig>` (typo of `users_config`).
+    /// and a prefix would silently accept typos like `{users_cnfig}` (typo of `users_config`).
     static const std::vector<String> known_prefixes = {
         "graphite_rollup",
         "http_handlers",
-        /// Per-user HDFS client sections: `<hdfs_USERNAME>` where USERNAME is arbitrary
-        /// (the global `<hdfs>` section is covered by the `hdfs.libhdfs3_conf` setting path).
+        /// Per-user HDFS client sections: `{hdfs_USERNAME}` where USERNAME is arbitrary
+        /// (the global `{hdfs}` section is covered by the `hdfs.libhdfs3_conf` setting path).
         "hdfs",
     };
 
@@ -2447,9 +2447,9 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
     ///
     ///  - `handler_group_paths`: full config prefixes whose rules we scan for `config://`
     ///    references. A handler group is a *prefix*, not necessarily a top-level section:
-    ///    `<protocols><X><handlers>custom.handlers</handlers></X></protocols>` points
+    ///    `{protocols}{X}{handlers}custom.handlers</handlers></X></protocols>` points
     ///    `createHandlerFactory` at the prefix `custom.handlers` (rules live under
-    ///    `<custom><handlers>...</handlers></custom>`), whose top-level section is `custom`.
+    ///    `{custom}{handlers}...</handlers></custom>`), whose top-level section is `custom`.
     ///
     ///  - `referenced_top_level_keys`: the actual top-level section names to exempt from the
     ///    final unknown-key check (always normalized via `top_level_component`).
@@ -2460,7 +2460,7 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
     std::unordered_set<String> handler_group_paths;
     std::unordered_set<String> referenced_top_level_keys;
 
-    /// (a) Handler sections referenced by `<protocols>...<handlers>NAME</handlers>...</protocols>`.
+    /// (a) Handler sections referenced by `{protocols}...{handlers}NAME</handlers>...</protocols>`.
     /// Only HTTP protocol endpoints actually consult `handlers` (see `buildProtocolStackFromConfig`
     /// in `Server.cpp`), so gate the allowlist on `type == "http"` to keep typos in non-HTTP
     /// protocols rejected. The referenced value is a config *prefix*: scan it in full, but exempt
@@ -2483,9 +2483,9 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
                 /// the default `http_handlers` and never reads the named section. Exempting the
                 /// top-level component when the referenced prefix is absent would whitelist a
                 /// misspelled or missing section the server does not consume — a false negative
-                /// (e.g. `<handlers>custom.handlers</handlers>` while the config only has
-                /// `<custom><typo>...</typo></custom>`, so `custom.handlers` does not exist and
-                /// the top-level `<custom>` is a genuine unknown key). Gate the exemption (and
+                /// (e.g. `{handlers}custom.handlers</handlers>` while the config only has
+                /// `{custom}{typo}...</typo></custom>`, so `custom.handlers` does not exist and
+                /// the top-level `{custom}` is a genuine unknown key). Gate the exemption (and
                 /// the `config://` scan below) on the prefix existing, mirroring the consumer.
                 if (!handler_section.empty() && config.has(handler_section))
                 {
@@ -2498,11 +2498,11 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
 
     /// Also scan the default `http_handlers` group for `config://` references. The HTTP handler
     /// factory (`createHTTPHandlerFactory`) consults exactly two handler groups: the default
-    /// `http_handlers`, and the group named by an HTTP protocol's `<handlers>` (already added
+    /// `http_handlers`, and the group named by an HTTP protocol's `{handlers}` (already added
     /// above from the `protocols` block). Any *other* top-level `http_handlers*` section is dead
     /// config the server never reads, so exempting a `config://` payload it references would
     /// whitelist a genuinely unknown top-level key that no server code consumes — a false negative
-    /// (e.g. a stray `<http_handlers_alt>` block referencing `config://<typo>` would mask the typo).
+    /// (e.g. a stray `{http_handlers_alt}` block referencing `config://{typo}` would mask the typo).
     /// Mirror the consumer and scan only the default group here (it is itself exempt as a top-level
     /// key via `known_complex_sections`/`known_prefixes`; it only needs to enter
     /// `handler_group_paths` for the `config://` scan below).
@@ -2521,7 +2521,7 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
     ///
     /// Read `response_content` with `getRawString`, exactly as `createStaticHandlerFactory`
     /// does. `getString` would expand Poco `${...}` references first, so a value like
-    /// `${ref}` (with `<ref>config://payload</ref>` elsewhere) would record `payload` as
+    /// `${ref}` (with `{ref}config://payload</ref>` elsewhere) would record `payload` as
     /// referenced here, while `StaticRequestHandler` sees the raw `${ref}` text and never
     /// reads `payload` — exempting `payload` on that basis is a false negative.
     {
@@ -2547,7 +2547,7 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
                     /// `getRawString(referenced_path, "Ok.\n")`: when the full path is absent it
                     /// serves the default `Ok.\n` and never consumes the referenced section. So a
                     /// `config://payload.suffix` whose exact path `payload.suffix` does not exist
-                    /// must not exempt the top-level `<payload>` — doing so would whitelist a
+                    /// must not exempt the top-level `{payload}` — doing so would whitelist a
                     /// section no server code reads (a false negative). Exempt the top-level
                     /// component only when the full referenced path exists, mirroring the consumer.
                     String referenced_path = value.substr(config_prefix.size());
@@ -2564,20 +2564,20 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
 
     /// (c) Top-level keys that act as substitution sources for `<elem incl="X"/>` references.
     /// An `incl` attribute is resolved by `ConfigProcessor` *exclusively* from the
-    /// `<include_from>` source document (see `doIncludesRecursive`: the lookup is
+    /// `{include_from}` source document (see `doIncludesRecursive`: the lookup is
     /// `getRootNode(include_from)->getNodeByPath(name)`), never from arbitrary top-level keys
     /// of the merged config. The substitution replaces the *contents* of the referencing
     /// element while the element keeps its own name, so an `incl` source tag becomes a
     /// top-level key of the merged config only when the source file is itself merged — i.e.
-    /// when the `<include_from>` source is placed under `config.d/`.
+    /// when the `{include_from}` source is placed under `config.d/`.
     ///
     /// We therefore derive the exemption from the *actual* top-level tags of the parsed
-    /// `<include_from>` source, not from `incl` attribute names: keying off the reference name
+    /// `{include_from}` source, not from `incl` attribute names: keying off the reference name
     /// alone would exempt an unrelated top-level key that merely happens to share a name with
     /// some `incl` reference (even when no such tag exists in the real source), masking exactly
     /// the typo/misplaced-section class this check is meant to catch.
     ///
-    /// The `<include_from>` directive may live in either the main config or the users config
+    /// The `{include_from}` directive may live in either the main config or the users config
     /// (or any `*.d/*` fragment merged into them), so scan all standard config files to collect
     /// the source paths, then exempt every top-level tag of each parsed source.
     {
@@ -2590,35 +2590,35 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
         Poco::XML::DOMParser dom_parser(name_pool);
         std::unordered_set<std::string> include_from_paths;
 
-        /// The server-side `<include_from>` substitution source(s): the single merged value that
+        /// The server-side `{include_from}` substitution source(s): the single merged value that
         /// `ConfigProcessor` actually uses, plus the server's default substitution source. This is
         /// derived from the merged `config` below, *never* from the raw pre-merge fragments: a
-        /// `config.d` fragment may `replace`/`remove` the main config's `<include_from>`, so only the
+        /// `config.d` fragment may `replace`/`remove` the main config's `{include_from}`, so only the
         /// merged value reflects the source `ConfigProcessor` consults (see `processConfig`, which
-        /// reads the single merged `<include_from>` node). `ConfigProcessor` resolves a top-level
+        /// reads the single merged `{include_from}` node). `ConfigProcessor` resolves a top-level
         /// server `<include incl="X"/>` only against this server source, never against the users
         /// config's — so top-level include refs must be resolved against it only. Resolving them
-        /// against a users-config `<include_from>` source, or against a stale/overridden pre-merge
+        /// against a users-config `{include_from}` source, or against a stale/overridden pre-merge
         /// source, would let a genuinely unknown top-level server key pass validation merely because
         /// that other source happens to define a node of the referenced name.
         std::unordered_set<std::string> server_include_from_paths;
 
         /// Reference names of *top-level* `<include incl="X"/>` elements found in the server config
         /// (the main config or a merged `config.d`/`conf.d` fragment). `ConfigProcessor` expands such
-        /// an element by inserting the *children* of node `X` (resolved from the `<include_from>`
+        /// an element by inserting the *children* of node `X` (resolved from the `{include_from}`
         /// source) into the root, so those child tags become real top-level keys of the merged config
         /// even when the source is external and not merged. Collected only from server-config files
-        /// (never the users config, whose `<include>` targets a separate tree).
+        /// (never the users config, whose `{include}` targets a separate tree).
         ///
         /// Known limitation (deliberately fail-open): these references are collected as the *union* of
         /// the top-level `<include .../>` elements seen across the raw pre-merge fragments; the merge's
-        /// `replace`/`remove` semantics on the `<include>` element itself are not replayed. Unlike
-        /// `<include_from>` (whose single merged value survives on the `config` object and is read back
-        /// below), a top-level `<include>` element is *expanded and removed* during processing, so the
+        /// `replace`/`remove` semantics on the `{include}` element itself are not replayed. Unlike
+        /// `{include_from}` (whose single merged value survives on the `config` object and is read back
+        /// below), a top-level `{include}` element is *expanded and removed* during processing, so the
         /// merged `config` no longer contains it and there is nothing to read back — a faithful
-        /// reconstruction would have to replay `ConfigProcessor::merge` (where every `<include>`
+        /// reconstruction would have to replay `ConfigProcessor::merge` (where every `{include}`
         /// collapses to one merge identifier and is consumed positionally). The union therefore
-        /// over-approximates: if a later fragment `replace`s or `remove`s a top-level `<include>`, the
+        /// over-approximates: if a later fragment `replace`s or `remove`s a top-level `{include}`, the
         /// old reference is still resolved and its imported keys stay exempt. This only ever *widens*
         /// the exemption set (a rare false negative — an unknown key colliding with a no-longer-imported
         /// name passes), never rejects a valid config, so it fails open; tightening it is intentionally
@@ -2628,7 +2628,7 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
 
         /// Whether a server-config file contains a *top-level* `<include from_zk="..."/>`. Such an
         /// element imports the children of a ZooKeeper node as top-level keys, but resolving it would
-        /// need a ZooKeeper connection at config-validation time (before `<zookeeper>` itself is
+        /// need a ZooKeeper connection at config-validation time (before `{zookeeper}` itself is
         /// validated), so the imported keys cannot be determined here — the check bails out below.
         /// Same fail-open over-approximation as `top_level_include_refs` above: a later fragment that
         /// `remove`s the `<include from_zk=.../>` is not replayed, so the whole check may still be
@@ -2669,20 +2669,20 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
 
         /// Whether the active users config (or a fragment merged into it) declares
         /// `<include_from from_zk="..."/>`. `ConfigProcessor` resolves that substitution against
-        /// ZooKeeper (`processConfig` runs `doIncludesRecursive` on the `<include_from>` node itself
-        /// before reading its value), which is impossible here — validation runs before `<zookeeper>`
+        /// ZooKeeper (`processConfig` runs `doIncludesRecursive` on the `{include_from}` node itself
+        /// before reading its value), which is impossible here — validation runs before `{zookeeper}`
         /// is itself validated. The users-side substitution source is therefore unknown, so a source
         /// file kept under `config.d`/`conf.d` (whose top-level tags would otherwise be exempted
         /// below) could be rejected as unknown. Bail out instead — fail open, exactly like the
         /// unresolvable top-level `<include from_zk=.../>` case.
         bool has_unresolvable_users_include_from_from_zk = false;
 
-        /// One raw top-level `<include_from>` sibling of one users-config file, before the
+        /// One raw top-level `{include_from}` sibling of one users-config file, before the
         /// users-config merge. `UsersConfigAccessStorage::load` feeds each active users config
         /// through its own `ConfigProcessor`, which merges the file with its `users.d`/`conf.d`
-        /// fragments *first* and only then reads the single merged `<include_from>` — so a later
+        /// fragments *first* and only then reads the single merged `{include_from}` — so a later
         /// fragment can `replace` or `remove` an earlier source, and a file may carry several
-        /// `<include_from>` siblings (e.g. a `remove` followed by a fresh declaration, which the
+        /// `{include_from}` siblings (e.g. a `remove` followed by a fresh declaration, which the
         /// merger appends after dropping the old node). Record every sibling of every file, in
         /// document order, and let the caller replay the merger's semantics over the whole chain;
         /// unioning the raw pre-merge values instead would keep a stale/overridden source, letting
@@ -2700,7 +2700,7 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
             /// The merge identity of the node: `mergeRecursive` pairs a fragment element with an
             /// element of the accumulated tree that has the same name and the same
             /// non-substitution, non-`remove`/`replace` attributes (see `getElementIdentifier`),
-            /// so two `<include_from>` nodes whose remaining attributes differ never merge.
+            /// so two `{include_from}` nodes whose remaining attributes differ never merge.
             String merge_identity;
         };
 
@@ -2708,7 +2708,7 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
         /// a root the merger accepts. Only such files contribute their top-level tags to the merged
         /// config, so only they belong in `merge_files`. When `is_server_file` is set, also collects
         /// any top-level `<include incl="X"/>` reference name; otherwise records the file's raw
-        /// top-level `<include_from>` siblings into `users_include_from` for the caller to fold.
+        /// top-level `{include_from}` siblings into `users_include_from` for the caller to fold.
         auto scan_file = [&](const fs::path & p, bool is_server_file, std::vector<UsersIncludeFromDecl> * users_include_from = nullptr) -> bool
         {
             if (!fs::exists(p))
@@ -2737,30 +2737,30 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
                 const String root_name = root->nodeName();
                 if (root_name != "clickhouse" && root_name != "yandex")
                     return false;
-                /// Pick up a top-level `<include_from>` so we can later parse the source.
+                /// Pick up a top-level `{include_from}` so we can later parse the source.
                 /// Also resolve `from_env="VAR"` substitutions, which leave `innerText()` empty
                 /// in the raw XML (the value lives in the environment, not the document).
                 /// From server-config files also pick up top-level `<include incl="X"/>` reference
-                /// names, whose expansion imports `<X>`'s children as top-level keys (see above).
+                /// names, whose expansion imports `{X}`'s children as top-level keys (see above).
                 for (auto * child = root->firstChild(); child; child = child->nextSibling())
                 {
                     if (child->nodeType() != Poco::XML::Node::ELEMENT_NODE)
                         continue;
                     if (child->nodeName() == "include_from")
                     {
-                        /// Server-side `<include_from>` is intentionally NOT collected from these raw
+                        /// Server-side `{include_from}` is intentionally NOT collected from these raw
                         /// pre-merge fragments: a `config.d`/`conf.d` fragment may `replace`/`remove`
-                        /// the main config's `<include_from>`, so only the single merged value (read
+                        /// the main config's `{include_from}`, so only the single merged value (read
                         /// from the merged `config` below) reflects the source `ConfigProcessor`
                         /// actually uses. Unioning the raw pre-merge sources here would keep a
                         /// stale/overridden source, causing false negatives (the stale source
                         /// whitelists an unknown key). The users config is a separate
-                        /// `ConfigProcessor` invocation whose merged `<include_from>` is not exposed
+                        /// `ConfigProcessor` invocation whose merged `{include_from}` is not exposed
                         /// on the server `config`, so record its raw declarations for the caller to
                         /// replay the merge across the users config's own fragment chain. Every
                         /// sibling matters, not just the first: the merger walks a fragment's
                         /// siblings in document order, so e.g. an `<include_from remove="remove"/>`
-                        /// followed by a plain `<include_from>` drops the old node and appends the
+                        /// followed by a plain `{include_from}` drops the old node and appends the
                         /// new one, which then becomes the first — and hence effective — node that
                         /// `processConfig` later reads via `getNodeByPath`.
                         if (is_server_file)
@@ -2807,14 +2807,14 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
                     {
                         /// A top-level `<include .../>` is expanded by `doIncludesRecursive` by
                         /// importing the *children* of the referenced node into the root, so those
-                        /// child tags become real top-level keys of the merged config. `<include>`
+                        /// child tags become real top-level keys of the merged config. `{include}`
                         /// accepts exactly one of the substitution attributes `incl`, `from_env`,
                         /// `from_zk` (see `ConfigProcessor::SUBSTITUTION_ATTRS`); mirror all three so
                         /// none of them makes a previously valid config rejected as unknown.
                         auto * elem = static_cast<Poco::XML::Element *>(child);
                         if (elem->hasAttribute("incl"))
                         {
-                            /// Resolved later against each `<include_from>` source (a lookup table),
+                            /// Resolved later against each `{include_from}` source (a lookup table),
                             /// exactly as `doIncludesRecursive` resolves an `incl` reference.
                             String ref = elem->getAttribute("incl");
                             if (!ref.empty())
@@ -2823,7 +2823,7 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
                         else if (elem->hasAttribute("from_env"))
                         {
                             /// `from_env` is fully resolvable here: the processor wraps the environment
-                            /// variable's value as `<from_env>VALUE</from_env>` and imports its
+                            /// variable's value as `{from_env}VALUE</from_env>` and imports its
                             /// children, so parse it the same way and exempt those imported keys.
                             const String env_name = elem->getAttribute("from_env");
                             if (const char * env_val = std::getenv(env_name.c_str())) // NOLINT(concurrency-mt-unsafe)
@@ -2882,11 +2882,11 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
                 merge_files.insert(to_canonical(merge_file));
         }
 
-        /// The single active server `<include_from>` source is the *merged* one. `ConfigProcessor`
-        /// reads exactly one `<include_from>` node from the merged config (with `from_env`/`from_zk`
+        /// The single active server `{include_from}` source is the *merged* one. `ConfigProcessor`
+        /// reads exactly one `{include_from}` node from the merged config (with `from_env`/`from_zk`
         /// already resolved), so the merged `config` is the authoritative — not merely fallback —
         /// source here: it is the value that survives any `config.d` `replace`/`remove` of the main
-        /// config's `<include_from>`.
+        /// config's `{include_from}`.
         if (String resolved_include_from = config.getString("include_from", ""); !resolved_include_from.empty())
         {
             /// `config` is the merged *server* config, so this is a server-side source.
@@ -2897,10 +2897,10 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
         /// Resolve the *active* users config path exactly as `AccessControl::addStoragesFromMainConfig`
         /// does, so we never pull `incl`/`include_from` exemptions from an inactive users config tree
         /// (which would let a real unknown top-level server-config key slip through):
-        ///   - explicit `<users_config>`: resolve a relative path against the main config dir;
-        ///   - empty `<users_config>` and no `<user_directories>`: the main config doubles as the
+        ///   - explicit `{users_config}`: resolve a relative path against the main config dir;
+        ///   - empty `{users_config}` and no `{user_directories}`: the main config doubles as the
         ///     users config (`config_path`), which is already scanned above;
-        ///   - empty `<users_config>` with `<user_directories>`: there is no users config file at all.
+        ///   - empty `{users_config}` with `{user_directories}`: there is no users config file at all.
         String users_config_value = config.getString("users_config", "");
         bool has_user_directories = config.has("user_directories");
         std::vector<fs::path> users_paths;
@@ -2917,9 +2917,9 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
             users_paths.push_back(std::move(users_path));
         }
 
-        /// `<user_directories>` adds *more* active users config files, and
+        /// `{user_directories}` adds *more* active users config files, and
         /// `addStoragesFromUserDirectoriesConfig` loads each of them with its own `ConfigProcessor`
-        /// invocation, which honors that file's own `<include_from>`. Mirror the entry types it maps to
+        /// invocation, which honors that file's own `{include_from}`. Mirror the entry types it maps to
         /// `UsersConfigAccessStorage` (`users_xml` — its storage type — plus the `users.xml` and
         /// `users_config` aliases, with the `[N]` suffix Poco appends to repeated keys stripped, exactly
         /// as that function does) and the same relative-path resolution, so a substitution source
@@ -2948,10 +2948,10 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
         }
 
         /// Scan every active users config and the fragments merged into it, unless it is the main
-        /// config (already scanned). Fold each config's raw `<include_from>` declarations into the
+        /// config (already scanned). Fold each config's raw `{include_from}` declarations into the
         /// single *effective* value its own `ConfigProcessor` invocation would read from the merged
         /// tree, replaying `mergeRecursive`'s semantics across the fragment chain over an ordered
-        /// model of the merged tree's `<include_from>` nodes: `remove` erases the paired node,
+        /// model of the merged tree's `{include_from}` nodes: `remove` erases the paired node,
         /// `replace` substitutes it in place, a default merge edits it in place, and an unpaired
         /// fragment node is appended at the end. `processConfig` then reads the *first* surviving
         /// node (`getNodeByPath`). Only that effective source may exempt keys or trigger the
@@ -2962,7 +2962,7 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
             if (users_path == fs::path(config_path))
                 continue;
 
-            /// The `<include_from>` elements of the merged users-config tree, in document order.
+            /// The `{include_from}` elements of the merged users-config tree, in document order.
             std::vector<UsersIncludeFromDecl> merged_include_from_nodes;
 
             auto fold_users_file = [&](const fs::path & users_file, bool is_merge_fragment)
@@ -3101,12 +3101,12 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
         /// contains the imported keys while nothing records that they were imported — and an
         /// unrecognized top-level key would be rejected even though the very same config was valid
         /// before this check existed. Skip the whole check in this rare case — fail open, exactly like
-        /// a non-regular `<include_from>` source below — and log so a genuine typo remains visible.
+        /// a non-regular `{include_from}` source below — and log so a genuine typo remains visible.
         ///
         /// Scoped to *server*-config files on purpose: the users config is a separate
         /// `ConfigProcessor` tree that contributes no top-level key to the validated server config, so
         /// a non-regular `users_config` must not silence the check for the whole server config (a typo
-        /// such as `<max_thred_pool_size>` in `config.xml` has to stay visible).
+        /// such as `{max_thred_pool_size}` in `config.xml` has to stay visible).
         if (!non_regular_server_config_path.empty())
         {
             LOG_WARNING(
@@ -3120,11 +3120,11 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
         }
 
         /// A users config that is not a regular file cannot be re-read either, so a users-side
-        /// `<include_from>` it declares stays invisible. Unlike a server-config file it contributes no
+        /// `{include_from}` it declares stays invisible. Unlike a server-config file it contributes no
         /// top-level server key, so keep validating; the only thing lost is the exemption for the
         /// top-level tags of a substitution source that both that users config points at *and* is
         /// itself merged into the server config. Warn so such a setup is diagnosable — the fix is
-        /// `<skip_check_for_incorrect_settings>` — rather than disabling the check for everything.
+        /// `{skip_check_for_incorrect_settings}` — rather than disabling the check for everything.
         if (!non_regular_users_config_path.empty())
         {
             LOG_WARNING(
@@ -3136,7 +3136,7 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
                 config_path);
         }
 
-        /// The users-side `<include_from>` path itself comes from ZooKeeper, so the substitution source
+        /// The users-side `{include_from}` path itself comes from ZooKeeper, so the substitution source
         /// — and hence the set of top-level tags it legitimately contributes — cannot be determined
         /// here. Skip the whole check, mirroring the top-level `<include from_zk=.../>` bail-out below.
         if (has_unresolvable_users_include_from_from_zk)
@@ -3152,12 +3152,12 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
 
         /// A top-level `<include from_zk="..."/>` in the server config imports the children of a
         /// ZooKeeper node as top-level keys, but resolving it needs a ZooKeeper connection that is
-        /// unavailable at config-validation time (it runs before `<zookeeper>` is validated and, on
+        /// unavailable at config-validation time (it runs before `{zookeeper}` is validated and, on
         /// the initial load, before any connection exists). The set of legitimately imported keys
         /// therefore cannot be determined, so rejecting an unrecognized top-level key would be a
         /// false positive for a previously valid config. Skip the whole check in this rare case —
         /// fail open, never refuse to start a valid config — and log so a genuine typo remains
-        /// visible. `<skip_check_for_incorrect_settings>` is not required for such setups.
+        /// visible. `{skip_check_for_incorrect_settings}` is not required for such setups.
         if (has_unresolvable_top_level_from_zk_include)
         {
             LOG_WARNING(
@@ -3177,7 +3177,7 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
             /// A source's own top-level tags become top-level keys of the merged config only when
             /// the source file is itself merged into the server config (it lives under
             /// `config.d`/`conf.d`, so `ConfigProcessor` copies its top-level children into the
-            /// loaded config). An external `<include_from>` source that is *only* a substitution
+            /// loaded config). An external `{include_from}` source that is *only* a substitution
             /// lookup table contributes no top-level key of its own —
             /// `ConfigProcessor::processIncludes` reads it solely to resolve `incl` references — so
             /// exempting its tags would let a genuinely unknown top-level key pass merely because the
@@ -3186,7 +3186,7 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
             /// contribute a top-level key is a top-level `<include incl="X"/>`, handled below.
             const bool source_is_merged = merge_files.contains(to_canonical(include_from_path));
             /// A top-level server `<include incl="X"/>` resolves only against server-side sources
-            /// (mirrors `ConfigProcessor`, which never consults the users config's `<include_from>`
+            /// (mirrors `ConfigProcessor`, which never consults the users config's `{include_from}`
             /// for a server include). A users-config source is thus consulted only for the
             /// merged-fragment exemption below, never for include-ref resolution.
             const bool source_is_server = server_include_from_paths.contains(include_from_path);
@@ -3231,13 +3231,13 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
                 }
 
                 /// A top-level `<include incl="X"/>` is expanded by `doIncludesRecursive` by
-                /// inserting the *children* of node `X` from this `<include_from>` source into the
+                /// inserting the *children* of node `X` from this `{include_from}` source into the
                 /// root, so those child tags become real top-level keys of the merged config even
-                /// when the source is external and not merged. Resolve `<X>` exactly as the processor
+                /// when the source is external and not merged. Resolve `{X}` exactly as the processor
                 /// does (`getRootNode(include_from)->getNodeByPath(name)`) and exempt only the
                 /// imported children — nothing else, so an unrelated typo elsewhere stays rejected.
                 /// Only server-side sources are consulted (see `source_is_server` above): a server
-                /// `<include>` is never resolved against the users config's `<include_from>`.
+                /// `{include}` is never resolved against the users config's `{include_from}`.
                 if (source_is_server)
                 {
                     for (const auto & ref : top_level_include_refs)
@@ -3261,15 +3261,15 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
     }
 
     /// A `GraphiteMergeTree` rollup configuration section can have an *arbitrary* top-level name:
-    /// the name is taken from the table definition `GraphiteMergeTree('<section>')` (see
+    /// the name is taken from the table definition `GraphiteMergeTree('{section}')` (see
     /// `setGraphitePatternsFromConfig`), not from a fixed allowlist, so such sections cannot be
     /// matched by name or by prefix. They have a fixed *shape* instead. We recognize that shape so a
-    /// deployment that names its rollup section e.g. `<retention_5m>` (valid before this check
+    /// deployment that names its rollup section e.g. `{retention_5m}` (valid before this check
     /// existed) keeps starting, while a typo is still rejected.
     ///
     /// The shape mirrors exactly what `setGraphitePatternsFromConfig` accepts: it iterates the
     /// section's children and throws `UNKNOWN_ELEMENT_IN_CONFIG` unless *every* child is a
-    /// `<pattern>` rule, the single `<default>` rule, or one of the four column-name overrides
+    /// `{pattern}` rule, the single `{default}` rule, or one of the four column-name overrides
     /// (`path_column_name`, `time_column_name`, `value_column_name`, `version_column_name`). A
     /// section that *only* overrides column names (no patterns) is still a valid `GraphiteMergeTree`
     /// config (`selectPatternForPath` just yields no rollup rule), so it must be accepted too.
@@ -3282,11 +3282,11 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
     /// We therefore accept the section iff every child (if any) is one of those recognized keys.
     /// This must mirror the parser exactly: accepting a section just because *some* child looks like
     /// a rollup rule would let a typo'd top-level section that merely happens to contain a
-    /// `<pattern>` (alongside an unrelated child the parser rejects) pass validation — a false
+    /// `{pattern}` (alongside an unrelated child the parser rejects) pass validation — a false
     /// negative for exactly the unknown top-level sections this check is meant to catch.
     ///
     /// The check is also recursive into each rollup rule.
-    /// A `<pattern>`/`<default>` rollup rule is accepted by `appendGraphitePattern` only when it is
+    /// A `{pattern}`/`{default}` rollup rule is accepted by `appendGraphitePattern` only when it is
     /// structurally *and* semantically valid. Mirror all of its config-level checks so a typo'd
     /// section that merely resembles a rollup rule is not exempted from the unknown-key check:
     ///  - every child is `regexp`, `function`, `rule_type` or a `retention*` block (anything else
@@ -3298,21 +3298,21 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
     ///    mandatory");
     ///  - every `rule_type` value parses to a known type (`all`/`plain`/`tagged`/`tag_list`), otherwise
     ///    `ruleType` throws `BAD_ARGUMENTS`;
-    ///  - the `<default>` rule keeps `rule_type` as `all` (it defaults to `all` when absent), otherwise
+    ///  - the `{default}` rule keeps `rule_type` as `all` (it defaults to `all` when absent), otherwise
     ///    the parser throws `BAD_ARGUMENTS` ("Default must have rule_type all").
     /// Mirroring only the child *names* (as an earlier version did) would exempt e.g.
-    /// `<pattern><regexp>.*</regexp></pattern>` — a rule the parser rejects — while never rejecting a
+    /// `{pattern}{regexp}.*</regexp></pattern>` — a rule the parser rejects — while never rejecting a
     /// section the parser would accept.
     auto graphite_rule_valid = [&config](const String & rule_element, bool is_default) -> bool
     {
         Poco::Util::AbstractConfiguration::Keys rule_children;
         config.keys(rule_element, rule_children);
         bool has_function_or_retention = false;
-        /// Whether the rule carries a non-empty `<regexp>`. `appendGraphitePattern` only rewrites a
-        /// `tag_list` rule into the dispatchable `tagged` type when its `<regexp>` is non-empty; see
+        /// Whether the rule carries a non-empty `{regexp}`. `appendGraphitePattern` only rewrites a
+        /// `tag_list` rule into the dispatchable `tagged` type when its `{regexp}` is non-empty; see
         /// the `tag_list` check after the loop.
         bool has_nonempty_regexp = false;
-        /// The rule's `<rule_type>` value; the parser defaults to `all` when the child is absent.
+        /// The rule's `{rule_type}` value; the parser defaults to `all` when the child is absent.
         String rule_type = "all";
         /// `(age, precision)` pairs collected in config order, to mirror `appendGraphitePattern`'s
         /// final `::sort(..., compareRetentions)` after the child loop (see below).
@@ -3358,19 +3358,19 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
                     || rule_type == "tagged" || rule_type == "tag_list";
                 if (!known_rule_type)
                     return false;
-                /// `appendGraphitePattern` rejects a `<default>` whose `rule_type` is not `all`.
+                /// `appendGraphitePattern` rejects a `{default}` whose `rule_type` is not `all`.
                 if (is_default && rule_type != "all")
                     return false;
             }
         }
 
         /// `appendGraphitePattern` only rewrites a `tag_list` rule into the dispatchable `tagged`
-        /// type when its `<regexp>` is non-empty (`buildTaggedRegex` needs the tag spec). A
-        /// `tag_list` rule without a non-empty `<regexp>` therefore keeps the internal
+        /// type when its `{regexp}` is non-empty (`buildTaggedRegex` needs the tag spec). A
+        /// `tag_list` rule without a non-empty `{regexp}` therefore keeps the internal
         /// `RuleTypeTagList`, which `setGraphitePatternsFromConfig`'s final dispatch rejects with
         /// `Unhandled rule_type in config`. Such a rule is not a valid rollup rule, so the section
         /// must not be exempted. This mirrors the parser and only ever rejects sections the parser
-        /// also rejects — a valid `tag_list` rule always carries a non-empty `<regexp>` — so it can
+        /// also rejects — a valid `tag_list` rule always carries a non-empty `{regexp}` — so it can
         /// never turn a valid config into a startup failure.
         if (rule_type == "tag_list" && !has_nonempty_regexp)
             return false;
@@ -3415,7 +3415,7 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
         /// no rollup rules. Rejecting it would make a previously valid config fail to start.
         ///
         /// But `config.keys` reports only child *elements*, so a scalar leaf key such as
-        /// `<max_thred_pool_size>16</max_thred_pool_size>` (a typo'd setting — exactly what this
+        /// `{max_thred_pool_size}16</max_thred_pool_size>` (a typo'd setting — exactly what this
         /// check must catch) also has zero children. A `GraphiteMergeTree` section never carries a
         /// scalar value of its own, so a childless section with a non-empty value is not a rollup
         /// section: exempt the empty container, but let the valued leaf fall through and be rejected.
@@ -3424,8 +3424,8 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
 
         for (const auto & child : children)
         {
-            /// Poco yields repeated `<pattern>` elements as `pattern`, `pattern[1]`, ...; the parser
-            /// matches them all with `startsWith(key, "pattern")`. A second `<default>` would be
+            /// Poco yields repeated `{pattern}` elements as `pattern`, `pattern[1]`, ...; the parser
+            /// matches them all with `startsWith(key, "pattern")`. A second `{default}` would be
             /// `default[1]`, which the parser does NOT accept, so only the exact `default` is matched.
             const bool is_pattern = child.starts_with("pattern");
             const bool is_default = child == "default";
@@ -3435,7 +3435,7 @@ void ServerSettings::checkUnknownSettings(const Poco::Util::AbstractConfiguratio
             if (!is_pattern && !is_default && !is_column)
                 return false;
 
-            /// Recurse into rollup rules: a `<pattern>`/`<default>` that `appendGraphitePattern` would
+            /// Recurse into rollup rules: a `{pattern}`/`{default}` that `appendGraphitePattern` would
             /// reject (a foreign nested key, no `function`/`retention`, or an invalid or
             /// `default`-incompatible `rule_type`) makes the whole section an unknown top-level key.
             if ((is_pattern || is_default) && !graphite_rule_valid(section + "." + child, is_default))
@@ -3728,7 +3728,7 @@ ChangeableSettingsMap collectChangeableServerSettings(ContextPtr context)
              {std::to_string(parquet_metadata_cache->maxSizeInBytes()), ChangeableWithoutRestart::Yes}});
 #endif
 
-    /// `keeper_hosts` is not a regular config setting; it is derived from the `<zookeeper>` config and follows
+    /// `keeper_hosts` is not a regular config setting; it is derived from the `{zookeeper}` config and follows
     /// it on config reload, so the live value diverges from the empty default stored in `ServerSettings`.
     const auto & config = context->getConfigRef();
     if (zkutil::hasZooKeeperConfig(config))

@@ -77,8 +77,8 @@ public:
     std::vector<BackupOperationInfo> getAllInfos() const;
 
 #if CLICKHOUSE_CLOUD
-    /// `SYSTEM UNLOCK SNAPSHOT '<id>'` (no table UUID: scans the whole lock tree) or
-    /// `ALTER TABLE t UNLOCK SNAPSHOT '<id>'` (scans only `<table_uuid>`; the committed marker is left alone).
+    /// `SYSTEM UNLOCK SNAPSHOT '{id}'` (no table UUID: scans the whole lock tree) or
+    /// `ALTER TABLE t UNLOCK SNAPSHOT '{id}'` (scans only `{table_uuid}`; the committed marker is left alone).
     void unlockSnapshot(ASTPtr unlock_query, ContextPtr context, const std::optional<UUID> & table_uuid = std::nullopt);
 #endif
 

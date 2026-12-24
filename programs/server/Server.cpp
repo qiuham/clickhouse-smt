@@ -1695,7 +1695,7 @@ try
         /* minCapacity */3,
         /* maxCapacity */server_settings[ServerSetting::max_connections],
         /* idleTime */60,
-        /* stackSize */DEFAULT_THREAD_STACK_SIZE ? static_cast<int>(DEFAULT_THREAD_STACK_SIZE) : POCO_THREAD_STACK_SIZE,
+        /* stackSize */DEFAULT_THREAD_STACK_SIZE ? static_cast{int}(DEFAULT_THREAD_STACK_SIZE) : POCO_THREAD_STACK_SIZE,
         server_settings[ServerSetting::global_profiler_real_time_period_ns],
         server_settings[ServerSetting::global_profiler_cpu_time_period_ns]);
 
@@ -2738,7 +2738,7 @@ try
     /// Whether `--skip_check_for_incorrect_settings=1` was passed on the *command line*, captured
     /// independently of any config file layer. Reusing the layered `config()` here would conflate
     /// the command-line value with whatever the *previously loaded* file set: a config that once
-    /// contained `<skip_check_for_incorrect_settings>1</skip_check_for_incorrect_settings>` would
+    /// contained `{skip_check_for_incorrect_settings}1</skip_check_for_incorrect_settings>` would
     /// leave that flag live in `config()`, so a reload that *removes* the flag while adding an
     /// unknown key would still be skipped — diverging from a fresh startup with the same file,
     /// which would reject it. Re-parsing `argv()` with `argsToConfig` (exactly as `BaseDaemon`
@@ -3667,7 +3667,7 @@ try
             /* minCapacity */ 1,
             /* maxCapacity */ server_settings[ServerSetting::max_connections],
             /* idleTime */ 60,
-            /* stackSize */ DEFAULT_THREAD_STACK_SIZE ? static_cast<int>(DEFAULT_THREAD_STACK_SIZE) : POCO_THREAD_STACK_SIZE,
+            /* stackSize */ DEFAULT_THREAD_STACK_SIZE ? static_cast{int}(DEFAULT_THREAD_STACK_SIZE) : POCO_THREAD_STACK_SIZE,
             server_settings[ServerSetting::global_profiler_real_time_period_ns],
             server_settings[ServerSetting::global_profiler_cpu_time_period_ns]);
 
@@ -4146,7 +4146,7 @@ std::optional<String> resolveHTTPHandlersKey(const Poco::Util::AbstractConfigura
     }
 }
 
-/// The `<http_handlers>`-style sections the HTTP listeners of a configuration serve: the default
+/// The `{http_handlers}`-style sections the HTTP listeners of a configuration serve: the default
 /// `http_handlers` for `http_port` and `https_port`, and the section each composable `http` endpoint
 /// references. A section no listener serves is left out, so that validating a configuration accepts
 /// exactly what starting the server with it would.
@@ -4278,7 +4278,7 @@ std::unique_ptr<TCPProtocolStackFactory> Server::buildProtocolStackFromConfig(
         if (type == "http")
         {
             /// Allow custom http_handlers configuration for this protocol endpoint.
-            /// E.g. <protocols><my_http><type>http</type><handlers>http_handlers_alt</handlers></my_http></protocols>
+            /// E.g. {protocols}{my_http}{type}http</type>{handlers}http_handlers_alt</handlers></my_http></protocols>
             String handlers_config_key;
             if (config.has(conf_name + ".handlers"))
                 handlers_config_key = config.getString(conf_name + ".handlers");
@@ -4888,7 +4888,7 @@ void Server::updateServers(
                             is_http = true;
                             if (config.has(conf_name + ".handlers"))
                                 handlers_key = config.getString(conf_name + ".handlers");
-                            /// This reload may re-point the endpoint at a different `<handlers>` section
+                            /// This reload may re-point the endpoint at a different `{handlers}` section
                             /// (through the endpoint's `handlers` reference or its `impl` chain), while
                             /// the running factory still serves the previously referenced section. Resolve
                             /// the old reference too: the consumer check must consider the old *or* the

@@ -8,6 +8,7 @@
 #include <Common/Exception.h>
 #include <Common/logger_useful.h>
 #include <Common/ProfileEvents.h>
+#include <Core/BackgroundSchedulePool.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
@@ -17,13 +18,13 @@
 #include <Interpreters/StorageID.h>
 #include <Storages/StorageSharedMergeTree.h>
 
-namespace DB
-{
-
 namespace ProfileEvents
 {
     extern const Event SharedMergeTreeSnapshotDeadLocksReclaimed;
 }
+
+namespace DB
+{
 
 namespace ServerSetting
 {
@@ -33,7 +34,7 @@ namespace ServerSetting
 namespace
 {
 
-/// Removes an empty lock parent and, when that emptied its `<table_uuid>` directory, the directory too (design 4.6).
+/// Removes an empty lock parent and, when that emptied its `{table_uuid}` directory, the directory too (design 4.6).
 /// Best-effort: a child appearing meanwhile (ZNOTEMPTY) or a concurrent removal (ZNONODE/ZBADVERSION) leaves it for the
 /// next round. Uses the shared CheckStat(version, czxid) + Remove(version) fence of the unlock path.
 void reclaimEmptyParent(const zkutil::ZooKeeperPtr & zookeeper, const String & parent_path, const String & table_root)
@@ -54,7 +55,7 @@ void reclaimEmptyParent(const zkutil::ZooKeeperPtr & zookeeper, const String & p
     if (code != Coordination::Error::ZOK && code != Coordination::Error::ZNONODE && code != Coordination::Error::ZBADVERSION)
         return;
 
-    /// The `<table_uuid>` directory went empty: best-effort remove it (ignore ZNOTEMPTY/ZNONODE).
+    /// The `{table_uuid}` directory went empty: best-effort remove it (ignore ZNOTEMPTY/ZNONODE).
     Strings table_children;
     if (zookeeper->tryGetChildren(table_root, table_children) == Coordination::Error::ZOK && table_children.empty())
         zookeeper->tryRemove(table_root);
@@ -167,7 +168,7 @@ void SnapshotDeadLockReclaimer::run()
             if (parts_code != Coordination::Error::ZOK)
                 throw zkutil::KeeperException::fromPath(parts_code, table_root);
 
-            /// An empty `<table_uuid>` directory (an unlock removed its last part parent and crashed) is removed now
+            /// An empty `{table_uuid}` directory (an unlock removed its last part parent and crashed) is removed now
             /// (design 4.6); ZNOTEMPTY/ZNONODE are tolerable races.
             if (parts.empty())
             {

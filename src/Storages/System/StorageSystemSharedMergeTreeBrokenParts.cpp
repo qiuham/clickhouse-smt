@@ -45,7 +45,7 @@ bool shortLostWindow()
     return shortened;
 }
 
-/// The part name in a broken_parts node `<name>_<record_czxid>`: the suffix after the last `_` is the (numeric) czxid.
+/// The part name in a broken_parts node `{name}_{record_czxid}`: the suffix after the last `_` is the (numeric) czxid.
 String partNameOfNode(const String & node_name)
 {
     const auto pos = node_name.rfind('_');

@@ -2257,7 +2257,7 @@ ConfigurationPtr Context::getUsersConfig()
 void Context::setUser(const UUID & user_id_, const std::vector<UUID> & external_roles_)
 {
     /// Prepare lists of user's profiles, constraints, settings, roles.
-    /// NOTE: AccessControl::read<User>() and other AccessControl's functions may require some IO work,
+    /// NOTE: AccessControl::read{User}() and other AccessControl's functions may require some IO work,
     /// so Context::getLocalLock() and Context::getGlobalLock() must be unlocked while we're doing this.
 
     auto & access_control = getAccessControl();
@@ -5621,7 +5621,7 @@ void Context::clearCaches() const
 
     /// Each cache is null-checked because some `Context` users (e.g. the
     /// `execute_query_fuzzer` libFuzzer harness) intentionally do not initialize
-    /// the full set of caches; matches the single-cache `clear<X>Cache` methods.
+    /// the full set of caches; matches the single-cache `clear{X}Cache` methods.
 
     if (shared->uncompressed_cache)
         shared->uncompressed_cache->clear();
@@ -6675,7 +6675,7 @@ void Context::reloadZooKeeperIfChanged(const ConfigurationPtr & config) const
     shared->zookeeper_config = config;
     const String config_name = zkutil::getZooKeeperConfigName(*config);
 
-    /// The pooled slots are built from the same <zookeeper> section as the main session; only sessions_path differs (a per-slot
+    /// The pooled slots are built from the same {zookeeper} section as the main session; only sessions_path differs (a per-slot
     /// suffix), so a slot's own configChanged() is always true. The comparison of the main session decides for the pool too.
     /// The emptied slots are rebuilt from the new config by the next getPooledZooKeeper (with a new generation).
     const bool config_changed = !shared->zookeeper || shared->zookeeper->configChanged(*config, config_name);

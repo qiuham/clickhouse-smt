@@ -352,7 +352,7 @@ void ASTBackupQuery::formatQueryImpl(WriteBuffer & ostr, const FormatSettings & 
 
     if (base_snapshot_name)
     {
-        /// BACKUP FROM SNAPSHOT <snapshot_name> [ON CLUSTER ...] TO <backup_name>
+        /// BACKUP FROM SNAPSHOT {snapshot_name} [ON CLUSTER ...] TO {backup_name}
         ostr << "FROM SNAPSHOT ";
         base_snapshot_name->format(ostr, fs);
     }

@@ -86,7 +86,7 @@ inline std::optional<UInt64> computeRemainingPostponeMs(
 }
 
 /// G11 (design 3.x): the name of the replica flag a running snapshot cleaner advertises. Its existence as an ephemeral child
-/// `replicas/<r>/flags/snapshot_cleaner_enabled` is the advertisement (the value is the replica's `active_node_identifier`,
+/// `replicas/{r}/flags/snapshot_cleaner_enabled` is the advertisement (the value is the replica's `active_node_identifier`,
 /// the same value as `is_active`), mirroring ReplicatedMergeTree's `flags/force_restore_data` child-node layout. The `flags`
 /// node itself is only ever created empty; its text value is never written.
 constexpr std::string_view REPLICA_FLAG_SNAPSHOT_CLEANER = "snapshot_cleaner_enabled";
@@ -144,12 +144,12 @@ inline std::optional<String> replicaFlagsUnknownChild(const Strings & flags_chil
   *   metadata, columns                 the structure of the table; the version of `metadata` is the metadata version
   *   path_on_disk                      the directory of the table on the shared disk
   *   replicas                          its version is increased every time a replica is activated
-  *   replicas/<r>/{host, flags, metadata_version, mutations_pointer, creator_info}, replicas/<r>/is_active (ephemeral)
-  *   block_numbers/<partition>/block-NNNNNNNNNN   block number locks (ephemeral, data: CommittingBlock)
-  *   parts                             the partitions; parts/<partition>/<part name> is an active part with its attributes
+  *   replicas/{r}/{host, flags, metadata_version, mutations_pointer, creator_info}, replicas/{r}/is_active (ephemeral)
+  *   block_numbers/{partition}/block-NNNNNNNNNN   block number locks (ephemeral, data: CommittingBlock)
+  *   parts                             the partitions; parts/{partition}/<part name> is an active part with its attributes
   *   virtual_parts                     every multi that changes a part record sets it, to notify the other replicas
   *   deduplication_hashes              unified deduplication hashes of inserts (sync and async), value: the part name
-  *   memo_ids/<bucket>/<memo id>       one per published insert or patch multi, value: the (first) part name; it decides an unknown outcome
+  *   memo_ids/{bucket}/<memo id>       one per published insert or patch multi, value: the (first) part name; it decides an unknown outcome
   *   alter_history                     up to which structure version the entries of the ALTERs may be gone (SharedMergeTreeAlterHistory)
   *   mutations, lightweight_updates, alter_partition_version, outdated_parts, condemned_parts, snapshot_parts,
   *   parts_update_leaders, merge_coordinator    used by merges, mutations, partition commands and part removal
@@ -175,7 +175,7 @@ public:
     std::string getName() const override { return "Shared" + merging_params.getModeName() + "MergeTree"; }
 
     /// The shared identifier of the table across replicas (MergeTreeData.h, as StorageReplicatedMergeTree): the UUID that
-    /// names the shared directory (`path_on_disk` = `shared_merge_tree/<uuid>/`); empty until the shared directory is known.
+    /// names the shared directory (`path_on_disk` = `shared_merge_tree/{uuid}/`); empty until the shared directory is known.
     String getTableSharedID() const override;
 
     bool supportsParallelInsert() const override { return true; }
@@ -250,8 +250,8 @@ public:
     void assertNotReadonly() const;
     bool arePartsLoadedOnce() const { return parts_loaded_once; }
 
-    /// Block number locks: `{table}/block_numbers/<partition_id>/block-`. Creates the partition (block_numbers/<p> and
-    /// parts/<p>) on first use, as StorageReplicatedMergeTree::allocateBlockNumber does. Returns a lock without a number (with the
+    /// Block number locks: `{table}/block_numbers/{partition_id}/block-`. Creates the partition (block_numbers/{p} and
+    /// parts/{p}) on first use, as StorageReplicatedMergeTree::allocateBlockNumber does. Returns a lock without a number (with the
     /// conflict path) if one of `deduplication_paths` exists.
     EphemeralLockInZooKeeper allocateBlockNumber(
         const String & partition_id,
@@ -260,7 +260,7 @@ public:
         const String & lock_data) const;
 
     /// The block number lock of a patch partition (design 5.9): creates only block_numbers/patch-…, never parts/patch-… — the
-    /// parts directory of a patch partition is created by the publish multi together with Set parts/<orig>, so that a reader
+    /// parts directory of a patch partition is created by the publish multi together with Set parts/{orig}, so that a reader
     /// watching the original partition notices the new patch partition (agy M3.3).
     EphemeralLockInZooKeeper allocatePatchBlockNumber(
         const String & patch_partition_id,
@@ -269,7 +269,7 @@ public:
         const String & lock_data) const;
 
     /// Loads the active part `part_name` from the shared tree and adds it to the working set, unless the part (or a part that
-    /// covers it) is there already. `record` is the value of parts/<partition>/<part name>.
+    /// covers it) is there already. `record` is the value of parts/{partition}/<part name>.
     /// Returns whether the part (or a part that covers it) is active now.
     bool loadSharedPart(const String & part_name, const String & record, int64_t record_czxid);
     /// Builds a part object of the shared tree and loads its metadata (not its data). `metadata_cache_updated`: a metadata
@@ -311,7 +311,7 @@ public:
     /// Reads the max block number of every original partition from Keeper: the query boundary (openai M1).
     PartitionIdToMaxBlockPtr readMaxBlockNumbersFromKeeper() const;
     /// The remote wait of design 5.7 (a data change, OPTIMIZE or a partition command with `= 2/3`): first the caller proves the
-    /// shared state is done, then waits until the target replicas applied the given publish points (the zxids of `parts/<p>`
+    /// shared state is done, then waits until the target replicas applied the given publish points (the zxids of `parts/{p}`
     /// and the `virtual_parts` mzxid read from Keeper).
     void waitForReplicasToSeeParts(
         const std::map<String, int64_t> & partition_targets, int64_t target_view_zxid, UInt64 sync_level, ContextPtr query_context) const;
@@ -349,7 +349,7 @@ public:
     [[noreturn]] static void throwStructureChangedDuringUpdate();
     [[noreturn]] static void throwStructureTooOld(Int32 metadata_version, const SharedMergeTreeAlterHistory & history);
 
-    /// The value of parts/<partition>/<part name>: the attributes of the part (design 3.4; the text format is [推断]).
+    /// The value of parts/{partition}/<part name>: the attributes of the part (design 3.4; the text format is [推断]).
     struct PartRecord
     {
         Int32 metadata_version = 0;
@@ -428,7 +428,7 @@ public:
     /// or `shared_merge_tree_activate_coordinated_merges_tasks` (the name is official, casa_del_dolor/dolor.py).
     bool isCoordinatedMergesTasksActivated() const;
     void enqueueClaimedMerge(ClaimedIntentionPtr claimed, bool front = false);
-    /// Reads an intention of `{table}/parts/<partition>` and its sources (their versions where they are locked by it).
+    /// Reads an intention of `{table}/parts/{partition}` and its sources (their versions where they are locked by it).
     std::optional<IntentionState> readIntentionState(const zkutil::ZooKeeperPtr & zookeeper, const String & partition_id, const String & result_name) const;
     /// Gives an intention up as the instance in `state` (design 5.5, the destructor of MergeMutateIntention): one multi that
     /// removes it and unlocks its sources; on a conflict it is read again and released only if it is still the same instance
@@ -759,8 +759,8 @@ private:
     void dropPart(const String & part_name, bool detach, ContextPtr context) override;
     void dropPartition(const ASTPtr & partition, bool detach, ContextPtr context) override;
     PartitionCommandsResultInfo attachPartition(const PartitionCommand & command, const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) override;
-    /// Publishes one part that is already in a committed directory `source_dir` of the shared tree (detached/<name> for
-    /// ATTACH PART, tmp_restore_<name>-<rand> for RESTORE): a new block number, the directory moved under it in one disk
+    /// Publishes one part that is already in a committed directory `source_dir` of the shared tree (detached/{name} for
+    /// ATTACH PART, tmp_restore_{name}-{rand} for RESTORE): a new block number, the directory moved under it in one disk
     /// transaction, the record, the notifications and the lock removal in one Keeper multi with the partition-command outcome
     /// check. The publish stage is shared by ATTACH and RESTORE (their inputs differ, the publish does not). Returns the
     /// published part, or nullopt when the source directory is gone (consumed by another ATTACH meanwhile).

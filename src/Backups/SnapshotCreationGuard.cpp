@@ -246,7 +246,7 @@ void SnapshotCreationGuard::rollback() noexcept
             locks = std::move(written);
         }
 
-        /// The child removal carries a `checkNotExists(committed/<id>)` fence ONLY when the commit outcome is not a proven
+        /// The child removal carries a `checkNotExists(committed/{id})` fence ONLY when the commit outcome is not a proven
         /// failure: a snapshot whose commit multi may have applied (a lost reply that was never re-proven) must never have its
         /// locks deleted by this rollback. A provably-failed commit (`DefinitelyFailed`, e.g. a duplicate id) leaves this
         /// guard's locks orphaned, so they are deleted without the fence; the `child_version` check still ensures only this
@@ -278,7 +278,7 @@ void SnapshotCreationGuard::rollback() noexcept
                     ops.emplace_back(zkutil::makeRemoveRequest(lock.parent_path, lock.parent_version));
                     zookeeper->tryMulti(ops, responses);
 
-                    /// The empty `<table_uuid>` directory this parent belonged to is best-effort removed too (design 4.6);
+                    /// The empty `{table_uuid}` directory this parent belonged to is best-effort removed too (design 4.6);
                     /// ZNOTEMPTY (another part still has locks) / ZNONODE are tolerable.
                     const String table_root = std::string(SNAPSHOT_ROOT_PATH) + "/" + lock.table_uuid;
                     zookeeper->tryRemove(table_root);
