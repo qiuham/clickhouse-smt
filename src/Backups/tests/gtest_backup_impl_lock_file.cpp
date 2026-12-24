@@ -6,12 +6,19 @@
 #include <Backups/BackupEntryFromMemory.h>
 #include <Backups/BackupFactory.h>
 #include <Backups/BackupFileInfo.h>
+#include <Backups/BackupFromSnapshot.h>
 #include <Backups/BackupIO_Default.h>
 #include <Common/Exception.h>
+#include <Common/FailPoint.h>
+#include <Common/ZooKeeper/ZooKeeper.h>
+#include <Core/ServerUUID.h>
 #include <Disks/DiskLocal.h>
 #include <IO/Archives/IArchiveWriter.h>
 #include <IO/ReadBufferFromString.h>
+#include <IO/ReadHelpers.h>
+#include <IO/S3Common.h>
 #include <IO/WriteBufferFromString.h>
+#include <IO/WriteHelpers.h>
 
 #include <Common/tests/gtest_global_context.h>
 
@@ -19,14 +26,23 @@
 
 #include <gtest/gtest.h>
 
+#include <functional>
+#include <limits>
+#include <new>
+#include <optional>
 #include <unordered_map>
 
 using namespace DB;
 
 namespace DB::ErrorCodes
 {
+    extern const int ABORTED;
+    extern const int BACKUP_ALREADY_EXISTS;
     extern const int BACKUP_DAMAGED;
+    extern const int FAILED_TO_SYNC_BACKUP_OR_RESTORE;
+    extern const int FAULT_INJECTED;
     extern const int INVALID_SHARD_ID;
+    extern const int S3_ERROR;
 }
 
 namespace
@@ -35,6 +51,15 @@ struct ExceptionInfo
 {
     String message;
     int error_code;
+};
+
+class FailingReadBuffer : public ReadBuffer
+{
+public:
+    FailingReadBuffer() : ReadBuffer(nullptr, 0) {}
+
+private:
+    bool nextImpl() override { throw Exception(ErrorCodes::S3_ERROR, "Connection reset"); }
 };
 
 class FaultyBackupWriter final : public BackupWriterDefault
@@ -47,6 +72,7 @@ public:
     UInt64 getFileSize(const String & file_name) override;
 
     std::unique_ptr<WriteBuffer> writeFile(const String & file_name) override;
+    std::unique_ptr<WriteBuffer> writeFileIfNotExists(const String & file_name) override;
 
     void copyFile(const String & destination, const String & source, size_t size) override;
 
@@ -63,6 +89,15 @@ public:
 
     static const String FILE_EXISTS_INJECTION_POINT;
     static const String READ_FILE_INJECTION_POINT;
+    static const String WRITE_FILE_IF_NOT_EXISTS_INJECTION_POINT;
+
+    /// Called by `writeFileIfNotExists` before it writes anything.
+    std::function<void()> on_write_file_if_not_exists;
+    /// So many calls of `fileExists` don't see the files yet.
+    size_t num_stale_file_exists = 0;
+    /// So many buffers returned by `readFile` fail when they are read, then `num_stale_file_exists` is set to that.
+    size_t num_failing_reads = 0;
+    size_t num_stale_file_exists_after_failing_read = 0;
 
 private:
     std::unique_ptr<ReadBuffer> readFile(const String & file_name, size_t expected_file_size) override;
@@ -74,6 +109,7 @@ private:
 
 const String FaultyBackupWriter::FILE_EXISTS_INJECTION_POINT = "fileExists";
 const String FaultyBackupWriter::READ_FILE_INJECTION_POINT = "readFile";
+const String FaultyBackupWriter::WRITE_FILE_IF_NOT_EXISTS_INJECTION_POINT = "writeFileIfNotExists";
 
 FaultyBackupWriter::FaultyBackupWriter()
     : BackupWriterDefault(ReadSettings{}, WriteSettings{}, getLogger("FaultyBackupWriter"))
@@ -83,6 +119,11 @@ FaultyBackupWriter::FaultyBackupWriter()
 bool FaultyBackupWriter::fileExists(const String & file_name)
 {
     checkInjectedException(FILE_EXISTS_INJECTION_POINT);
+    if (num_stale_file_exists)
+    {
+        --num_stale_file_exists;
+        return false;
+    }
 
     return files.contains(file_name);
 }
@@ -95,6 +136,16 @@ UInt64 FaultyBackupWriter::getFileSize(const String & file_name)
 std::unique_ptr<WriteBuffer> FaultyBackupWriter::writeFile(const String & file_name)
 {
     return std::make_unique<WriteBufferFromString>(files[file_name]);
+}
+
+std::unique_ptr<WriteBuffer> FaultyBackupWriter::writeFileIfNotExists(const String & file_name)
+{
+    checkInjectedException(WRITE_FILE_IF_NOT_EXISTS_INJECTION_POINT);
+    if (files.contains(file_name))
+        throw Exception(ErrorCodes::S3_ERROR, "File {} already exists", file_name);
+    if (on_write_file_if_not_exists)
+        on_write_file_if_not_exists();
+    return writeFile(file_name);
 }
 
 void FaultyBackupWriter::copyFile(const String & destination, const String & source, size_t)
@@ -123,6 +174,12 @@ size_t FaultyBackupWriter::getNumberOfThrownExceptions(const String & injection_
 std::unique_ptr<ReadBuffer> FaultyBackupWriter::readFile(const String & file_name, size_t)
 {
     checkInjectedException(READ_FILE_INJECTION_POINT);
+    if (num_failing_reads)
+    {
+        --num_failing_reads;
+        num_stale_file_exists = num_stale_file_exists_after_failing_read;
+        return std::make_unique<FailingReadBuffer>();
+    }
 
     return std::make_unique<ReadBufferFromString>(files.at(file_name));
 }
@@ -282,6 +339,404 @@ TEST(BackupImplWriteFile, SnapshotEntryOfWrongSizeIsNotArchived)
         backup.setIsCorrupted();
     }
 }
+#endif
+
+#if CLICKHOUSE_CLOUD
+namespace
+{
+/// What an attempt of a resumable backup that opens the destination finds and reports.
+struct ResumableAttempt
+{
+    /// How many checks of the owner succeed before the ownership is lost.
+    size_t successful_owner_checks = std::numeric_limits<size_t>::max();
+    bool continuing = false;
+    size_t files_done = 0;
+
+    bool published = false;
+    bool opened = false;
+    std::optional<bool> lock_left;
+
+    /// Returns the error code.
+    int open(const std::shared_ptr<FaultyBackupWriter> & writer, const UUID & uuid)
+    {
+        BackupConcurrencyCounters backup_concurrency_counters;
+        auto params = getCreateParams(backup_concurrency_counters);
+        params.backup_uuid = uuid;
+        BackupResumeParams resume;
+        resume.check_owner = [this]
+        {
+            if (!successful_owner_checks)
+                throw Exception(ErrorCodes::ABORTED, "Not an owner");
+            --successful_owner_checks;
+        };
+        resume.timestamp_text = "2026-12-25 00:00:00";
+        resume.continuing_existing_progress = continuing;
+        resume.files_done = files_done;
+        resume.metadata_published = [this] { return published; };
+        resume.on_metadata_published = [this] { published = true; };
+        resume.on_opened = [this] { opened = true; };
+        resume.on_open_failed = [this](bool lock_left_) { lock_left = lock_left_; };
+        params.resume = resume;
+        int code = 0;
+        try
+        {
+            BackupImpl backup(params, BackupImpl::ArchiveParams{}, writer);
+            backup.setIsCorrupted();
+        }
+        catch (const Exception & e)
+        {
+            code = e.code();
+        }
+        /// Exactly one of the two callbacks is called.
+        EXPECT_EQ(opened, code == 0);
+        EXPECT_EQ(lock_left.has_value(), code != 0);
+        return code;
+    }
+};
+
+void writeFileWithContents(FaultyBackupWriter & writer, const String & file_name, const String & contents)
+{
+    auto out = writer.writeFile(file_name);
+    writeString(contents, *out);
+    out->finalize();
+}
+}
+
+namespace
+{
+String makeMetadata(const UUID & uuid)
+{
+    return "<config><version>1</version><deduplicate_files>1</deduplicate_files><timestamp>2026-12-25 00:00:00</timestamp><uuid>"
+        + toString(uuid) + "</uuid><backup_id>" + toString(uuid) + "</backup_id><contents>"
+        + "<file><name>a</name><size>0</size></file></contents></config>";
+}
+}
+
+TEST(BackupImplResume, OpenDestination)
+{
+    const UUID uuid = UUIDHelpers::generateV4();
+    const UUID other_uuid = UUIDHelpers::generateV4();
+
+    {
+        /// The lock file is created, and the next attempt finds it.
+        auto writer = std::make_shared<FaultyBackupWriter>();
+        EXPECT_EQ(ResumableAttempt{}.open(writer, uuid), 0);
+        EXPECT_TRUE(writer->fileExists(".lock"));
+        ResumableAttempt next{.continuing = true, .files_done = 5};
+        EXPECT_EQ(next.open(writer, uuid), 0);
+        EXPECT_FALSE(next.published);
+
+        ResumableAttempt foreign{.continuing = true, .files_done = 5};
+        EXPECT_EQ(foreign.open(writer, other_uuid), ErrorCodes::BACKUP_ALREADY_EXISTS);
+        EXPECT_EQ(foreign.lock_left, true);
+        EXPECT_TRUE(writer->fileExists(".lock"));
+    }
+    {
+        /// The lock file has disappeared after some files were done.
+        auto writer = std::make_shared<FaultyBackupWriter>();
+        ResumableAttempt attempt{.continuing = true, .files_done = 5};
+        EXPECT_EQ(attempt.open(writer, uuid), ErrorCodes::FAILED_TO_SYNC_BACKUP_OR_RESTORE);
+        EXPECT_EQ(attempt.lock_left, true);
+    }
+    {
+        /// The metadata is published. The lock file isn't needed.
+        auto writer = std::make_shared<FaultyBackupWriter>();
+        writeFileWithContents(*writer, ".backup", makeMetadata(uuid));
+        ResumableAttempt attempt{.continuing = true, .files_done = 5};
+        EXPECT_EQ(attempt.open(writer, uuid), 0);
+        EXPECT_TRUE(attempt.published);
+        EXPECT_FALSE(writer->fileExists(".lock"));
+
+        ResumableAttempt other;
+        EXPECT_EQ(other.open(writer, other_uuid), ErrorCodes::BACKUP_ALREADY_EXISTS);
+        EXPECT_FALSE(other.published);
+        /// There is nothing to keep the new progress for.
+        EXPECT_EQ(other.lock_left, false);
+
+        /// The UUID isn't where it must be.
+        const String uuid_field = "<uuid>" + toString(uuid) + "</uuid>";
+        const String full = makeMetadata(uuid);
+        const auto replace = [](String text, const String & from, const String & to)
+        {
+            return text.replace(text.find(from), from.size(), to);
+        };
+        const String version_field = "<version>1</version>";
+        const String timestamp_field = "<timestamp>2026-12-25 00:00:00</timestamp>";
+        const std::vector<String> bad_metadata = {
+            "",
+            uuid_field,
+            /// Truncated.
+            full.substr(0, full.size() - 1),
+            full.substr(0, full.find("<contents>") + 10),
+            full.substr(0, full.find("<contents>")),
+            replace(full, "<contents>", ""),
+            replace(full, "<config>", "<other>"),
+            /// No UUID, an empty one, several ones, or it is in another place.
+            replace(full, uuid_field, ""),
+            replace(full, uuid_field, "<uuid></uuid>"),
+            replace(full, uuid_field, "<uuid></uuid>" + uuid_field),
+            replace(full, uuid_field, uuid_field + "<uuid></uuid>"),
+            replace(full, uuid_field, uuid_field + uuid_field),
+            replace(full, uuid_field, "<x>" + uuid_field + "</x>"),
+            replace(replace(full, uuid_field, ""), "<contents>", "<contents>" + uuid_field),
+            /// The other required fields.
+            replace(full, version_field, ""),
+            replace(full, version_field, version_field + version_field),
+            replace(full, timestamp_field, ""),
+            replace(full, timestamp_field, "<timestamp></timestamp>")};
+        for (const auto & metadata : bad_metadata)
+        {
+            writeFileWithContents(*writer, ".backup", metadata);
+            ResumableAttempt bad{.continuing = true, .files_done = 5};
+            EXPECT_EQ(bad.open(writer, uuid), ErrorCodes::BACKUP_ALREADY_EXISTS) << metadata;
+            EXPECT_FALSE(bad.published);
+        }
+
+        /// Longer than the parts that are read.
+        String files;
+        for (size_t i = 0; i != 1000; ++i)
+            files += "<file><name>" + std::to_string(i) + "</name><size>0</size></file>";
+        String large = full;
+        large.insert(large.find("</contents>"), files);
+        writeFileWithContents(*writer, ".backup", large);
+        ResumableAttempt with_large_metadata{.continuing = true, .files_done = 5};
+        EXPECT_EQ(with_large_metadata.open(writer, uuid), 0);
+        EXPECT_TRUE(with_large_metadata.published);
+    }
+}
+
+/// The lock file is written, but the caller doesn't get the backup because of an exception. The progress must stay, otherwise nobody would
+/// recognize the lock file.
+TEST(BackupImplResume, ExceptionAfterDestinationIsOpened)
+{
+    getContext();
+    ServerUUID::setRandomForUnitTests();
+    zkutil::ZooKeeperArgs args;
+    args.implementation = "testkeeper";
+    auto zookeeper = zkutil::ZooKeeper::create(args, nullptr, nullptr);
+    const String progress_path = "/backups/resumable/x";
+    zookeeper->createAncestors(progress_path);
+
+    ResumableBackupProgress progress;
+    progress.destination = "d";
+    progress.fingerprint = "f";
+    progress.snapshot_id = "s1";
+    progress.backup_uuid = toString(UUIDHelpers::generateV4());
+    progress.timestamp = "2026-12-25 00:00:00";
+
+    auto writer = std::make_shared<FaultyBackupWriter>();
+    const auto open_and_fail = [&]
+    {
+        ResumableBackupOwner owner(zookeeper, progress_path, progress);
+        BackupConcurrencyCounters backup_concurrency_counters;
+        auto params = getCreateParams(backup_concurrency_counters);
+        params.backup_uuid = parseFromString<UUID>(owner.getProgress().backup_uuid);
+        BackupResumeParams resume;
+        resume.check_owner = [&] { owner.checkOwner(); };
+        resume.timestamp_text = progress.timestamp;
+        resume.continuing_existing_progress = owner.isContinuingExistingProgress();
+        resume.metadata_published = [] { return false; };
+        resume.on_metadata_published = [] {};
+        resume.on_opened = [&] { owner.keepProgress(); };
+        resume.on_open_failed = [](bool) { FAIL() << "The destination must be opened"; };
+        params.resume = resume;
+        BackupImpl backup(params, BackupImpl::ArchiveParams{}, writer);
+        backup.setIsCorrupted();
+        throw std::bad_alloc();
+    };
+    EXPECT_THROW(open_and_fail(), std::bad_alloc);
+    EXPECT_TRUE(writer->fileExists(".lock"));
+    EXPECT_TRUE(zookeeper->exists(progress_path));
+    EXPECT_FALSE(zookeeper->exists(progress_path + "/owner"));
+
+    /// The next attempt has another UUID of its own, but continues with the one of the lock file.
+    const String first_uuid = progress.backup_uuid;
+    progress.backup_uuid = toString(UUIDHelpers::generateV4());
+    EXPECT_THROW(open_and_fail(), std::bad_alloc);
+    EXPECT_EQ(tryParseResumableBackupProgress(zookeeper->get(progress_path))->backup_uuid, first_uuid);
+}
+
+TEST(BackupImplResume, LockFileIsNotCreated)
+{
+    const UUID uuid = UUIDHelpers::generateV4();
+    {
+        /// The ownership is lost before the destination is changed.
+        auto writer = std::make_shared<FaultyBackupWriter>();
+        ResumableAttempt attempt{.successful_owner_checks = 0};
+        EXPECT_EQ(attempt.open(writer, uuid), ErrorCodes::ABORTED);
+        EXPECT_FALSE(writer->fileExists(".lock"));
+        EXPECT_EQ(attempt.lock_left, true);
+    }
+    {
+        /// The lock file of somebody else: it stays, and the progress of a new attempt doesn't.
+        auto writer = std::make_shared<FaultyBackupWriter>();
+        writeFileWithContents(*writer, ".lock", toString(UUIDHelpers::generateV4()));
+        ResumableAttempt attempt;
+        EXPECT_EQ(attempt.open(writer, uuid), ErrorCodes::BACKUP_ALREADY_EXISTS);
+        EXPECT_TRUE(writer->fileExists(".lock"));
+        EXPECT_EQ(attempt.lock_left, false);
+    }
+#if USE_AWS_S3
+    for (bool continuing : {false, true})
+    {
+        /// No right to write, or so it says: the error may come from a check made after the write. So the progress stays.
+        auto writer = std::make_shared<FaultyBackupWriter>();
+        writer->on_write_file_if_not_exists = [] { throw S3Exception("Access Denied", Aws::S3::S3Errors::ACCESS_DENIED); };
+        ResumableAttempt attempt{.continuing = continuing};
+        EXPECT_EQ(attempt.open(writer, uuid), ErrorCodes::S3_ERROR);
+        EXPECT_FALSE(writer->fileExists(".lock"));
+        EXPECT_EQ(attempt.lock_left, true);
+    }
+#endif
+    {
+        /// Nothing is known about the write, and the lock file isn't seen: it may appear later.
+        auto writer = std::make_shared<FaultyBackupWriter>();
+        writer->on_write_file_if_not_exists = [] { throw Exception(ErrorCodes::S3_ERROR, "Timeout"); };
+        ResumableAttempt attempt;
+        EXPECT_EQ(attempt.open(writer, uuid), ErrorCodes::S3_ERROR);
+        EXPECT_EQ(attempt.lock_left, true);
+    }
+    {
+        /// It can't be found out whether the lock file is there.
+        auto writer = std::make_shared<FaultyBackupWriter>();
+        writer->injected_exceptions.emplace(
+            FaultyBackupWriter::WRITE_FILE_IF_NOT_EXISTS_INJECTION_POINT,
+            ExceptionInfo{.message = "Timeout", .error_code = ErrorCodes::S3_ERROR});
+        writeFileWithContents(*writer, ".lock", toString(uuid));
+        writer->injected_exceptions.emplace(
+            FaultyBackupWriter::READ_FILE_INJECTION_POINT, ExceptionInfo{.message = "Timeout", .error_code = ErrorCodes::S3_ERROR});
+        ResumableAttempt attempt;
+        EXPECT_EQ(attempt.open(writer, uuid), ErrorCodes::S3_ERROR);
+        EXPECT_EQ(attempt.lock_left, true);
+    }
+}
+
+/// The lock file is written, but the answer is lost, and the file isn't visible for a while.
+TEST(BackupImplResume, AnswerToLockFileIsLost)
+{
+    const UUID uuid = UUIDHelpers::generateV4();
+    const auto make_writer = [&](size_t num_stale)
+    {
+        auto writer = std::make_shared<FaultyBackupWriter>();
+        writer->on_write_file_if_not_exists = [weak = std::weak_ptr(writer), uuid, num_stale]
+        {
+            auto self = weak.lock();
+            writeFileWithContents(*self, ".lock", toString(uuid));
+            self->num_stale_file_exists = num_stale;
+            throw Exception(ErrorCodes::S3_ERROR, "Timeout");
+        };
+        return writer;
+    };
+
+    /// It is seen at once, or by the second check: the attempt goes on.
+    for (size_t num_stale : {0, 1})
+    {
+        auto writer = make_writer(num_stale);
+        ResumableAttempt attempt;
+        EXPECT_EQ(attempt.open(writer, uuid), 0);
+        EXPECT_FALSE(attempt.lock_left.has_value());
+        EXPECT_TRUE(writer->fileExists(".lock"));
+    }
+
+    /// It isn't seen until the end: the progress is kept, and the next attempt recognizes the lock file.
+    auto writer = make_writer(100);
+    ResumableAttempt attempt;
+    EXPECT_EQ(attempt.open(writer, uuid), ErrorCodes::S3_ERROR);
+    EXPECT_EQ(attempt.lock_left, true);
+    writer->num_stale_file_exists = 0;
+    writer->on_write_file_if_not_exists = nullptr;
+    EXPECT_TRUE(writer->fileExists(".lock"));
+    ResumableAttempt next{.continuing = true};
+    EXPECT_EQ(next.open(writer, uuid), 0);
+}
+
+TEST(BackupImplResume, LockFileIsWrittenButCannotBeRead)
+{
+    const UUID uuid = UUIDHelpers::generateV4();
+    const auto run = [&](auto after_write)
+    {
+        auto writer = std::make_shared<FaultyBackupWriter>();
+        writer->on_write_file_if_not_exists = [&writer_ref = *writer, uuid, after_write]
+        {
+            writeFileWithContents(writer_ref, ".lock", toString(uuid));
+            after_write(writer_ref);
+        };
+        ResumableAttempt attempt;
+        /// The error of the write is reported, not the one of the checks after it.
+        EXPECT_EQ(attempt.open(writer, uuid), ErrorCodes::S3_ERROR);
+        EXPECT_EQ(attempt.lock_left, true);
+        writer->injected_exceptions.clear();
+        writer->num_stale_file_exists = 0;
+        EXPECT_TRUE(writer->fileExists(".lock"));
+    };
+
+#if USE_AWS_S3
+    /// The check after the upload is not allowed, and the file isn't visible.
+    run([](FaultyBackupWriter & writer)
+    {
+        writer.num_stale_file_exists = 100;
+        throw S3Exception("Access Denied", Aws::S3::S3Errors::ACCESS_DENIED);
+    });
+#endif
+
+    /// The first check fails in the middle of reading, the second one doesn't see the file: that isn't a foreign lock file.
+    run([](FaultyBackupWriter & writer)
+    {
+        writer.num_failing_reads = 1;
+        writer.num_stale_file_exists_after_failing_read = 100;
+        throw Exception(ErrorCodes::S3_ERROR, "Timeout");
+    });
+
+    /// All the checks fail.
+    run([](FaultyBackupWriter & writer)
+    {
+        writer.injected_exceptions.emplace(
+            FaultyBackupWriter::FILE_EXISTS_INJECTION_POINT,
+            ExceptionInfo{.message = "Forbidden", .error_code = ErrorCodes::INVALID_SHARD_ID});
+        throw Exception(ErrorCodes::S3_ERROR, "Timeout");
+    });
+}
+
+TEST(BackupImplResume, MetadataAppearsWhileLockFileIsCreated)
+{
+    const UUID uuid = UUIDHelpers::generateV4();
+    for (bool owned : {false, true})
+    {
+        for (bool continuing : {false, true})
+        {
+            auto writer = std::make_shared<FaultyBackupWriter>();
+            writer->on_write_file_if_not_exists = [&] { writeFileWithContents(*writer, ".backup", makeMetadata(uuid)); };
+            /// The first check is before the lock file is created.
+            ResumableAttempt attempt{.successful_owner_checks = owned ? 2u : 1u, .continuing = continuing};
+            EXPECT_EQ(attempt.open(writer, uuid), ErrorCodes::BACKUP_ALREADY_EXISTS);
+            const bool must_be_removed = owned && !continuing;
+            EXPECT_EQ(writer->fileExists(".lock"), !must_be_removed);
+            EXPECT_EQ(attempt.lock_left, !must_be_removed);
+        }
+    }
+}
+
+#if USE_LIBFIU
+TEST(BackupImplResume, CleanupAfterFailedOpen)
+{
+    for (bool owned : {false, true})
+    {
+        for (bool continuing : {false, true})
+        {
+            auto writer = std::make_shared<FaultyBackupWriter>();
+            /// The ownership is lost after the lock file is created: the first check is before that.
+            ResumableAttempt attempt{.successful_owner_checks = owned ? 2u : 1u, .continuing = continuing};
+            FailPointInjection::enableFailPoint("backup_from_snapshot_fail_after_lock_file_creation");
+            EXPECT_EQ(attempt.open(writer, UUIDHelpers::generateV4()), ErrorCodes::FAULT_INJECTED);
+
+            /// Only an attempt that has made the progress itself and still owns it removes the lock file.
+            const bool must_be_removed = owned && !continuing;
+            EXPECT_EQ(writer->fileExists(".lock"), !must_be_removed);
+            EXPECT_EQ(attempt.lock_left, !must_be_removed);
+        }
+    }
+}
+#endif
 #endif
 
 TEST_P(BackupImplLockFile, CheckLockFileThrowsDuringWriteFile)

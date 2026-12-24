@@ -8,6 +8,7 @@
 #include <Core/UUID.h>
 #include <Parsers/IAST_fwd.h>
 
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
@@ -18,6 +19,7 @@ namespace Poco::Util { class AbstractConfiguration; }
 namespace DB
 {
 class ASTBackupQuery;
+struct BackupResumeParams;
 struct BackupSettings;
 struct RestoreSettings;
 struct BackupInfo;
@@ -90,7 +92,8 @@ private:
         const BackupInfo & backup_info,
         const BackupSettings & backup_settings,
         std::shared_ptr<IBackupCoordination> backup_coordination,
-        const ContextPtr & context) const;
+        const ContextPtr & context,
+        const BackupResumeParams * resume = nullptr) const;
 
     void doBackup(
         BackupMutablePtr backup,
@@ -112,7 +115,8 @@ private:
         const BackupInfo & backup_info,
         const BackupSettings & backup_settings,
         std::shared_ptr<IBackupCoordination> backup_coordination,
-        const ContextPtr & context);
+        const ContextPtr & context,
+        bool resumable);
 #endif
 
     enum class ThreadPoolId : uint8_t;
@@ -120,8 +124,17 @@ private:
     /// Builds file infos for specified backup entries.
     void buildFileInfosForBackupEntries(const BackupPtr & backup, const BackupEntries & backup_entries, const ReadSettings & read_settings, std::shared_ptr<IBackupCoordination> backup_coordination, ThreadPoolId thread_pool_id, QueryStatusPtr process_list_element);
 
-    /// Write backup entries to an opened backup.
-    void writeBackupEntries(BackupMutablePtr backup, BackupEntries && backup_entries, const BackupOperationID & backup_id, std::shared_ptr<IBackupCoordination> backup_coordination, bool is_internal_backup, ThreadPoolId thread_pool_id, QueryStatusPtr process_list_element);
+    /// A part of the entries, for a resumable backup.
+    struct BackupEntriesBatch
+    {
+        size_t begin = 0;
+        size_t end = 0;
+        /// Called before every file, an exception stops the whole batch.
+        std::function<void()> check_before_file;
+    };
+
+    /// Write backup entries to an opened backup, the written ones are released. With `batch` only the entries of the batch that have their own data files are written.
+    void writeBackupEntries(BackupMutablePtr backup, BackupEntries & backup_entries, const BackupOperationID & backup_id, std::shared_ptr<IBackupCoordination> backup_coordination, bool is_internal_backup, ThreadPoolId thread_pool_id, QueryStatusPtr process_list_element, const BackupEntriesBatch * batch = nullptr);
 
     std::pair<BackupOperationID, BackupStatus> startRestoring(const ASTPtr & query, ContextMutablePtr context);
     struct RestoreStarter;

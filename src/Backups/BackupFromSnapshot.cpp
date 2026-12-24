@@ -5,11 +5,18 @@
 #include <Backups/BackupFromSnapshot.h>
 
 #include <Backups/BackupFactory.h>
+#include <Backups/BackupFileInfo.h>
 #include <Backups/BackupInfo.h>
+#include <Backups/BackupKeeperSettings.h>
 #include <Backups/BackupSettings.h>
 #include <Backups/BackupsHelper.h>
+#include <Backups/WithRetries.h>
 #include <Common/Exception.h>
+#include <Common/DateLUT.h>
+#include <Common/DateLUTImpl.h>
 #include <Common/FailPoint.h>
+#include <Common/LocalDateTime.h>
+#include <Common/SipHash.h>
 #include <Common/StringUtils.h>
 #include <Common/ThreadPool.h>
 #include <Common/ZooKeeper/KeeperException.h>
@@ -18,6 +25,7 @@
 #include <Common/quoteString.h>
 #include <Common/setThreadName.h>
 #include <Common/threadPoolCallbackRunner.h>
+#include <Common/typeid_cast.h>
 #include <Core/UUID.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
 #include <Disks/IDisk.h>
@@ -31,10 +39,14 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/ProcessList.h>
 #include <Parsers/ASTBackupQuery.h>
+#include <Parsers/ASTSetQuery.h>
 #include <Storages/StorageSharedMergeTree.h>
+#include <base/hex.h>
+#include <Poco/Util/AbstractConfiguration.h>
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <functional>
 #include <set>
 #include <string_view>
@@ -49,15 +61,22 @@ namespace DB
 namespace FailPoints
 {
     extern const char backup_from_snapshot_pause_before_holder_multi[];
+    extern const char smt_resumable_backup_pause_before_owner_multi[];
 }
 
 namespace ErrorCodes
 {
+    extern const int ABORTED;
     extern const int AZURE_OBJECT_CHANGED_DURING_READ;
+    extern const int BACKUP_ALREADY_EXISTS;
     extern const int BACKUP_DAMAGED;
     extern const int BACKUP_ENTRY_NOT_FOUND;
+    extern const int BACKUP_NOT_FOUND;
     extern const int BAD_ARGUMENTS;
     extern const int CANNOT_RESTORE_TO_NONENCRYPTED_DISK;
+    extern const int CORRUPTED_DATA;
+    extern const int FAILED_TO_SYNC_BACKUP_OR_RESTORE;
+    extern const int LOGICAL_ERROR;
     extern const int MEMORY_LIMIT_EXCEEDED;
     extern const int NOT_IMPLEMENTED;
     extern const int QUERY_WAS_CANCELLED;
@@ -125,8 +144,7 @@ void runInThreadPool(
             auto component_guard = Coordination::setCurrentComponent(current_component);
             try
             {
-                if (process_list_element)
-                    process_list_element->checkTimeLimit();
+                checkBackupIsNotStopped(process_list_element);
                 func(i);
             }
             catch (...)
@@ -237,6 +255,17 @@ void checkInlineSnapshotFiles(
                 "The size of file {} of the snapshot is {}, must be {}",
                 quoteString(file.name), actual_size ? std::to_string(*actual_size) : "different", file.size);
     });
+}
+
+/// Exactly "YYYY-MM-DD hh:mm:ss". The timestamp gets to the metadata as is, and the reader of the metadata has a looser parser.
+bool isValidTimestampText(const String & text)
+{
+    if (text.size() != 19)
+        return false;
+    const LocalDateTime time(text.data(), text.size());
+    return time.toString() == text && time.year() >= 1970 && time.year() <= 9999 && time.month() >= 1 && time.month() <= 12 && time.day() >= 1
+        && time.day() <= DateLUT::instance().daysInMonth(static_cast<Int16>(time.year()), time.month())
+        && time.hour() <= 23 && time.minute() <= 59 && time.second() <= 59;
 }
 
 String readChecksumsFile(const SnapshotFile & file, const ReadSettings & read_settings)
@@ -358,8 +387,9 @@ void checkBackupIsSnapshot(const IBackup & backup)
             "The backup (id '{}') has a base backup: a lightweight snapshot is never incremental", backup.getBackupId());
 }
 
-SnapshotBackupHolderNode::SnapshotBackupHolderNode(const ContextPtr & context, const String & snapshot_id, const SnapshotBackupHolder & holder)
-    : zookeeper(context->getGlobalContext()->getZooKeeper())
+SnapshotBackupHolderNode::SnapshotBackupHolderNode(
+    zkutil::ZooKeeperPtr zookeeper_, const String & snapshot_id, const SnapshotBackupHolder & holder)
+    : zookeeper(std::move(zookeeper_))
 {
     const String committed_path = snapshotCommittedPath(snapshot_id);
     Coordination::Stat stat;
@@ -507,6 +537,437 @@ std::vector<size_t> findFirstFilesOfSnapshotObjects(const std::vector<SnapshotFi
                 quoteString(first.name), quoteString(file.name), file.object_key, first.size, file.size);
     }
     return res;
+}
+
+String serializeResumableBackupProgress(const ResumableBackupProgress & progress)
+{
+    return serializeSnapshotMountRecord({
+        {"destination", progress.destination},
+        {"fingerprint", progress.fingerprint},
+        {"snapshot_id", progress.snapshot_id},
+        {"backup_uuid", progress.backup_uuid},
+        {"timestamp", progress.timestamp},
+        {"files_done", std::to_string(progress.files_done)}});
+}
+
+std::optional<ResumableBackupProgress> tryParseResumableBackupProgress(std::string_view data)
+{
+    auto values = tryParseSnapshotMountRecord(
+        data, {"destination", "fingerprint", "snapshot_id", "backup_uuid", "timestamp", "files_done"});
+    if (!values)
+        return std::nullopt;
+
+    ResumableBackupProgress progress;
+    const String & files_done = (*values)[5];
+    const auto [end, error] = std::from_chars(files_done.data(), files_done.data() + files_done.size(), progress.files_done);
+    if (error != std::errc{} || end != files_done.data() + files_done.size())
+        return std::nullopt;
+
+    progress.destination = std::move((*values)[0]);
+    progress.fingerprint = std::move((*values)[1]);
+    progress.snapshot_id = std::move((*values)[2]);
+    progress.backup_uuid = std::move((*values)[3]);
+    progress.timestamp = std::move((*values)[4]);
+    if (progress.destination.empty() || progress.fingerprint.empty() || !isValidSnapshotId(progress.snapshot_id)
+        || !isCanonicalUUIDString(progress.backup_uuid) || !isValidTimestampText(progress.timestamp))
+        return std::nullopt;
+    return progress;
+}
+
+void checkSettingsOfResumableBackupFromSnapshot(const ASTBackupQuery & query)
+{
+    const auto is_specified = [&](std::string_view name)
+    {
+        return query.settings && query.settings->as<const ASTSetQuery &>().changes.tryGet(name);
+    };
+    /// The id of the operation can't be used twice on one server, and it would get to the metadata, which must be the same after a rerun.
+    if (is_specified("id") || is_specified("backup_uuid"))
+        throw Exception(ErrorCodes::WRONG_BACKUP_SETTINGS,
+            "The settings id and backup_uuid cannot be used with resumable_backup_from_snapshot: every attempt gets a new id, and the backup "
+            "keeps the UUID of the first one");
+}
+
+void checkDestinationOfResumableBackupFromSnapshot(const BackupInfo & backup_info, const ContextPtr & context)
+{
+    const bool is_s3 = backup_info.backup_engine_name == "S3";
+    Strings components;
+    if (is_s3 || backup_info.backup_engine_name == "AzureBlobStorage")
+        components = BackupFactory::instance().getDestinationIdentityComponents(backup_info, context);
+    const auto has_component = [&](std::string_view component) { return std::ranges::find(components, component) != components.end(); };
+
+    if (!has_component("archive="))
+        throw Exception(ErrorCodes::WRONG_BACKUP_SETTINGS,
+            "The setting resumable_backup_from_snapshot is supported only for S3 and AzureBlobStorage destinations that are not archives");
+    /// What is written would never be found by reading that version.
+    if (is_s3 && !has_component("version_id="))
+        throw Exception(ErrorCodes::WRONG_BACKUP_SETTINGS,
+            "The destination of a backup with resumable_backup_from_snapshot cannot have versionId");
+}
+
+void checkBackupIsNotStopped(const QueryStatusPtr & process_list_element)
+{
+    if (process_list_element && !process_list_element->checkTimeLimit())
+        throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "Timeout exceeded while making a backup from a snapshot");
+}
+
+String getResumableBackupProgressPath(const BackupInfo & backup_info, const ContextPtr & context)
+{
+    String root = context->getConfigRef().getString("backups.zookeeper_path", "/clickhouse/backups");
+    while (root.ends_with('/'))
+        root.pop_back();
+    const String destination = getSnapshotBackupDestination(backup_info, context);
+    return root + "/resumable/" + sipHash128String(destination.data(), destination.size());
+}
+
+void createAncestorsOfResumableBackupProgress(
+    const String & progress_path, const ContextPtr & context, const QueryStatusPtr & process_list_element)
+{
+    WithRetries with_retries(
+        getLogger("BackupFromSnapshot"),
+        [global_context = context->getGlobalContext()] { return global_context->getZooKeeper(); },
+        BackupKeeperSettings(context),
+        process_list_element);
+    auto holder = with_retries.createRetriesControlHolder("createAncestorsOfResumableBackupProgress", WithRetries::kInitialization);
+    holder.retries_ctl.retryLoop([&, &zk = holder.faulty_zookeeper]()
+    {
+        with_retries.renewZooKeeper(zk);
+        zk->createAncestors(progress_path);
+    });
+}
+
+String getResumableBackupFingerprint(
+    const UUID & snapshot_uuid, const BackupSettings & backup_settings, const BackupFileInfos & file_infos, const BackupEntries & entries)
+{
+    if (file_infos.size() != entries.size())
+        throw Exception(ErrorCodes::LOGICAL_ERROR,
+            "Number of file infos ({}) doesn't match the number of backup entries ({})", file_infos.size(), entries.size());
+
+    SipHash hash;
+    auto update_string = [&](std::string_view str)
+    {
+        hash.update(static_cast<UInt64>(str.size()));
+        hash.update(str);
+    };
+
+    constexpr UInt64 format_version = 1;
+    hash.update(format_version);
+    hash.update(snapshot_uuid.toUnderType());
+    hash.update(static_cast<UInt8>(backup_settings.deduplicate_files));
+    hash.update(static_cast<UInt64>(backup_settings.data_file_name_generator));
+    hash.update(static_cast<UInt64>(backup_settings.data_file_name_prefix_length.value_or(0)));
+    update_string(backup_settings.s3_storage_class);
+    hash.update(static_cast<UInt64>(file_infos.size()));
+    for (size_t i = 0; i != file_infos.size(); ++i)
+    {
+        const auto & info = file_infos[i];
+        const auto & file = typeid_cast<const BackupEntryFromSnapshot &>(*entries[i].second).getSnapshotFile();
+        update_string(info.file_name);
+        hash.update(info.size);
+        hash.update(info.checksum);
+        update_string(info.data_file_name);
+        update_string(file.object_key);
+        update_string(file.etag);
+    }
+    return getHexUIntLowercase(hash.get128());
+}
+
+size_t findResumableBackupBatchEnd(const BackupFileInfos & file_infos, size_t begin, UInt64 max_files, UInt64 max_new_bytes)
+{
+    UInt64 new_bytes = 0;
+    size_t end = begin;
+    while (end != file_infos.size() && end - begin < max_files && new_bytes < max_new_bytes)
+    {
+        const auto & info = file_infos[end];
+        const UInt64 file_new_bytes = info.data_file_index == end ? info.size : 0;
+        /// A file that is too big for any batch gets its own one.
+        if (end != begin && file_new_bytes > max_new_bytes - new_bytes)
+            break;
+        new_bytes += file_new_bytes;
+        ++end;
+    }
+    return end;
+}
+
+void addHowToGiveUpResumableBackup(Exception & e, const BackupInfo & backup_info, const ContextPtr & context)
+{
+    /// The snapshot is unlocked, or its metadata or objects are removed; the lock file is gone; something else is at the destination.
+    if (e.code() != ErrorCodes::BACKUP_NOT_FOUND && e.code() != ErrorCodes::BACKUP_ENTRY_NOT_FOUND
+        && e.code() != ErrorCodes::FAILED_TO_SYNC_BACKUP_OR_RESTORE
+        && e.code() != ErrorCodes::BACKUP_ALREADY_EXISTS && e.code() != ErrorCodes::CORRUPTED_DATA)
+        return;
+    try
+    {
+        const String progress_path = getResumableBackupProgressPath(backup_info, context);
+        if (!context->getGlobalContext()->getZooKeeper()->exists(progress_path))
+            return;
+        e.addMessage(
+            "There is an unfinished resumable backup at this destination. If it can't be continued, make the backup to a new destination: "
+            "this is the only supported way to give it up, and nothing has to be cleaned up for that. When no attempt is running, its "
+            "progress in Keeper can be released with: clickhouse keeper-client -q \"rmr '{}'\". This releases only the progress, it doesn't "
+            "make the old destination safe to use again", progress_path);
+    }
+    catch (...)
+    {
+        tryLogCurrentException("BackupFromSnapshot", "Cannot check the progress of a resumable backup");
+    }
+}
+
+ResumableBackupOwner::ResumableBackupOwner(
+    zkutil::ZooKeeperPtr zookeeper_, const String & progress_path_, const ResumableBackupProgress & new_progress)
+    : zookeeper(std::move(zookeeper_))
+    , progress_path(progress_path_)
+    , owner_path(progress_path + "/owner")
+    , token(toString(UUIDHelpers::generateV4()))
+    , log(getLogger("ResumableBackupOwner"))
+{
+    try
+    {
+        claim(new_progress);
+        installWatch();
+    }
+    catch (...)
+    {
+        /// The claim may have been applied even if it failed here. `release` removes the nodes only if the owner has our token.
+        release();
+        throw;
+    }
+}
+
+ResumableBackupOwner::~ResumableBackupOwner()
+{
+    release();
+}
+
+void ResumableBackupOwner::claim(const ResumableBackupProgress & new_progress)
+{
+    constexpr size_t max_rounds = 10;
+    for (size_t round = 0; round != max_rounds; ++round)
+    {
+        String data;
+        Coordination::Stat stat;
+        const bool exists = zookeeper->tryGet(progress_path, data, &stat);
+
+        ResumableBackupProgress claimed = new_progress;
+        Coordination::Requests ops;
+        if (exists)
+        {
+            if (zookeeper->exists(owner_path))
+                throw Exception(ErrorCodes::ABORTED,
+                    "Another attempt of this backup is running. If it has just crashed, wait until its Keeper session expires. "
+                    "Its progress is at {} in Keeper", progress_path);
+
+            auto parsed = tryParseResumableBackupProgress(data);
+            if (!parsed)
+                throw Exception(ErrorCodes::CORRUPTED_DATA, "The progress of a resumable backup at {} in Keeper is malformed", progress_path);
+            if (parsed->destination != new_progress.destination || parsed->fingerprint != new_progress.fingerprint)
+                throw Exception(ErrorCodes::BACKUP_ALREADY_EXISTS,
+                    "The unfinished backup at this destination was made from another snapshot (it was '{}', now it's '{}'), with other settings "
+                    "that affect its contents, or the objects of the snapshot were replaced: it cannot be continued",
+                    parsed->snapshot_id, new_progress.snapshot_id);
+            claimed = std::move(*parsed);
+            ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(progress_path, stat.version, stat.czxid));
+        }
+        else
+            ops.emplace_back(zkutil::makeCreateRequest(
+                progress_path, serializeResumableBackupProgress(claimed), zkutil::CreateMode::Persistent));
+        ops.emplace_back(zkutil::makeCreateRequest(owner_path, token, zkutil::CreateMode::Ephemeral));
+
+        /// `release` needs it if this request is applied but its answer is lost.
+        continuing_existing_progress = exists;
+        Coordination::Responses responses;
+        Coordination::Error code = Coordination::Error::ZOK;
+        try
+        {
+            code = zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
+        }
+        catch (const Coordination::Exception & e)
+        {
+            if (!Coordination::isHardwareError(e.code))
+                throw;
+            LOG_INFO(log, "The answer to the claim of {} was lost ({}), checking the result", progress_path, e.code);
+            /// Throws if the session is gone, the node goes away with it.
+            String owner_data;
+            if (!zookeeper->tryGet(owner_path, owner_data) || owner_data != token)
+                continue;
+        }
+
+        if (code == Coordination::Error::ZOK)
+        {
+            progress = std::move(claimed);
+            return;
+        }
+        /// The state has changed, look again.
+        if (code != Coordination::Error::ZNODEEXISTS && code != Coordination::Error::ZBADVERSION && code != Coordination::Error::ZNONODE)
+            zkutil::KeeperMultiException::check(code, ops, responses);
+    }
+    throw Exception(ErrorCodes::ABORTED, "The progress of the backup at {} in Keeper keeps changing, retry later", progress_path);
+}
+
+void ResumableBackupOwner::installWatch()
+{
+    /// Nobody but the owner changes the progress, so it is still the one that was claimed.
+    Coordination::Stat stat;
+    if (!zookeeper->exists(progress_path, &stat))
+        throwNotOwner();
+    progress_czxid = stat.czxid;
+    progress_version = stat.version;
+
+    String data;
+    if (!zookeeper->tryGet(owner_path, data, &stat) || data != token)
+        throwNotOwner();
+    owner_czxid = stat.czxid;
+
+    /// The node is never written again, so any event means that it is gone or that the session is over.
+    auto callback = std::make_shared<Coordination::WatchCallback>(
+        [lost = owner_lost](const Coordination::WatchResponse &) { lost->store(true); });
+    if (!zookeeper->existsWatch(owner_path, &stat, callback) || stat.czxid != owner_czxid)
+    {
+        owner_lost->store(true);
+        throwNotOwner();
+    }
+}
+
+void ResumableBackupOwner::throwNotOwner() const
+{
+    throw Exception(ErrorCodes::ABORTED,
+        "This attempt of the backup doesn't own its progress at {} in Keeper anymore: the Keeper session was lost, or the node was removed. "
+        "Run the same query again to continue", progress_path);
+}
+
+void ResumableBackupOwner::checkOwner() const
+{
+    /// All the queries of the server share the session, so its id doesn't tell whose node it is.
+    String data;
+    Coordination::Stat stat;
+    if (!zookeeper->tryGet(owner_path, data, &stat) || stat.czxid != owner_czxid || data != token)
+        throwNotOwner();
+}
+
+bool ResumableBackupOwner::isLocallyOwned() const
+{
+    return !owner_lost->load() && !zookeeper->expired();
+}
+
+void ResumableBackupOwner::checkLocallyOwned() const
+{
+    if (!isLocallyOwned())
+        throwNotOwner();
+}
+
+ResumableBackupOwner::MultiResult ResumableBackupOwner::tryMultiAsOwner(const Coordination::Requests & requests)
+{
+    Coordination::Requests ops{StorageSharedMergeTree::makeCheckStatRequest(owner_path, /*version=*/ -1, owner_czxid)};
+    ops.insert(ops.end(), requests.begin(), requests.end());
+    FailPointInjection::pauseFailPoint(FailPoints::smt_resumable_backup_pause_before_owner_multi);
+    Coordination::Responses responses;
+    const auto code = zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
+    if (code == Coordination::Error::ZOK)
+        return MultiResult::Applied;
+    const size_t failed_index = zkutil::getFailedOpIndex(code, responses);
+    if (failed_index == 0)
+        return MultiResult::NotOwner;
+    LOG_WARNING(log, "Request #{} of the owner of {} has failed: {}", failed_index, progress_path, code);
+    return MultiResult::RequestFailed;
+}
+
+void ResumableBackupOwner::multiAsOwner(const Coordination::Requests & requests)
+{
+    switch (tryMultiAsOwner(requests))
+    {
+        case MultiResult::Applied:
+            return;
+        case MultiResult::NotOwner:
+            throwNotOwner();
+        case MultiResult::RequestFailed:
+            throw Exception(ErrorCodes::ABORTED,
+                "The progress of the backup at {} in Keeper was changed or removed by somebody else", progress_path);
+    }
+}
+
+void ResumableBackupOwner::saveCheckpoint(UInt64 files_done)
+{
+    keepProgress();
+    auto new_progress = progress;
+    new_progress.files_done = files_done;
+    const String data = serializeResumableBackupProgress(new_progress);
+    int32_t new_version = progress_version + 1;
+    try
+    {
+        multiAsOwner({zkutil::makeSetRequest(progress_path, data, progress_version)});
+    }
+    catch (const Coordination::Exception & e)
+    {
+        LOG_INFO(log, "The answer to the checkpoint of {} was lost ({}), checking the result", progress_path, e.code);
+        String actual_data;
+        Coordination::Stat stat;
+        if (!zookeeper->tryGet(progress_path, actual_data, &stat) || stat.czxid != progress_czxid || actual_data != data)
+            throw;
+        checkOwner();
+        new_version = stat.version;
+    }
+    progress = std::move(new_progress);
+    progress_version = new_version;
+}
+
+void ResumableBackupOwner::removeWithProgress()
+{
+    try
+    {
+        multiAsOwner({zkutil::makeRemoveRequest(owner_path, -1), zkutil::makeRemoveRequest(progress_path, progress_version)});
+    }
+    catch (const Coordination::Exception & e)
+    {
+        LOG_INFO(log, "The answer to the removal of {} was lost ({}), checking the result", progress_path, e.code);
+        if (zookeeper->exists(progress_path))
+            throw;
+    }
+    released = true;
+}
+
+void ResumableBackupOwner::release() noexcept
+{
+    if (released)
+        return;
+    released = true;
+
+    /// The version of a progress without checkpoints is 0, so it doesn't matter if it wasn't read.
+    bool remove_progress = !continuing_existing_progress && !keep_progress;
+    constexpr size_t max_attempts = 3;
+    for (size_t attempt = 0; attempt != max_attempts; ++attempt)
+    {
+        try
+        {
+            if (!owner_czxid || attempt)
+            {
+                /// The answer to the previous request was lost, or the czxid wasn't read.
+                String data;
+                Coordination::Stat stat;
+                if (!zookeeper->tryGet(owner_path, data, &stat) || data != token)
+                    return;
+                owner_czxid = stat.czxid;
+            }
+            Coordination::Requests requests{zkutil::makeRemoveRequest(owner_path, -1)};
+            if (remove_progress)
+                requests.emplace_back(zkutil::makeRemoveRequest(progress_path, progress_version));
+            switch (tryMultiAsOwner(requests))
+            {
+                case MultiResult::Applied:
+                    return;
+                case MultiResult::NotOwner:
+                    LOG_INFO(log, "{} is not owned by this attempt anymore", owner_path);
+                    return;
+                case MultiResult::RequestFailed:
+                    /// Somebody has changed the progress: leave it alone, but let another attempt start.
+                    remove_progress = false;
+                    break;
+            }
+        }
+        catch (...)
+        {
+            tryLogCurrentException(log, "Cannot remove " + owner_path, LogsLevel::warning);
+        }
+    }
+    LOG_WARNING(log, "{} stays until the Keeper session ends, the backup cannot be continued before that", owner_path);
 }
 
 SnapshotObjectProblem findSnapshotObjectProblem(

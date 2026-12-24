@@ -33,6 +33,7 @@
 #include <Parsers/ASTSystemQuery.h>
 #include <Parsers/ASTFunction.h>
 #include <Common/DateLUT.h>
+#include <Common/LocalDateTime.h>
 #include <Common/Exception.h>
 #include <Common/Macros.h>
 #include <Common/logger_useful.h>
@@ -48,6 +49,8 @@
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Core/Settings.h>
 #include <Core/ServerSettings.h>
+#include <IO/ReadHelpers.h>
+#include <IO/WriteHelpers.h>
 
 #include <boost/range/adaptor/map.hpp>
 
@@ -87,6 +90,12 @@ namespace FailPoints
     extern const char backup_pause_on_start[];
     extern const char restore_pause_on_start[];
 #if CLICKHOUSE_CLOUD
+    extern const char backup_from_snapshot_fail_after_batch[];
+    extern const char backup_from_snapshot_fail_before_batch_checkpoint[];
+    extern const char backup_from_snapshot_fail_before_manifest_init[];
+    extern const char backup_from_snapshot_fail_before_progress_cleanup[];
+    extern const char smt_resumable_backup_pause_before_publish[];
+    extern const char smt_resumable_backup_pause_in_batch[];
     extern const char smt_snapshot_backup_pause_after_holder[];
     extern const char smt_snapshot_backup_pause_before_copy[];
 #endif
@@ -97,6 +106,8 @@ namespace ErrorCodes
     extern const int ABORTED;
     extern const int ACCESS_DENIED;
     extern const int BAD_ARGUMENTS;
+    extern const int CORRUPTED_DATA;
+    extern const int FAULT_INJECTED;
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
     extern const int QUERY_WAS_CANCELLED;
@@ -425,6 +436,9 @@ struct BackupsWorker::BackupStarter
     BackupInfo backup_info;
 #if CLICKHOUSE_CLOUD
     BackupInfo snapshot_info; /// Only for BACKUP FROM SNAPSHOT.
+    /// A resumable BACKUP FROM SNAPSHOT. If it fails, its files are kept: they are needed to continue it, and another attempt may be
+    /// writing to the same destination with the same lock file already.
+    bool resumable = false;
 #endif
     String backup_id;
     String backup_name_for_logging;
@@ -442,14 +456,22 @@ struct BackupsWorker::BackupStarter
         , query_context(context_)
         , backup_context(Context::createCopy(query_context))
     {
+#if CLICKHOUSE_CLOUD
+        if (backup_query->base_snapshot_name)
+        {
+            /// BACKUP ON *.*: the query names no tables, and the names in the metadata of the snapshot can be forged (6d design 4.2).
+            query_context->checkAccess(AccessType::BACKUP);
+            resumable = query_context->getSettingsRef()[Setting::resumable_backup_from_snapshot];
+            if (resumable)
+                checkSettingsOfResumableBackupFromSnapshot(*backup_query);
+        }
+#endif
         backup_settings = BackupSettings::fromBackupQuery(*backup_query);
         backup_context->makeQueryContext();
 
         if (backup_query->base_snapshot_name)
         {
 #if CLICKHOUSE_CLOUD
-            /// BACKUP ON *.*: the query names no tables, and the names in the metadata of the snapshot can be forged (6d design 4.2).
-            query_context->checkAccess(AccessType::BACKUP);
             checkBackupFromSnapshotQuery(*backup_query, backup_settings);
 #else
             throw Exception(ErrorCodes::NOT_IMPLEMENTED, "BACKUP FROM SNAPSHOT is not supported in this build");
@@ -466,16 +488,19 @@ struct BackupsWorker::BackupStarter
         backup_context->setQueryPrivilegesInfo(query_context->getQueryPrivilegesInfoPtr());
 
         backup_info = BackupInfo::fromAST(*backup_query->backup_name);
+#if !CLICKHOUSE_CLOUD
         const bool resumable_backup_from_snapshot = backup_context->getSettingsRef()[Setting::resumable_backup_from_snapshot];
         if (resumable_backup_from_snapshot)
             throw Exception(
                 ErrorCodes::WRONG_BACKUP_SETTINGS,
                 "Setting `resumable_backup_from_snapshot` is only supported in ClickHouse Cloud");
-#if CLICKHOUSE_CLOUD
+#else
         if (backup_query->base_snapshot_name)
         {
             snapshot_info = prepareLocatorForBackupFromSnapshot(BackupInfo::fromAST(*backup_query->base_snapshot_name), backup_context);
             backup_info = prepareLocatorForBackupFromSnapshot(backup_info, backup_context);
+            if (resumable)
+                checkDestinationOfResumableBackupFromSnapshot(backup_info, backup_context);
         }
 #endif
         backup_name_for_logging = backup_info.toStringForLogging();
@@ -606,8 +631,17 @@ struct BackupsWorker::BackupStarter
 #if CLICKHOUSE_CLOUD
         if (backup_query->base_snapshot_name)
         {
-            backups_worker.doBackupFromSnapshot(backup, snapshot_info, backup_id, backup_info, backup_settings,
-                                                backup_coordination, backup_context);
+            try
+            {
+                backups_worker.doBackupFromSnapshot(backup, snapshot_info, backup_id, backup_info, backup_settings,
+                                                    backup_coordination, backup_context, resumable);
+            }
+            catch (Exception & e)
+            {
+                if (resumable)
+                    addHowToGiveUpResumableBackup(e, backup_info, backup_context);
+                throw;
+            }
         }
         else
 #endif
@@ -666,6 +700,11 @@ struct BackupsWorker::BackupStarter
         bool should_remove_files_in_backup = backup && backup_is_corrupted && backups_worker.remove_backup_files_after_failure
             && backup_coordination && backup_coordination->isErrorSet() &&
             (backup_coordination->isBackupQuerySentToOtherHosts() ? backup_coordination->allHostsFinished() : backup_coordination->finished());
+
+#if CLICKHOUSE_CLOUD
+        if (resumable)
+            should_remove_files_in_backup = false;
+#endif
 
         if (should_remove_files_in_backup)
             backup->tryRemoveAllFiles();
@@ -740,7 +779,8 @@ BackupMutablePtr BackupsWorker::openBackupForWriting(
     const BackupInfo & backup_info,
     const BackupSettings & backup_settings,
     std::shared_ptr<IBackupCoordination> backup_coordination,
-    const ContextPtr & context) const
+    const ContextPtr & context,
+    [[maybe_unused]] const BackupResumeParams * resume) const
 {
     LOG_TRACE(log, "Opening backup for writing");
     BackupFactory::CreateParams backup_create_params;
@@ -776,6 +816,10 @@ BackupMutablePtr BackupsWorker::openBackupForWriting(
     backup_create_params.azure_attempt_to_create_container = backup_settings.azure_attempt_to_create_container;
     backup_create_params.read_settings = getReadSettingsForBackup(context, backup_settings);
     backup_create_params.write_settings = getWriteSettingsForBackup(context);
+#if CLICKHOUSE_CLOUD
+    if (resume)
+        backup_create_params.resume = *resume;
+#endif
     auto backup = BackupFactory::instance().createBackup(backup_create_params);
     LOG_INFO(log, "Opened backup for writing");
     return backup;
@@ -875,7 +919,7 @@ void BackupsWorker::doBackup(
         chassert(backup_coordination);
         chassert(context);
         buildFileInfosForBackupEntries(backup, backup_entries, read_settings, backup_coordination, backup_thread_pool_id, context->getProcessListElement());
-        writeBackupEntries(backup, std::move(backup_entries), backup_id, backup_coordination, is_internal_backup, backup_thread_pool_id, context->getProcessListElement());
+        writeBackupEntries(backup, backup_entries, backup_id, backup_coordination, is_internal_backup, backup_thread_pool_id, context->getProcessListElement());
 
         /// We have written our backup entries (there is no need to sync it with other hosts because it's the last stage).
         backup_coordination->setStage(Stage::COMPLETED, "", /* sync = */ false);
@@ -967,7 +1011,8 @@ void BackupsWorker::doBackupFromSnapshot(
     const BackupInfo & backup_info,
     const BackupSettings & backup_settings,
     std::shared_ptr<IBackupCoordination> backup_coordination,
-    const ContextPtr & context)
+    const ContextPtr & context,
+    bool resumable)
 {
     const auto read_settings = getReadSettingsForBackup(context, backup_settings);
     const auto process_list_element = context->getProcessListElement();
@@ -983,8 +1028,19 @@ void BackupsWorker::doBackupFromSnapshot(
     const BackupPtr snapshot = BackupFactory::instance().createBackup(snapshot_open_params);
     checkBackupIsSnapshot(*snapshot);
 
+    const String destination = getSnapshotBackupDestination(backup_info, context);
+    String progress_path;
+    if (resumable)
+    {
+        progress_path = getResumableBackupProgressPath(backup_info, context);
+        createAncestorsOfResumableBackupProgress(progress_path, context, process_list_element);
+    }
+
+    /// The holder and the owner of a resumable backup use the same session: if it is lost, the snapshot is not protected anymore, and the
+    /// attempt can't go on in a new session.
+    const auto zookeeper = context->getGlobalContext()->getZooKeeper();
     /// Until the end of this function: the snapshot can be unlocked as soon as the status of the backup is final.
-    const SnapshotBackupHolderNode holder(context, snapshot->getBackupId(), {backup_id, getSnapshotBackupDestination(backup_info, context)});
+    const SnapshotBackupHolderNode holder(zookeeper, snapshot->getBackupId(), {backup_id, destination});
     FailPointInjection::pauseFailPoint(FailPoints::smt_snapshot_backup_pause_after_holder);
 
     /// Everything about the source is checked before the destination is touched.
@@ -994,15 +1050,123 @@ void BackupsWorker::doBackupFromSnapshot(
     backup_coordination->addFileInfos(::DB::buildFileInfosForBackupEntries(
         backup_entries, /* base_backup = */ nullptr, read_settings, thread_pool, process_list_element));
 
-    backup = openBackupForWriting(backup_info, backup_settings, backup_coordination, context);
-    setEngineSettings(backup_id, backup->getEngineSettings());
+    /// Before anything is changed at the destination or in the progress.
+    checkBackupIsNotStopped(process_list_element);
+    if (!resumable)
+    {
+        backup = openBackupForWriting(backup_info, backup_settings, backup_coordination, context);
+        setEngineSettings(backup_id, backup->getEngineSettings());
 
-    FailPointInjection::pauseFailPoint(FailPoints::smt_snapshot_backup_pause_before_copy);
-    writeBackupEntries(backup, std::move(backup_entries), backup_id, backup_coordination, /* is_internal_backup = */ false,
-                       ThreadPoolId::BACKUP, process_list_element);
-    backup_coordination->setStage(Stage::COMPLETED, "", /* sync = */ false);
+        FailPointInjection::pauseFailPoint(FailPoints::smt_snapshot_backup_pause_before_copy);
+        writeBackupEntries(backup, backup_entries, backup_id, backup_coordination, /* is_internal_backup = */ false,
+                           ThreadPoolId::BACKUP, process_list_element);
+        backup_coordination->setStage(Stage::COMPLETED, "", /* sync = */ false);
 
-    backup->finalizeWriting();
+        backup->finalizeWriting();
+    }
+    else
+    {
+        const auto & file_infos = backup_coordination->getFileInfos();
+        ResumableBackupProgress new_progress;
+        new_progress.destination = destination;
+        new_progress.fingerprint = getResumableBackupFingerprint(snapshot->getUUID(), backup_settings, file_infos, backup_entries);
+        new_progress.snapshot_id = snapshot->getBackupId();
+        new_progress.backup_uuid = toString(*backup_settings.backup_uuid);
+        new_progress.timestamp = toString(LocalDateTime{std::time(nullptr)});
+
+        fiu_do_on(FailPoints::backup_from_snapshot_fail_before_manifest_init,
+        {
+            throw Exception(ErrorCodes::FAULT_INJECTED, "Failpoint backup_from_snapshot_fail_before_manifest_init is triggered");
+        });
+
+        /// Its destructor lets another attempt start. By that time all the writes have finished: `writeBackupEntries` waits for them.
+        const auto owner = std::make_shared<ResumableBackupOwner>(zookeeper, progress_path, new_progress);
+        const auto & progress = owner->getProgress();
+        if (progress.files_done > file_infos.size())
+            throw Exception(ErrorCodes::CORRUPTED_DATA,
+                "The progress at {} in Keeper has {} files done, but there are only {} files",
+                progress_path, progress.files_done, file_infos.size());
+        LOG_INFO(log, "{} the progress of backup {} at {} in Keeper, {} of {} files are done",
+            owner->isContinuingExistingProgress() ? "Continuing" : "Created", progress.backup_uuid, progress_path,
+            progress.files_done, file_infos.size());
+
+        /// `backup` keeps the callbacks longer than the owner lives.
+        auto lock_owner = [weak_owner = std::weak_ptr(owner)]
+        {
+            auto res = weak_owner.lock();
+            if (!res)
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "The attempt of the resumable backup is over");
+            return res;
+        };
+        const auto metadata_published = std::make_shared<std::atomic_bool>(false);
+        BackupResumeParams resume;
+        resume.check_owner = [lock_owner] { lock_owner()->checkOwner(); };
+        resume.timestamp_text = progress.timestamp;
+        resume.continuing_existing_progress = owner->isContinuingExistingProgress();
+        resume.files_done = progress.files_done;
+        resume.metadata_published = [metadata_published] { return metadata_published->load(); };
+        resume.on_metadata_published = [metadata_published] { metadata_published->store(true); };
+        resume.on_opened = [lock_owner] { lock_owner()->keepProgress(); };
+        resume.on_open_failed = [lock_owner](bool lock_left)
+        {
+            if (lock_left)
+                lock_owner()->keepProgress();
+            else
+                lock_owner()->removeWithProgress();
+        };
+
+        /// The UUID and the id in the metadata are the ones of the first attempt. `backup_id` is the id of this operation only.
+        BackupSettings settings_of_first_attempt = backup_settings;
+        settings_of_first_attempt.backup_uuid = parse<UUID>(progress.backup_uuid);
+        settings_of_first_attempt.id = progress.backup_uuid;
+        checkBackupIsNotStopped(process_list_element);
+        /// If it fails before BackupResumer starts to work, there is no lock file, and the owner removes the progress it has created.
+        backup = openBackupForWriting(backup_info, settings_of_first_attempt, backup_coordination, context, &resume);
+        setEngineSettings(backup_id, backup->getEngineSettings());
+
+        FailPointInjection::pauseFailPoint(FailPoints::smt_snapshot_backup_pause_before_copy);
+        size_t files_done = progress.files_done;
+        while (!metadata_published->load() && files_done != file_infos.size())
+        {
+            /// Also after every checkpoint but the last one. The jobs check it too, but a batch of duplicates has no jobs.
+            checkBackupIsNotStopped(process_list_element);
+            owner->checkOwner();
+            BackupEntriesBatch batch;
+            batch.begin = files_done;
+            batch.end = findResumableBackupBatchEnd(
+                file_infos, files_done, backup_settings.resumable_backup_batch_size, backup_settings.resumable_backup_batch_size_bytes);
+            batch.check_before_file = [&]
+            {
+                checkBackupIsNotStopped(process_list_element);
+                owner->checkLocallyOwned();
+            };
+            writeBackupEntries(backup, backup_entries, backup_id, backup_coordination, /* is_internal_backup = */ false,
+                               ThreadPoolId::BACKUP, process_list_element, &batch);
+
+            fiu_do_on(FailPoints::backup_from_snapshot_fail_before_batch_checkpoint,
+            {
+                throw Exception(ErrorCodes::FAULT_INJECTED, "Failpoint backup_from_snapshot_fail_before_batch_checkpoint is triggered");
+            });
+            files_done = batch.end;
+            owner->saveCheckpoint(files_done);
+            fiu_do_on(FailPoints::backup_from_snapshot_fail_after_batch,
+            {
+                throw Exception(ErrorCodes::FAULT_INJECTED, "Failpoint backup_from_snapshot_fail_after_batch is triggered");
+            });
+        }
+        backup_coordination->setStage(Stage::COMPLETED, "", /* sync = */ false);
+
+        /// All the writes have finished, and the last batch is recorded.
+        FailPointInjection::pauseFailPoint(FailPoints::smt_resumable_backup_pause_before_publish);
+        checkBackupIsNotStopped(process_list_element);
+        backup->finalizeWriting();
+        fiu_do_on(FailPoints::backup_from_snapshot_fail_before_progress_cleanup,
+        {
+            throw Exception(ErrorCodes::FAULT_INJECTED, "Failpoint backup_from_snapshot_fail_before_progress_cleanup is triggered");
+        });
+        owner->removeWithProgress();
+    }
+
     setNumFilesAndSize(backup_id, backup->getNumFiles(), backup->getTotalSize(), backup->getNumEntries(),
                        backup->getUncompressedSize(), backup->getCompressedSize(), 0, 0);
 }
@@ -1018,14 +1182,17 @@ void BackupsWorker::buildFileInfosForBackupEntries(const BackupPtr & backup, con
 
 void BackupsWorker::writeBackupEntries(
     BackupMutablePtr backup,
-    BackupEntries && backup_entries,
+    BackupEntries & backup_entries,
     const OperationID & backup_id,
     std::shared_ptr<IBackupCoordination> backup_coordination,
     bool is_internal_backup,
     ThreadPoolId thread_pool_id,
-    QueryStatusPtr process_list_element)
+    QueryStatusPtr process_list_element,
+    const BackupEntriesBatch * batch)
 {
-    LOG_TRACE(log, "{}, num backup entries={}", Stage::WRITING_BACKUP, backup_entries.size());
+    const size_t begin_index = batch ? batch->begin : 0;
+    const size_t num_entries = (batch ? batch->end : backup_entries.size()) - begin_index;
+    LOG_TRACE(log, "{}, num backup entries={}", Stage::WRITING_BACKUP, num_entries);
     backup_coordination->setStage(Stage::WRITING_BACKUP, "", /* sync = */ true);
 
     const auto & file_infos = backup_coordination->getFileInfos();
@@ -1048,18 +1215,26 @@ void BackupsWorker::writeBackupEntries(
     if (test_randomize_order)
     {
         /// Randomize the order in which we write backup entries to the backup.
-        writing_order.resize(backup_entries.size());
-        std::iota(writing_order.begin(), writing_order.end(), 0);
+        writing_order.resize(num_entries);
+        std::iota(writing_order.begin(), writing_order.end(), begin_index);
         std::shuffle(writing_order.begin(), writing_order.end(), thread_local_rng);
     }
 
     ThreadPoolCallbackRunnerLocal<void> runner(thread_pool, ThreadName::BACKUP_WORKER);
-    for (size_t i = 0; i != backup_entries.size(); ++i)
+    for (size_t i = 0; i != num_entries; ++i)
     {
         if (failed)
             break;
 
-        size_t index = !writing_order.empty() ? writing_order[i] : i;
+        size_t index = !writing_order.empty() ? writing_order[i] : begin_index + i;
+
+#if CLICKHOUSE_CLOUD
+        if (batch && i == num_entries / 2)
+            FailPointInjection::pauseFailPoint(FailPoints::smt_resumable_backup_pause_in_batch);
+#endif
+        /// The others are empty or refer to the data file of an earlier entry.
+        if (batch && file_infos[index].data_file_index != index)
+            continue;
 
         auto & entry = backup_entries[index].second;
 
@@ -1074,7 +1249,7 @@ void BackupsWorker::writeBackupEntries(
         /// Using references here is fine as the variables reference objects either belonging to `this` or passed as references in the
         /// function. The exception is file_info, which is itself a reference to `file_infos`, created before the runner (so it will be
         /// destroyed after)
-        auto job = [&failed, &process_list_element, &backup, &file_info, &entry, this, is_internal_backup, &backup_id,
+        auto job = [&failed, &process_list_element, &backup, &file_info, &entry, this, is_internal_backup, &backup_id, batch,
                     current_component = Coordination::getCurrentComponent()]()
         {
             auto local_component_guard = Coordination::setCurrentComponent(current_component);
@@ -1082,7 +1257,9 @@ void BackupsWorker::writeBackupEntries(
                 return;
             try
             {
-                if (process_list_element)
+                if (batch)
+                    batch->check_before_file();
+                else if (process_list_element)
                     process_list_element->checkTimeLimit();
 
 #if CLICKHOUSE_CLOUD

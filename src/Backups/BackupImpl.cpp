@@ -512,6 +512,10 @@ void BackupImpl::writeBackupMetadata()
     std::unique_ptr<WriteBuffer> out;
     if (use_archive)
         out = archive_writer->writeFile(".backup");
+#if CLICKHOUSE_CLOUD
+    else if (params.resume)
+        out = writer->writeFileIfNotExists(".backup");   /// Another attempt may have published it already.
+#endif
     else
         out = writer->writeFile(".backup");
 
@@ -1046,6 +1050,7 @@ void BackupImpl::createLockFile()
         auto exception = std::current_exception();
         String actual_file_contents;
         bool lock_contents_match = false;
+        [[maybe_unused]] bool foreign_lock_seen = false;
         /// The write may have committed the lock, and no check below is guaranteed to observe it: each
         /// issues its own request and can fail on its own. So the lock is this `open`'s to take back
         /// unless it continues an earlier attempt; `removeLockFile` re-reads it and has the final say.
@@ -1053,17 +1058,56 @@ void BackupImpl::createLockFile()
         if (!params.resume || !params.resume->continuing_existing_progress)
 #endif
             created_own_lock_file = true;
-        try
+        auto read_lock_file = [&]
         {
-            lock_contents_match = writer->fileContentsEqual(lock_file_name, lock_file_contents, actual_file_contents);
-        }
-        catch (...)
-        {
-            /// The lock can be removed while we read it, by the backup that created it. The existence
-            /// checks below decide who owns the destination, and rethrow if they find nothing.
-            tryLogCurrentException(__PRETTY_FUNCTION__, fmt::format("Could not read lock file {}", lock_file_name));
-        }
+            /// `fileContentsEqual` leaves something there even if it fails, and doesn't touch it if there is no file.
+            actual_file_contents.clear();
+            try
+            {
+                lock_contents_match = writer->fileContentsEqual(lock_file_name, lock_file_contents, actual_file_contents);
+                foreign_lock_seen = !lock_contents_match && !actual_file_contents.empty();
+            }
+            catch (...)
+            {
+                /// The lock can be removed while we read it, by the backup that created it. The existence
+                /// checks below decide who owns the destination, and rethrow if they find nothing.
+                tryLogCurrentException(__PRETTY_FUNCTION__, fmt::format("Could not read lock file {}", lock_file_name));
+            }
+        };
+        read_lock_file();
 #if CLICKHOUSE_CLOUD
+        if (params.resume && !lock_contents_match)
+        {
+            /// A file that has just been written may be not visible for a moment.
+            if (!foreign_lock_seen)
+                read_lock_file();
+            if (foreign_lock_seen)
+            {
+                /// The only proof that the lock file isn't ours, whatever the error of the write was: even "access denied" may come from a
+                /// check made after the file was written. Without the proof the progress is kept, and the next attempt, which has the same
+                /// UUID, recognizes the lock file if it is there.
+                created_own_lock_file = false;
+                throw Exception(
+                    ErrorCodes::BACKUP_ALREADY_EXISTS,
+                    "A concurrent backup writing to the same destination {} detected",
+                    backup_name_for_logging);
+            }
+            if (!lock_contents_match)
+            {
+                bool completed_file_exists = false;
+                try
+                {
+                    completed_file_exists = writer->fileExists(completed_file);
+                }
+                catch (...)
+                {
+                    tryLogCurrentException(__PRETTY_FUNCTION__, fmt::format("Could not check file {}", completed_file));
+                }
+                if (completed_file_exists)
+                    throw Exception(ErrorCodes::BACKUP_ALREADY_EXISTS, "Backup {} already exists", backup_name_for_logging);
+                std::rethrow_exception(exception);
+            }
+        }
         /// A resumable attempt whose own contents are already there falls through, so a later failure
         /// lands inside `BackupResumer`'s inner try, which reports the lock and keeps its progress.
         if (lock_contents_match && !params.resume)
@@ -1089,7 +1133,11 @@ void BackupImpl::createLockFile()
 
     if (writer->fileExists(completed_file))
     {
-        tryRemoveOwnLockFile();
+#if CLICKHOUSE_CLOUD
+        /// `BackupResumer` decides that: the lock file may be used by another attempt already.
+        if (!params.resume)
+#endif
+            tryRemoveOwnLockFile();
         throw Exception(ErrorCodes::BACKUP_ALREADY_EXISTS, "Backup {} already exists", backup_name_for_logging);
     }
 }

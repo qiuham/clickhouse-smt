@@ -6,6 +6,7 @@
 
 #include <Backups/BackupEntryFromRemotePath.h>
 #include <Backups/BackupEntryFromSnapshot.h>
+#include <Backups/BackupFileInfo.h>
 #include <Backups/BackupFromSnapshot.h>
 #include <Backups/BackupIO_Memory.h>
 #include <Backups/BackupImpl.h>
@@ -16,12 +17,18 @@
 #include <Backups/SnapshotMountCleanup.h>
 #include <Common/CurrentMetrics.h>
 #include <Common/Exception.h>
+#include <Common/FailPoint.h>
 #include <Common/ThreadPool.h>
+#include <Common/ZooKeeper/ZooKeeper.h>
+#include <Common/tests/gtest_global_context.h>
 #include <Compression/CompressedWriteBuffer.h>
+#include <Core/ServerUUID.h>
+#include <Core/Settings.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
 #include <IO/ReadSettings.h>
 #include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
+#include <Interpreters/ProcessList.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ParserCreateQuery.h>
 #include <Parsers/parseQuery.h>
@@ -41,9 +48,13 @@ namespace CurrentMetrics
 
 namespace DB::ErrorCodes
 {
+    extern const int ABORTED;
     extern const int AZURE_OBJECT_CHANGED_DURING_READ;
+    extern const int BACKUP_ALREADY_EXISTS;
     extern const int BACKUP_DAMAGED;
+    extern const int BACKUP_ENTRY_NOT_FOUND;
     extern const int BAD_ARGUMENTS;
+    extern const int CORRUPTED_DATA;
     extern const int MEMORY_LIMIT_EXCEEDED;
     extern const int NOT_IMPLEMENTED;
     extern const int QUERY_WAS_CANCELLED;
@@ -1069,6 +1080,335 @@ TEST(LightweightSnapshot, BackupEntryKinds)
     const BackupEntryFromRemotePath remote("key", 10, "endpoint", "bucket", DataSourceDescription{});
     EXPECT_TRUE(remote.isFromRemoteFile());
     EXPECT_FALSE(remote.isFromSnapshot());
+}
+
+namespace
+{
+
+ResumableBackupProgress makeResumableProgress()
+{
+    ResumableBackupProgress progress;
+    progress.destination = "backup-destination-v1:2:S3";
+    progress.fingerprint = "f1";
+    progress.snapshot_id = "s1";
+    progress.backup_uuid = mount_a;
+    progress.timestamp = "2026-12-25 00:00:00";
+    return progress;
+}
+
+/// A session with a coordination service that lives in this process.
+zkutil::ZooKeeperPtr makeTestKeeper()
+{
+    getContext();
+    /// It's a part of the path of the session node.
+    ServerUUID::setRandomForUnitTests();
+    zkutil::ZooKeeperArgs args;
+    args.implementation = "testkeeper";
+    auto zookeeper = zkutil::ZooKeeper::create(args, nullptr, nullptr);
+    zookeeper->createAncestors("/backups/resumable/x");
+    return zookeeper;
+}
+
+const String resumable_path = "/backups/resumable/x";
+
+}
+
+TEST(LightweightSnapshot, ResumableProgressRecord)
+{
+    auto progress = makeResumableProgress();
+    progress.files_done = 12345;
+    const String data = serializeResumableBackupProgress(progress);
+    const auto parsed = tryParseResumableBackupProgress(data);
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->files_done, 12345u);
+    EXPECT_EQ(serializeResumableBackupProgress(*parsed), data);
+
+    EXPECT_FALSE(tryParseResumableBackupProgress(""));
+    EXPECT_FALSE(tryParseResumableBackupProgress(data + "x"));
+    const auto is_rejected = [](auto change)
+    {
+        auto bad = makeResumableProgress();
+        change(bad);
+        return !tryParseResumableBackupProgress(serializeResumableBackupProgress(bad));
+    };
+    EXPECT_TRUE(is_rejected([](auto & bad) { bad.destination = ""; }));
+    EXPECT_TRUE(is_rejected([](auto & bad) { bad.fingerprint = ""; }));
+    EXPECT_TRUE(is_rejected([](auto & bad) { bad.snapshot_id = "a/b"; }));
+    EXPECT_TRUE(is_rejected([](auto & bad) { bad.backup_uuid = "x"; }));
+    for (const auto * timestamp : {"", "x", "2026-12-25", "2026-12-25T00:00:00", "2026-12-25 00:00:0x", "2026-13-01 00:00:00", "2026-02-30 00:00:00",
+             "2026-12-25 24:00:00", "2026-12-25 00:60:00", "2026-12-25 00:00:00 ", "0000-00-00 00:00:00", "<000-01-01 00:00:00",
+             ":000-01-01 00:00:00", "Q000-01-01 00:00:00"})
+        EXPECT_TRUE(is_rejected([&](auto & bad) { bad.timestamp = timestamp; })) << timestamp;
+    for (const auto * number : {"", "-1", "1x", "18446744073709551616"})
+        EXPECT_FALSE(tryParseResumableBackupProgress(data.substr(0, data.rfind("12345")) + number + "\n"));
+}
+
+TEST(LightweightSnapshot, ResumableFingerprint)
+{
+    struct Input
+    {
+        UUID snapshot_uuid = UUIDHelpers::generateV4();
+        BackupSettings settings;
+        BackupFileInfo info;
+        SnapshotFile file;
+    };
+    const auto fingerprint = [](const Input & input)
+    {
+        BackupEntries entries;
+        entries.emplace_back(input.info.file_name, std::make_shared<BackupEntryFromSnapshot>(input.file, UInt128(1)));
+        return getResumableBackupFingerprint(input.snapshot_uuid, input.settings, {input.info}, entries);
+    };
+
+    Input input;
+    input.settings.data_file_name_prefix_length = 3;
+    input.info.file_name = "a";
+    input.info.size = 10;
+    input.info.checksum = 1;
+    input.info.data_file_name = "d";
+    input.file.object_key = "key";
+    input.file.etag = "e1";
+    const String original = fingerprint(input);
+    EXPECT_EQ(fingerprint(input), original);
+
+    const auto is_sensitive = [&](auto change)
+    {
+        Input changed = input;
+        change(changed);
+        return fingerprint(changed) != original;
+    };
+    EXPECT_TRUE(is_sensitive([](Input & x) { x.snapshot_uuid = UUIDHelpers::generateV4(); }));
+    EXPECT_TRUE(is_sensitive([](Input & x) { x.settings.deduplicate_files = false; }));
+    EXPECT_TRUE(is_sensitive([](Input & x) { x.settings.data_file_name_generator = BackupDataFileNameGeneratorType::Checksum; }));
+    EXPECT_TRUE(is_sensitive([](Input & x) { x.settings.data_file_name_prefix_length = 4; }));
+    EXPECT_TRUE(is_sensitive([](Input & x) { x.settings.s3_storage_class = "STANDARD_IA"; }));
+    EXPECT_TRUE(is_sensitive([](Input & x) { x.info.file_name = "b"; }));
+    EXPECT_TRUE(is_sensitive([](Input & x) { x.info.size = 11; }));
+    EXPECT_TRUE(is_sensitive([](Input & x) { x.info.checksum = 2; }));
+    EXPECT_TRUE(is_sensitive([](Input & x) { x.info.data_file_name = "e"; }));
+    EXPECT_TRUE(is_sensitive([](Input & x) { x.file.object_key = "key2"; }));
+    EXPECT_TRUE(is_sensitive([](Input & x) { x.file.etag = "e2"; }));
+
+    EXPECT_FALSE(is_sensitive([](Input & x) { x.settings.resumable_backup_batch_size = 1; }));
+    EXPECT_FALSE(is_sensitive([](Input & x) { x.settings.resumable_backup_batch_size_bytes = 1; }));
+    EXPECT_FALSE(is_sensitive([](Input & x) { x.settings.id = "x"; }));
+}
+
+TEST(LightweightSnapshot, ResumableBatches)
+{
+    /// {size, whether the file has its own data file}
+    const auto split = [](const std::vector<std::pair<UInt64, bool>> & files, UInt64 max_files, UInt64 max_new_bytes)
+    {
+        BackupFileInfos infos(files.size());
+        for (size_t i = 0; i != files.size(); ++i)
+        {
+            infos[i].size = files[i].first;
+            infos[i].data_file_index = files[i].second ? i : 0;
+        }
+        std::vector<size_t> ends;
+        for (size_t begin = 0; begin != infos.size(); begin = ends.back())
+            ends.push_back(findResumableBackupBatchEnd(infos, begin, max_files, max_new_bytes));
+        return ends;
+    };
+    using Ends = std::vector<size_t>;
+    EXPECT_EQ(split({}, 2, 100), Ends{});
+    EXPECT_EQ(split({{1, true}, {1, true}, {1, true}, {1, true}}, 2, 100), (Ends{2, 4}));
+    EXPECT_EQ(split({{1, true}, {1, true}, {1, true}}, 2, 100), (Ends{2, 3}));
+    EXPECT_EQ(split({{50, true}, {50, true}, {1, true}}, 10, 100), (Ends{2, 3}));
+    /// Too big for any batch.
+    EXPECT_EQ(split({{1, true}, {1000, true}, {1, true}}, 10, 100), (Ends{1, 2, 3}));
+    /// Duplicates add no new bytes.
+    EXPECT_EQ(split({{60, true}, {60, false}, {60, false}, {40, true}}, 10, 100), (Ends{4}));
+}
+
+TEST(LightweightSnapshot, ResumableOwner)
+{
+    auto zookeeper = makeTestKeeper();
+    const auto claim = [&](const ResumableBackupProgress & progress)
+    {
+        return std::make_unique<ResumableBackupOwner>(zookeeper, resumable_path, progress);
+    };
+    const auto files_done_in_keeper = [&] { return tryParseResumableBackupProgress(zookeeper->get(resumable_path))->files_done; };
+    const String owner_path = resumable_path + "/owner";
+
+    auto owner = claim(makeResumableProgress());
+    EXPECT_FALSE(owner->isContinuingExistingProgress());
+    EXPECT_TRUE(owner->isLocallyOwned());
+    EXPECT_NO_THROW(owner->checkOwner());
+    owner->saveCheckpoint(5);
+    owner->saveCheckpoint(7);
+    EXPECT_EQ(files_done_in_keeper(), 7u);
+    EXPECT_EQ(getErrorCode([&] { claim(makeResumableProgress()); }), ErrorCodes::ABORTED);
+
+    /// The next attempt continues with the UUID of the first one.
+    owner.reset();
+    EXPECT_FALSE(zookeeper->exists(owner_path));
+    auto next = makeResumableProgress();
+    next.backup_uuid = mount_b;
+    owner = claim(next);
+    EXPECT_TRUE(owner->isContinuingExistingProgress());
+    EXPECT_EQ(owner->getProgress().backup_uuid, mount_a);
+    EXPECT_EQ(owner->getProgress().files_done, 7u);
+
+    /// The node is removed, and another attempt takes the progress over: the old one notices that and can't change anything.
+    zookeeper->remove(owner_path);
+    EXPECT_FALSE(owner->isLocallyOwned());
+    auto new_owner = claim(next);
+    EXPECT_EQ(getErrorCode([&] { owner->checkOwner(); }), ErrorCodes::ABORTED);
+    EXPECT_EQ(getErrorCode([&] { owner->saveCheckpoint(100); }), ErrorCodes::ABORTED);
+    EXPECT_EQ(getErrorCode([&] { owner->removeWithProgress(); }), ErrorCodes::ABORTED);
+    owner.reset();
+    EXPECT_TRUE(zookeeper->exists(owner_path));
+    EXPECT_EQ(files_done_in_keeper(), 7u);
+    EXPECT_TRUE(new_owner->isLocallyOwned());
+
+    /// Another input.
+    new_owner.reset();
+    next.fingerprint = "f2";
+    EXPECT_EQ(getErrorCode([&] { claim(next); }), ErrorCodes::BACKUP_ALREADY_EXISTS);
+    EXPECT_FALSE(zookeeper->exists(owner_path));
+
+    claim(makeResumableProgress())->removeWithProgress();
+    EXPECT_FALSE(zookeeper->exists(resumable_path));
+}
+
+TEST(LightweightSnapshot, ResumableOwnerFailsBeforeDestinationIsOpened)
+{
+    auto zookeeper = makeTestKeeper();
+    const String owner_path = resumable_path + "/owner";
+    const auto make_owner = [&] { return std::make_unique<ResumableBackupOwner>(zookeeper, resumable_path, makeResumableProgress()); };
+
+    /// Nothing can be in the destination, so nobody needs the new progress.
+    make_owner().reset();
+    EXPECT_FALSE(zookeeper->exists(resumable_path));
+
+#if USE_LIBFIU
+    /// The claim is applied, then a request fails, but the session is alive.
+    FailPointInjection::enableFailPoint("keeper_fault_on_watch_request");
+    EXPECT_NE(getErrorCode([&] { make_owner(); }), 0);
+    FailPointInjection::disableFailPoint("keeper_fault_on_watch_request");
+    EXPECT_FALSE(zookeeper->expired());
+    EXPECT_FALSE(zookeeper->exists(resumable_path));
+#endif
+
+    make_owner()->keepProgress();
+    EXPECT_TRUE(zookeeper->exists(resumable_path));
+    EXPECT_FALSE(zookeeper->exists(owner_path));
+
+    /// The progress that was there before is never removed.
+    EXPECT_TRUE(make_owner()->isContinuingExistingProgress());
+    EXPECT_TRUE(zookeeper->exists(resumable_path));
+#if USE_LIBFIU
+    FailPointInjection::enableFailPoint("keeper_fault_on_watch_request");
+    EXPECT_NE(getErrorCode([&] { make_owner(); }), 0);
+    FailPointInjection::disableFailPoint("keeper_fault_on_watch_request");
+    EXPECT_TRUE(zookeeper->exists(resumable_path));
+#endif
+    EXPECT_FALSE(zookeeper->exists(owner_path));
+    zookeeper->remove(resumable_path);
+
+    /// Somebody has changed the new progress: it stays, but doesn't block the next attempt.
+    auto owner = make_owner();
+    zookeeper->set(resumable_path, "x");
+    owner.reset();
+    EXPECT_EQ(zookeeper->get(resumable_path), "x");
+    EXPECT_FALSE(zookeeper->exists(owner_path));
+    zookeeper->remove(resumable_path);
+
+    /// The ownership is lost.
+    owner = make_owner();
+    zookeeper->remove(owner_path);
+    owner.reset();
+    EXPECT_TRUE(zookeeper->exists(resumable_path));
+}
+
+namespace
+{
+
+/// `max_execution_time` is in seconds, and the query has been running since the start of the machine.
+QueryStatusPtr makeBackupQueryStatus(UInt64 max_execution_time, const String & timeout_overflow_mode)
+{
+    Settings settings;
+    settings.set("max_execution_time", max_execution_time);
+    settings.set("timeout_overflow_mode", timeout_overflow_mode);
+    return std::make_shared<QueryStatus>(
+        getContext().context,
+        "BACKUP",
+        /*normalized_query_hash_*/ 0,
+        ClientInfo{},
+        /*priority_handle_*/ QueryPriorities::Handle{},
+        /*query_slot_*/ nullptr,
+        /*memory_reservation_*/ nullptr,
+        /*thread_group_*/ nullptr,
+        IAST::QueryKind::Backup,
+        settings,
+        /*watch_start_nanoseconds*/ 1,
+        /*is_internal*/ false);
+}
+
+}
+
+TEST(LightweightSnapshot, BackupStopsOnTimeout)
+{
+    EXPECT_NO_THROW(checkBackupIsNotStopped(nullptr));
+
+    ThreadPool thread_pool(
+        CurrentMetrics::BackupsThreads, CurrentMetrics::BackupsThreadsActive, CurrentMetrics::BackupsThreadsScheduled, /*max_threads_=*/ 2);
+    const auto snapshot = openBackupWithMetadata(2, "", makeFileMetadata("a", 4, "", false, '1'), {{"a", "aaaa"}});
+    for (const String mode : {"throw", "break"})
+    {
+        for (UInt64 max_execution_time : {0, 1})
+        {
+            const auto query_status = makeBackupQueryStatus(max_execution_time, mode);
+            const int expected = max_execution_time ? ErrorCodes::TIMEOUT_EXCEEDED : 0;
+            EXPECT_EQ(getErrorCode([&] { checkBackupIsNotStopped(query_status); }), expected);
+            /// The checks of the source stop too, long before the destination is opened.
+            EXPECT_EQ(getErrorCode([&]
+            {
+                makeBackupEntriesFromSnapshot(snapshot, BackupSettings{}, ReadSettings{}, /*context=*/ nullptr, thread_pool, query_status);
+            }), expected);
+        }
+    }
+}
+
+TEST(LightweightSnapshot, ResumableOwnerRejectsMalformedProgress)
+{
+    auto zookeeper = makeTestKeeper();
+    auto progress = makeResumableProgress();
+    progress.timestamp = "yesterday";
+    const String data = serializeResumableBackupProgress(progress);
+    zookeeper->create(resumable_path, data, zkutil::CreateMode::Persistent);
+    EXPECT_EQ(getErrorCode([&] { ResumableBackupOwner(zookeeper, resumable_path, makeResumableProgress()); }), ErrorCodes::CORRUPTED_DATA);
+    EXPECT_EQ(zookeeper->get(resumable_path), data);
+    EXPECT_FALSE(zookeeper->exists(resumable_path + "/owner"));
+}
+
+TEST(LightweightSnapshot, BackupHolderAndOwnerShareSession)
+{
+    auto zookeeper = makeTestKeeper();
+    const String committed_path = snapshotCommittedPath("s1");
+    EXPECT_EQ(getErrorCode([&] { SnapshotBackupHolderNode(zookeeper, "s1", {"op", "S3"}); }), ErrorCodes::BACKUP_ENTRY_NOT_FOUND);
+    zookeeper->createAncestors(committed_path + "/x");
+    {
+        const SnapshotBackupHolderNode holder(zookeeper, "s1", {"op", "S3"});
+        EXPECT_EQ(zookeeper->getChildren(committed_path).size(), 1u);
+    }
+    EXPECT_TRUE(zookeeper->getChildren(committed_path).empty());
+
+    /// The session of the holder is lost before the claim: the attempt can't own anything.
+    const SnapshotBackupHolderNode holder(zookeeper, "s1", {"op", "S3"});
+    zookeeper->finalize("test");
+    EXPECT_NE(getErrorCode([&] { ResumableBackupOwner(zookeeper, resumable_path, makeResumableProgress()); }), 0);
+}
+
+TEST(LightweightSnapshot, ResumableOwnerLosesSession)
+{
+    auto zookeeper = makeTestKeeper();
+    ResumableBackupOwner owner(zookeeper, resumable_path, makeResumableProgress());
+    EXPECT_TRUE(owner.isLocallyOwned());
+    zookeeper->finalize("test");
+    EXPECT_FALSE(owner.isLocallyOwned());
+    EXPECT_EQ(getErrorCode([&] { owner.checkLocallyOwned(); }), ErrorCodes::ABORTED);
+    EXPECT_NE(getErrorCode([&] { owner.checkOwner(); }), 0);
 }
 
 #endif

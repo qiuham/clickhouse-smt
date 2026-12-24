@@ -1,6 +1,7 @@
 #include <Backups/BackupFactory.h>
 #include <Backups/BackupFromSnapshot.h>
 #include <Backups/BackupInfo.h>
+#include <Backups/BackupsWorker.h>
 
 #include "config.h"
 
@@ -10,6 +11,8 @@
 #include <Common/tests/gtest_global_register.h>
 #include <Parsers/ASTCreateNamedCollectionQuery.h>
 #include <Parsers/ASTDropNamedCollectionQuery.h>
+#include <Parsers/ParserBackupQuery.h>
+#include <Parsers/parseQuery.h>
 #include <base/scope_guard.h>
 
 #include <Poco/Util/MapConfiguration.h>
@@ -26,6 +29,7 @@ namespace DB::ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
     extern const int SUPPORT_IS_DISABLED;
+    extern const int WRONG_BACKUP_SETTINGS;
 }
 
 namespace
@@ -643,6 +647,48 @@ TEST(BackupInfo, FreezeNamedCollectionPreservesDestinationSnapshot)
 
 
 #if CLICKHOUSE_CLOUD
+TEST(BackupInfo, ResumableBackupFromSnapshotSettings)
+{
+    auto context = makeContextWithBackupLocations();
+    context->makeQueryContext();
+    context->setSetting("resumable_backup_from_snapshot", true);
+    BackupsWorker worker(getMutableContext().context, 1, 1);
+    /// The same way a query goes. All these errors are thrown before anything is opened.
+    const auto start = [&](const String & destination, const String & settings)
+    {
+        const String text = "BACKUP FROM SNAPSHOT S3('s3://bucket/snapshot') TO " + destination + settings;
+        ParserBackupQuery parser;
+        worker.start(parseQuery(parser, text, 0, DBMS_DEFAULT_MAX_PARSER_DEPTH, DBMS_DEFAULT_MAX_PARSER_BACKTRACKS), context);
+    };
+
+    /// Any value is rejected the same way, even if it can't be parsed.
+    for (const auto * setting : {"id = 'x'", "id = ''", "id = NULL", "backup_uuid = 'f5728353-44bb-4575-85e8-28deb893657a'",
+             "backup_uuid = ''", "backup_uuid = 'bad-uuid'", "backup_uuid = NULL"})
+        expectExceptionCode(
+            [&] { start("S3('s3://bucket/backup')", String(" SETTINGS ") + setting); }, ErrorCodes::WRONG_BACKUP_SETTINGS);
+
+    for (const auto * destination :
+         {"S3('s3://bucket/backup.zip')", "S3('https://bucket.s3.amazonaws.com/backup?versionId=v1')", "File('/allowed/backup')",
+          "Disk('default', 'backup')", "Memory('b')",
+          /// The encoded identity of these ends as if there was no version.
+          "S3('https://bucket.s3.amazonaws.com/backup?versionId=v1:11:version_id=')",
+          "S3('https://bucket.s3.amazonaws.com/backup?versionId=v1%3A11%3Aversion_id%3D')"})
+        expectExceptionCode([&] { start(destination, ""); }, ErrorCodes::WRONG_BACKUP_SETTINGS);
+    EXPECT_TRUE(worker.getAllInfos().empty());
+
+    EXPECT_NO_THROW(checkDestinationOfResumableBackupFromSnapshot(BackupInfo::fromString("S3('s3://bucket/backup')"), context));
+#if USE_AZURE_BLOB_STORAGE
+    const auto azure = [](const String & path)
+    {
+        return BackupInfo::fromString("AzureBlobStorage('https://account.blob.core.windows.net', 'container', '" + path + "', 'account', 'key')");
+    };
+    EXPECT_NO_THROW(checkDestinationOfResumableBackupFromSnapshot(azure("backup"), context));
+    for (const auto * path : {"backup.tar.gz", "x:8:archive=.zip"})
+        expectExceptionCode(
+            [&] { checkDestinationOfResumableBackupFromSnapshot(azure(path), context); }, ErrorCodes::WRONG_BACKUP_SETTINGS);
+#endif
+}
+
 TEST(BackupInfo, BackupFromSnapshotLocatorHidesNamedCollection)
 {
     const String collection_name = "backup_from_snapshot_secret_collection";

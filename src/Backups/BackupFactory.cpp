@@ -78,7 +78,7 @@ BackupMutablePtr BackupFactory::createBackup(const CreateParams & params) const
     return it->second.creator(params);
 }
 
-String BackupFactory::getDestinationIdentity(const BackupInfo & backup_info, ContextPtr context) const
+Strings BackupFactory::getDestinationIdentityComponents(const BackupInfo & backup_info, ContextPtr context) const
 {
     if (!context)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Context is required to identify a backup destination");
@@ -93,9 +93,15 @@ String BackupFactory::getDestinationIdentity(const BackupInfo & backup_info, Con
     if (it == engines.end())
         throw Exception(ErrorCodes::BACKUP_ENGINE_NOT_FOUND, "Not found backup engine '{}'", engine_name);
 
+    return it->second.destination_identity(backup_info, context);
+}
+
+String BackupFactory::getDestinationIdentity(const BackupInfo & backup_info, ContextPtr context) const
+{
+    const Strings components = getDestinationIdentityComponents(backup_info, context);
     String identity = "backup-destination-v1";
-    appendIdentityComponent(identity, engine_name);
-    for (const auto & component : it->second.destination_identity(backup_info, context))
+    appendIdentityComponent(identity, backup_info.backup_engine_name);
+    for (const auto & component : components)
         appendIdentityComponent(identity, component);
     return identity;
 }

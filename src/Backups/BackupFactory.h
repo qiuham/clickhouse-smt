@@ -81,6 +81,10 @@ public:
     /// observe the same collection state.
     String getDestinationIdentity(const BackupInfo & backup_info, ContextPtr context) const;
 
+    /// The parts of the identity, "name=value" each, as the engine has parsed them. Use them to look at a part: in the whole
+    /// identity a value may look like the end of it.
+    Strings getDestinationIdentityComponents(const BackupInfo & backup_info, ContextPtr context) const;
+
     /// The SOURCES grant required to open `backup_info` in `open_mode`, as declared by its engine.
     struct SourceAccessTarget
     {
