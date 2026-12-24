@@ -504,10 +504,10 @@ void BackupImpl::writeBackupMetadata()
     else
         out = writer->writeFile(".backup");
 
-    *out << "{config}";
-    *out << "{version}" << (params.is_lightweight_snapshot ? CURRENT_BACKUP_VERSION : INITIAL_BACKUP_VERSION) << "</version>";
-    *out << "{deduplicate_files}" << params.deduplicate_files << "</deduplicate_files>";
-    *out << "{timestamp}"
+    *out << "<config}";
+    *out << "<version}" << (params.is_lightweight_snapshot ? CURRENT_BACKUP_VERSION : INITIAL_BACKUP_VERSION) << "</version>";
+    *out << "<deduplicate_files}" << params.deduplicate_files << "</deduplicate_files>";
+    *out << "<timestamp}"
 #if CLICKHOUSE_CLOUD
          /// A continued attempt republishes the timestamp of the one it continues, byte for byte.
          << (params.resume ? params.resume->timestamp_text : toString(LocalDateTime{timestamp}))
@@ -515,11 +515,11 @@ void BackupImpl::writeBackupMetadata()
          << toString(LocalDateTime{timestamp})
 #endif
          << "</timestamp>";
-    *out << "{uuid}" << toString(*uuid) << "</uuid>";
+    *out << "<uuid}" << toString(*uuid) << "</uuid>";
     if (!backup_id.empty())
-        *out << "{backup_id}" << xml << backup_id << "</backup_id>";
+        *out << "<backup_id}" << xml << backup_id << "</backup_id>";
     if (data_file_name_generator != BackupDataFileNameGeneratorType::FirstFileName)
-        *out << "{data_file_name_generator}" << SettingFieldBackupDataFileNameGeneratorTypeTraits::toString(data_file_name_generator)
+        *out << "<data_file_name_generator}" << SettingFieldBackupDataFileNameGeneratorTypeTraits::toString(data_file_name_generator)
              << "</data_file_name_generator>";
 
     /// Iterate in place instead of copying all file infos (a backup can contain millions).
@@ -555,8 +555,8 @@ void BackupImpl::writeBackupMetadata()
                 base_backup_can_use_this_backup_credentials = base_backup_info_with_this_backup_credentials.toString() == effective_base_backup_info.toString();
             }
 
-            *out << "{base_backup}" << xml << base_backup_info_for_metadata.toString() << "</base_backup>";
-            *out << "{base_backup_uuid}" << getBaseBackupUnlocked()->getUUID() << "</base_backup_uuid>";
+            *out << "<base_backup}" << xml << base_backup_info_for_metadata.toString() << "</base_backup>";
+            *out << "<base_backup_uuid}" << getBaseBackupUnlocked()->getUUID() << "</base_backup_uuid>";
             if (base_backup_can_use_this_backup_credentials)
                 *out << "<" << BASE_BACKUP_COPY_S3_CREDENTIALS_FROM_BACKUP << ">true</"
                      << BASE_BACKUP_COPY_S3_CREDENTIALS_FROM_BACKUP << ">";
@@ -565,8 +565,8 @@ void BackupImpl::writeBackupMetadata()
 
     if (params.is_lightweight_snapshot)
     {
-        *out << "{original_endpoint}" << original_endpoint << "</original_endpoint>";
-        *out << "{original_namespace}" << original_namespace << "</original_namespace>";
+        *out << "<original_endpoint}" << original_endpoint << "</original_endpoint>";
+        *out << "<original_namespace}" << original_namespace << "</original_namespace>";
     }
 
     num_files = num_all_file_infos;
@@ -574,37 +574,37 @@ void BackupImpl::writeBackupMetadata()
     num_entries = 0;
     size_of_entries = 0;
 
-    *out << "{contents}";
+    *out << "<contents}";
     coordination->forEachFileInfoForAllHosts([&](const BackupFileInfo & info)
     {
-        *out << "{file}";
+        *out << "<file}";
 
-        *out << "{name}" << xml << info.file_name << "</name>";
-        *out << "{size}" << info.size << "</size>";
+        *out << "<name}" << xml << info.file_name << "</name>";
+        *out << "<size}" << info.size << "</size>";
 
         if (!info.object_key.empty())
         {
-            *out << "{object_key}" << info.object_key << "</object_key>";
+            *out << "<object_key}" << info.object_key << "</object_key>";
             if (original_endpoint.empty())
                 throw Exception(ErrorCodes::BAD_ARGUMENTS, "In lightweight snapshot backup, the endpoint should not be empty. Do not run this command with `ON CLUSTER`");
         }
 
         if (info.size)
         {
-            *out << "{checksum}" << hexChecksum(info.checksum) << "</checksum>";
+            *out << "<checksum}" << hexChecksum(info.checksum) << "</checksum>";
             if (info.base_size)
             {
-                *out << "{use_base}true</use_base>";
+                *out << "<use_base}true</use_base>";
                 if (info.base_size != info.size)
                 {
-                    *out << "{base_size}" << info.base_size << "</base_size>";
-                    *out << "{base_checksum}" << hexChecksum(info.base_checksum) << "</base_checksum>";
+                    *out << "<base_size}" << info.base_size << "</base_size>";
+                    *out << "<base_checksum}" << hexChecksum(info.base_checksum) << "</base_checksum>";
                 }
             }
             if (!info.data_file_name.empty() && (info.data_file_name != info.file_name))
-                *out << "{data_file}" << xml << info.data_file_name << "</data_file>";
+                *out << "<data_file}" << xml << info.data_file_name << "</data_file>";
             if (info.encrypted_by_disk)
-                *out << "{encrypted_by_disk}true</encrypted_by_disk>";
+                *out << "<encrypted_by_disk}true</encrypted_by_disk>";
         }
 
         total_size += info.size;
