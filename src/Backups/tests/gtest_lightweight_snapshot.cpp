@@ -4,17 +4,54 @@
 
 #include <gtest/gtest.h>
 
+#include <Backups/BackupEntryFromRemotePath.h>
 #include <Backups/BackupEntryFromSnapshot.h>
+#include <Backups/BackupFromSnapshot.h>
+#include <Backups/BackupIO_Memory.h>
+#include <Backups/BackupImpl.h>
+#include <Backups/BackupInMemory.h>
+#include <Backups/BackupSettings.h>
 #include <Backups/DDLAdjustingForBackupVisitor.h>
 #include <Backups/SnapshotCommon.h>
 #include <Backups/SnapshotMountCleanup.h>
+#include <Common/CurrentMetrics.h>
+#include <Common/Exception.h>
+#include <Common/ThreadPool.h>
+#include <Compression/CompressedWriteBuffer.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
+#include <IO/ReadSettings.h>
+#include <IO/WriteBufferFromString.h>
+#include <IO/WriteHelpers.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ParserCreateQuery.h>
 #include <Parsers/parseQuery.h>
 #include <Storages/MergeTree/extractZooKeeperPathFromReplicatedTableDef.h>
 #include <Storages/SharedMergeTree/SnapshotMountReplay.h>
 
+#include <limits>
+
 using namespace DB;
+
+namespace CurrentMetrics
+{
+    extern const Metric BackupsThreads;
+    extern const Metric BackupsThreadsActive;
+    extern const Metric BackupsThreadsScheduled;
+}
+
+namespace DB::ErrorCodes
+{
+    extern const int AZURE_OBJECT_CHANGED_DURING_READ;
+    extern const int BACKUP_DAMAGED;
+    extern const int BAD_ARGUMENTS;
+    extern const int MEMORY_LIMIT_EXCEEDED;
+    extern const int NOT_IMPLEMENTED;
+    extern const int QUERY_WAS_CANCELLED;
+    extern const int QUERY_WAS_CANCELLED_BY_CLIENT;
+    extern const int S3_ERROR;
+    extern const int S3_OBJECT_CHANGED_DURING_READ;
+    extern const int TIMEOUT_EXCEEDED;
+}
 
 /// 6a (design 9.2): the pure, Keeper-free decisions of the lightweight-snapshot loop — the record wire formats, the id /
 /// UUID / service-node filters, the lock-tree paths, the dead-lock reclaimer's delete fence, and the nine-way revalidation
@@ -332,7 +369,7 @@ TEST(LightweightSnapshot, RemoteCandidate)
     EXPECT_TRUE(isSnapshotRemoteCandidate(std::make_shared<FakeBackupEntry>(10, true)));
 
     /// An entry that already references an object isn't replaced again.
-    EXPECT_FALSE(isSnapshotRemoteCandidate(std::make_shared<BackupEntryFromSnapshot>("key", 10, "endpoint", "bucket", DataSourceDescription{})));
+    EXPECT_FALSE(isSnapshotRemoteCandidate(std::make_shared<BackupEntryFromRemotePath>("key", 10, "endpoint", "bucket", DataSourceDescription{})));
 }
 
 /// 6c (design 5): the records of the mounts and the judgement of a pin.
@@ -639,6 +676,399 @@ TEST(LightweightSnapshot, MountRequestEstimate)
 {
     EXPECT_EQ(estimateSnapshotMountRequestBytes(0), 256u);
     EXPECT_EQ(estimateSnapshotMountRequestBytes(1000), 1064u);
+}
+
+/// 6d (design 4): BACKUP FROM SNAPSHOT.
+
+namespace
+{
+
+template <typename Func>
+int getErrorCode(Func && func)
+{
+    try
+    {
+        func();
+    }
+    catch (const Exception & e)
+    {
+        return e.code();
+    }
+    return 0;
+}
+
+}
+
+TEST(LightweightSnapshot, BackupHolderRecord)
+{
+    const String path = snapshotBackupHolderPath("s1", mount_a);
+    EXPECT_EQ(path, "/clickhouse/snapshot/committed/s1/@backup-" + mount_a);
+    const String name = "@backup-" + mount_a;
+    /// It is neither a snapshot id, nor a pin, nor a holder of a mount.
+    EXPECT_FALSE(isValidSnapshotId(name));
+    EXPECT_FALSE(isCanonicalUUIDString(name));
+    EXPECT_FALSE(tryGetMountIdFromHolderName(name));
+
+    const String data = serializeSnapshotBackupHolder({"op\n1", "backup-destination-v1:2:S3"});
+    const auto parsed = tryParseSnapshotBackupHolder(name, data);
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->operation_id, "op\n1");
+    EXPECT_EQ(parsed->destination, "backup-destination-v1:2:S3");
+
+    EXPECT_FALSE(tryParseSnapshotBackupHolder(mount_a, data));
+    EXPECT_FALSE(tryParseSnapshotBackupHolder("@mount-" + mount_a, data));
+    EXPECT_FALSE(tryParseSnapshotBackupHolder("@backup-x", data));
+    EXPECT_FALSE(tryParseSnapshotBackupHolder(name, ""));
+    EXPECT_FALSE(tryParseSnapshotBackupHolder(name, data + "x"));
+    EXPECT_FALSE(tryParseSnapshotBackupHolder(name, serializeSnapshotBackupHolder({"", "S3"})));
+    EXPECT_FALSE(tryParseSnapshotBackupHolder(name, serializeSnapshotBackupHolder({"op", ""})));
+}
+
+TEST(LightweightSnapshot, BackupChecksumFromRemotePath)
+{
+    /// The formula every BACKUP has used so far, written out: it must not change, otherwise incremental backups stop matching.
+    const std::vector<std::pair<String, UInt64>> blobs = {{"abc/def", 100}, {"xyz", 7}};
+    CityHash_v1_0_2::uint128 expected(0, 0);
+    UInt128 actual = 0;
+    for (const auto & [remote_path, bytes] : blobs)
+    {
+        expected = CityHash_v1_0_2::CityHash128WithSeed(remote_path.data(), remote_path.size(), expected);
+        expected = CityHash_v1_0_2::CityHash128WithSeed(reinterpret_cast<const char *>(&bytes), sizeof(bytes), expected);
+        actual = updateChecksumFromRemotePath(actual, remote_path, bytes);
+        EXPECT_EQ(actual, UInt128(expected));
+    }
+}
+
+TEST(LightweightSnapshot, BackupPartChecksums)
+{
+    MergeTreeDataPartChecksums checksums;
+    checksums.files.emplace("a.bin", MergeTreeDataPartChecksum(10, {1, 2}, 100, {3, 4}));
+    checksums.files.emplace("count.txt", MergeTreeDataPartChecksum(1, {5, 6}));
+    const String data = checksums.getSerializedString();
+
+    const auto parsed = parseSnapshotPartChecksums(data, "checksums.txt");
+    ASSERT_EQ(parsed.files.size(), 2u);
+    const auto & listed = parsed.files.at("a.bin");
+    /// The hash of the file, not of the uncompressed data.
+    EXPECT_EQ(getSnapshotFileChecksum(listed, 10, "a.bin"), UInt128(CityHash_v1_0_2::uint128(1, 2)));
+
+    const auto parse_error = [](const String & bad) { return getErrorCode([&] { parseSnapshotPartChecksums(bad, "checksums.txt"); }); };
+    EXPECT_EQ(parse_error(""), ErrorCodes::BACKUP_DAMAGED);
+    EXPECT_EQ(parse_error("something else"), ErrorCodes::BACKUP_DAMAGED);
+    EXPECT_EQ(parse_error("checksums format version: 1\n"), ErrorCodes::BACKUP_DAMAGED);
+    EXPECT_EQ(parse_error("checksums format version: 5\n"), ErrorCodes::BACKUP_DAMAGED);
+    EXPECT_EQ(parse_error(data.substr(0, data.size() - 1)), ErrorCodes::BACKUP_DAMAGED);
+    EXPECT_EQ(parse_error(data + "x"), ErrorCodes::BACKUP_DAMAGED);
+
+    const String text = "checksums format version: 2\n1 files:\na\n\tsize: 3\n\thash: 1 2\n\tcompressed: 0\n";
+    EXPECT_EQ(parseSnapshotPartChecksums(text, "checksums.txt").files.at("a").file_size, 3u);
+    EXPECT_EQ(parse_error(text + "\n"), ErrorCodes::BACKUP_DAMAGED);
+    const String text_entry = "a\n\tsize: 3\n\thash: 1 2\n\tcompressed: 0\n";
+    EXPECT_EQ(parse_error("checksums format version: 2\n2 files:\n" + text_entry + text_entry), ErrorCodes::BACKUP_DAMAGED);
+
+    /// The body of version 3, it is also what version 4 compresses.
+    const auto make_body = [](const Strings & names)
+    {
+        WriteBufferFromOwnString out;
+        writeVarUInt(names.size(), out);
+        for (const auto & name : names)
+        {
+            writeStringBinary(name, out);
+            writeVarUInt(UInt64(3), out);
+            writeBinaryLittleEndian(CityHash_v1_0_2::uint128(1, 2), out);
+            writeBinaryLittleEndian(false, out);
+        }
+        return out.str();
+    };
+    const auto make_v4 = [](const String & body)
+    {
+        WriteBufferFromOwnString out;
+        writeString("checksums format version: 4\n", out);
+        {
+            CompressedWriteBuffer compressed(out);
+            writeString(body, compressed);
+            compressed.finalize();
+        }
+        return out.str();
+    };
+    const String body = make_body({"a", "b"});
+    const String repeated = make_body({"a", "a"});
+
+    const String v3 = "checksums format version: 3\n" + body;
+    const auto parsed_v3 = parseSnapshotPartChecksums(v3, "checksums.txt");
+    ASSERT_EQ(parsed_v3.files.size(), 2u);
+    EXPECT_EQ(getSnapshotFileChecksum(parsed_v3.files.at("b"), 3, "b"), UInt128(CityHash_v1_0_2::uint128(1, 2)));
+    EXPECT_EQ(parse_error(v3.substr(0, v3.size() - 1)), ErrorCodes::BACKUP_DAMAGED);
+    EXPECT_EQ(parse_error(v3 + "x"), ErrorCodes::BACKUP_DAMAGED);
+    EXPECT_EQ(parse_error("checksums format version: 3\n" + repeated), ErrorCodes::BACKUP_DAMAGED);
+
+    EXPECT_EQ(parseSnapshotPartChecksums(make_v4(body), "checksums.txt").files.size(), 2u);
+    /// The extra byte is inside the same compressed block.
+    EXPECT_EQ(parse_error(make_v4(body + "x")), ErrorCodes::BACKUP_DAMAGED);
+    EXPECT_EQ(parse_error(make_v4(repeated)), ErrorCodes::BACKUP_DAMAGED);
+
+    /// A VarUInt that never ends, or doesn't fit into 64 bits, must not be taken for a small number.
+    const String header_v3 = "checksums format version: 3\n";
+    for (const auto & number : {String(10, '\x80'), String(9, '\x80') + '\x02', String(9, '\xFF') + '\x7F', String(5, '\x80')})
+    {
+        EXPECT_EQ(parse_error(header_v3 + number), ErrorCodes::BACKUP_DAMAGED);
+        EXPECT_EQ(parse_error(make_v4(number)), ErrorCodes::BACKUP_DAMAGED);
+        /// As the length of a name, after the number of files.
+        EXPECT_EQ(parse_error(header_v3 + '\x01' + number), ErrorCodes::BACKUP_DAMAGED);
+    }
+    EXPECT_TRUE(parseSnapshotPartChecksums(header_v3 + String(1, '\0'), "checksums.txt").files.empty());
+    /// The flag of compression is neither 0 nor 1.
+    String bad_flag = make_body({"a"});
+    bad_flag.back() = 2;
+    EXPECT_EQ(parse_error(header_v3 + bad_flag), ErrorCodes::BACKUP_DAMAGED);
+
+    /// 2^64 + 2 and 2^64.
+    EXPECT_EQ(parse_error("checksums format version: 18446744073709551618\n0 files:\n"), ErrorCodes::BACKUP_DAMAGED);
+    EXPECT_EQ(parse_error("checksums format version: 2\n18446744073709551616 files:\n"), ErrorCodes::BACKUP_DAMAGED);
+    EXPECT_EQ(parse_error("checksums format version: 2\n files:\n"), ErrorCodes::BACKUP_DAMAGED);
+    const auto make_v2 = [](const String & size, const String & hash, const String & flag)
+    {
+        return "checksums format version: 2\n1 files:\na\n\tsize: " + size + "\n\thash: " + hash + " 2\n\tcompressed: " + flag + "\n";
+    };
+    EXPECT_EQ(parseSnapshotPartChecksums(make_v2("18446744073709551615", "1", "0"), "checksums.txt").files.at("a").file_size,
+        std::numeric_limits<UInt64>::max());
+    EXPECT_EQ(parse_error(make_v2("18446744073709551619", "1", "0")), ErrorCodes::BACKUP_DAMAGED);
+    EXPECT_EQ(parse_error(make_v2("3", "18446744073709551617", "0")), ErrorCodes::BACKUP_DAMAGED);
+    EXPECT_EQ(parse_error(make_v2("", "1", "0")), ErrorCodes::BACKUP_DAMAGED);
+    EXPECT_EQ(parse_error(make_v2("3", "1", "7")), ErrorCodes::BACKUP_DAMAGED);
+
+    /// The other readers are as tolerant as before.
+    EXPECT_EQ(MergeTreeDataPartChecksums::deserializeFrom(make_v4(repeated)).files.size(), 1u);
+    EXPECT_EQ(MergeTreeDataPartChecksums::deserializeFrom(make_v4(body + "x")).files.size(), 2u);
+
+    EXPECT_EQ(getErrorCode([&] { getSnapshotFileChecksum(listed, 11, "a.bin"); }), ErrorCodes::BACKUP_DAMAGED);
+    EXPECT_EQ(getErrorCode([&] { getSnapshotFileChecksum(MergeTreeDataPartChecksum(10, {0, 0}), 10, "a.bin"); }), ErrorCodes::BACKUP_DAMAGED);
+    EXPECT_EQ(getSnapshotFileChecksum(MergeTreeDataPartChecksum(0, {0, 0}), 0, "empty"), UInt128(0));
+}
+
+TEST(LightweightSnapshot, BackupObjectProblem)
+{
+    using Problem = SnapshotObjectProblem;
+    ObjectMetadata same;
+    same.size_bytes = 10;
+    same.etag = "e1";
+    const auto judge = [](int code, const std::optional<ObjectMetadata> & metadata) { return findSnapshotObjectProblem(code, metadata, 10, "e1"); };
+
+    EXPECT_EQ(judge(ErrorCodes::S3_ERROR, same), Problem::None);
+    EXPECT_EQ(judge(ErrorCodes::S3_ERROR, std::nullopt), Problem::Removed);
+    auto other = same;
+    other.etag = "e2";
+    EXPECT_EQ(judge(ErrorCodes::S3_ERROR, other), Problem::Replaced);
+    other = same;
+    other.size_bytes = 11;
+    EXPECT_EQ(judge(ErrorCodes::S3_ERROR, other), Problem::Replaced);
+
+    other = same;
+    other.is_size_known = false;
+    EXPECT_EQ(judge(ErrorCodes::S3_ERROR, other), Problem::Replaced);
+
+    /// Another object was read: it doesn't matter what is there now.
+    for (int code : {ErrorCodes::S3_OBJECT_CHANGED_DURING_READ, ErrorCodes::AZURE_OBJECT_CHANGED_DURING_READ})
+    {
+        EXPECT_EQ(judge(code, same), Problem::Replaced);
+        EXPECT_EQ(judge(code, std::nullopt), Problem::Replaced);
+    }
+}
+
+TEST(LightweightSnapshot, BackupStoppedOperationIsNotExplained)
+{
+    /// There is no disk, so an attempt to look at the object would crash.
+    SnapshotFile file;
+    file.name = "a";
+    file.object_key = "key";
+    for (int code : {ErrorCodes::QUERY_WAS_CANCELLED, ErrorCodes::QUERY_WAS_CANCELLED_BY_CLIENT, ErrorCodes::TIMEOUT_EXCEEDED, ErrorCodes::MEMORY_LIMIT_EXCEEDED})
+    {
+        const auto fail = [&]
+        {
+            try
+            {
+                throw Exception(code, "stopped");
+            }
+            catch (...)
+            {
+                throwIfSnapshotFileChanged(file);
+                throw;
+            }
+        };
+        EXPECT_EQ(getErrorCode(fail), code);
+    }
+}
+
+namespace
+{
+
+/// A backup in memory opened for reading.
+BackupPtr openBackupWithMetadata(
+    int version, const String & header, const String & files, const std::vector<std::pair<String, String>> & data_files = {})
+{
+    auto in_memory = std::make_shared<BackupInMemory>("b", std::weak_ptr<BackupsInMemoryHolder>{});
+    {
+        auto out = in_memory->writeFile(".backup");
+        writeString(fmt::format(
+            "<config><version>{}</version><deduplicate_files>1</deduplicate_files><timestamp>2026-12-25 00:00:00</timestamp>"
+            "<uuid>{}</uuid><backup_id>s1</backup_id>{}<original_endpoint>e</original_endpoint><original_namespace>n</original_namespace>"
+            "<contents>{}</contents></config>", version, mount_a, header, files), *out);
+        out->finalize();
+    }
+    for (const auto & [name, data] : data_files)
+    {
+        auto out = in_memory->writeFile(name);
+        writeString(data, *out);
+        out->finalize();
+    }
+    BackupFactory::CreateParams params;
+    params.open_mode = IBackup::OpenMode::READ;
+    params.backup_info = BackupInfo::fromString("Memory('b')");
+    params.snapshot_from_current_service = true;
+    return std::make_shared<BackupImpl>(
+        params, BackupImpl::ArchiveParams{}, std::make_shared<BackupReaderMemory>(in_memory, ReadSettings{}, WriteSettings{}));
+}
+
+String makeFileMetadata(const String & name, UInt64 size, const String & object_key, bool encrypted, char checksum_digit = '0')
+{
+    String res = fmt::format("<file><name>{}</name><size>{}</size>", name, size);
+    if (!object_key.empty())
+        res += "<object_key>" + object_key + "</object_key>";
+    if (size)
+        res += "<checksum>" + String(32, checksum_digit) + "</checksum>";
+    if (encrypted)
+        res += "<encrypted_by_disk>true</encrypted_by_disk>";
+    return res + "</file>";
+}
+
+std::vector<SnapshotFile> getSnapshotFiles(const BackupPtr & snapshot)
+{
+    std::vector<SnapshotFile> files;
+    for (const auto & name : snapshot->listFiles("", /*recursive=*/ true))
+    {
+        SnapshotFile file;
+        file.snapshot = snapshot;
+        file.name = name;
+        file.size = snapshot->getFileSize(name);
+        file.object_key = snapshot->getObjectKey(name);
+        files.push_back(std::move(file));
+    }
+    return files;
+}
+
+}
+
+TEST(LightweightSnapshot, BackupIsSnapshot)
+{
+    const String file = makeFileMetadata("a", 10, "key", false);
+    const auto snapshot = openBackupWithMetadata(2, "", file);
+    EXPECT_TRUE(snapshot->isLightweightSnapshot());
+    EXPECT_FALSE(snapshot->hasBaseBackup());
+    EXPECT_NO_THROW(checkBackupIsSnapshot(*snapshot));
+
+    /// An ordinary backup with the same id.
+    const auto ordinary = openBackupWithMetadata(1, "", makeFileMetadata("a", 0, "", false));
+    EXPECT_FALSE(ordinary->isLightweightSnapshot());
+    EXPECT_EQ(getErrorCode([&] { checkBackupIsSnapshot(*ordinary); }), ErrorCodes::BAD_ARGUMENTS);
+
+    const auto incremental = openBackupWithMetadata(2, "<base_backup_uuid>" + mount_b + "</base_backup_uuid>", file);
+    EXPECT_TRUE(incremental->hasBaseBackup());
+    EXPECT_EQ(getErrorCode([&] { checkBackupIsSnapshot(*incremental); }), ErrorCodes::BAD_ARGUMENTS);
+}
+
+TEST(LightweightSnapshot, BackupObjectReferences)
+{
+    const auto check = [](const String & files) { return findFirstFilesOfSnapshotObjects(getSnapshotFiles(openBackupWithMetadata(2, "", files))); };
+    const auto error = [&](const String & files) { return getErrorCode([&] { check(files); }); };
+    const String a = makeFileMetadata("a", 10, "key", false);
+
+    EXPECT_EQ(check(a + makeFileMetadata("b", 10, "key", false) + makeFileMetadata("c", 10, "other", false)
+        + makeFileMetadata("empty", 0, "", false)), (std::vector<size_t>{0, 0, 2, 3}));
+
+    /// The mark of encryption counts on any of the files that refer to the object.
+    EXPECT_EQ(error(a + makeFileMetadata("b", 10, "key", true)), ErrorCodes::NOT_IMPLEMENTED);
+    EXPECT_EQ(error(makeFileMetadata("a", 10, "key", true) + makeFileMetadata("b", 10, "key", false)), ErrorCodes::NOT_IMPLEMENTED);
+    EXPECT_EQ(error(a + makeFileMetadata("b", 11, "key", false)), ErrorCodes::BACKUP_DAMAGED);
+    EXPECT_EQ(error(a + makeFileMetadata("b", 0, "other", false)), ErrorCodes::BACKUP_DAMAGED);
+}
+
+TEST(LightweightSnapshot, BackupInlineFiles)
+{
+    ThreadPool thread_pool(
+        CurrentMetrics::BackupsThreads, CurrentMetrics::BackupsThreadsActive, CurrentMetrics::BackupsThreadsScheduled, /*max_threads_=*/ 2);
+    /// All the entries are made before the destination is opened, so an error here means that nothing is written, whatever it is.
+    /// Without objects neither a disk nor a context is needed.
+    const auto make_entries = [&](const String & files, const std::vector<std::pair<String, String>> & data_files)
+    {
+        return makeBackupEntriesFromSnapshot(
+            openBackupWithMetadata(2, "", files, data_files), BackupSettings{}, ReadSettings{}, /*context=*/ nullptr, thread_pool, nullptr);
+    };
+    const auto error = [&](const String & files, const std::vector<std::pair<String, String>> & data_files)
+    {
+        return getErrorCode([&] { make_entries(files, data_files); });
+    };
+    const String a = makeFileMetadata("a", 4, "", false, '1');
+
+    const auto entries = make_entries(
+        a + makeFileMetadata("b", 4, "", false, '2') + makeFileMetadata("empty", 0, "", false), {{"a", "aaaa"}, {"b", "bbbb"}});
+    ASSERT_EQ(entries.size(), 3u);
+    EXPECT_NE(entries[0].second->getChecksum({}), entries[1].second->getChecksum({}));
+    EXPECT_EQ(entries[2].second->getSize(), 0u);
+
+    /// Longer and shorter than the metadata says.
+    EXPECT_EQ(error(a, {{"a", "aaaaa"}}), ErrorCodes::BACKUP_DAMAGED);
+    EXPECT_EQ(error(a, {{"a", "aaa"}}), ErrorCodes::BACKUP_DAMAGED);
+
+    /// Two different files without checksums would be stored as one.
+    EXPECT_EQ(error(makeFileMetadata("a", 4, "", false) + makeFileMetadata("b", 4, "", false), {{"a", "aaaa"}, {"b", "bbbb"}}),
+        ErrorCodes::BACKUP_DAMAGED);
+
+    EXPECT_EQ(error(makeFileMetadata("a", 4, "", true, '1'), {{"a", "aaaa"}}), ErrorCodes::NOT_IMPLEMENTED);
+}
+
+TEST(LightweightSnapshot, BackupSourceDisk)
+{
+    const auto make_disk = [](const String & name, bool is_cached, const String & metadata_path)
+    {
+        SnapshotSourceDisk disk;
+        disk.name = name;
+        disk.is_cached = is_cached;
+        disk.identity = makeSourceInfo(mount_a);
+        disk.identity.metadata_zookeeper_path = metadata_path;
+        return disk;
+    };
+    const auto choose = [](const std::vector<SnapshotSourceDisk> & disks) { return chooseSnapshotSourceDisk(disks, "endpoint", "bucket").name; };
+
+    EXPECT_EQ(choose({make_disk("s3", false, "/a")}), "s3");
+    /// A `cache` disk and the disk under it.
+    EXPECT_EQ(choose({make_disk("cache", true, "/a"), make_disk("s3", false, "/a")}), "s3");
+    EXPECT_EQ(choose({make_disk("s3", false, "/a"), make_disk("cache", true, "/a")}), "s3");
+    EXPECT_EQ(choose({make_disk("cache", true, "/a")}), "cache");
+    EXPECT_EQ(getErrorCode([&] { choose({}); }), ErrorCodes::BAD_ARGUMENTS);
+    EXPECT_EQ(getErrorCode([&] { choose({make_disk("cache", true, "/a"), make_disk("s3", false, "/b")}); }), ErrorCodes::BAD_ARGUMENTS);
+}
+
+TEST(LightweightSnapshot, BackupEntryKinds)
+{
+    SnapshotFile file;
+    file.name = "data/d/t/all_1_1_0/a.bin";
+    file.size = 10;
+    file.object_key = "key";
+    const BackupEntryFromSnapshot entry(file, UInt128(5));
+    EXPECT_TRUE(entry.isFromSnapshot());
+    /// Otherwise the entry would be written as a reference, or copied by its path on the disk.
+    EXPECT_FALSE(entry.isFromRemoteFile());
+    EXPECT_FALSE(entry.isFromImmutableFile());
+    EXPECT_FALSE(entry.isNativeCopyAllowed());
+    EXPECT_TRUE(entry.getFilePath().empty());
+    EXPECT_EQ(entry.getRemotePath(), "key");
+    EXPECT_EQ(entry.getSize(), 10u);
+    EXPECT_EQ(entry.getChecksum({}), UInt128(5));
+
+    /// The entry that makes a snapshot is the other kind.
+    const BackupEntryFromRemotePath remote("key", 10, "endpoint", "bucket", DataSourceDescription{});
+    EXPECT_TRUE(remote.isFromRemoteFile());
+    EXPECT_FALSE(remote.isFromSnapshot());
 }
 
 #endif

@@ -32,6 +32,13 @@ namespace
     }
 }
 
+UInt128 updateChecksumFromRemotePath(UInt128 checksum, std::string_view remote_path, UInt64 bytes_count)
+{
+    checksum = CityHash_v1_0_2::CityHash128WithSeed(remote_path.data(), remote_path.length(), {checksum.items[0], checksum.items[1]});
+    checksum = CityHash_v1_0_2::CityHash128WithSeed(reinterpret_cast<const char *>(&bytes_count), sizeof(bytes_count), {checksum.items[0], checksum.items[1]});
+    return checksum;
+}
+
 UInt128 BackupEntryWithChecksumCalculation::getChecksum(const ReadSettings & read_settings) const
 {
     {
@@ -324,10 +331,7 @@ std::pair<std::optional<UInt128>, std::optional<UInt128>> BackupEntryWithChecksu
             UInt64 next_offset = std::min(offset + object.bytes_size, limit_);
             UInt64 bytes_count = next_offset - offset;
             if (bytes_count)
-            {
-                hash = CityHash_v1_0_2::CityHash128WithSeed(object.remote_path.data(), object.remote_path.length(), {hash.items[0], hash.items[1]});
-                hash = CityHash_v1_0_2::CityHash128WithSeed(reinterpret_cast<const char *>(&bytes_count), sizeof(bytes_count), {hash.items[0], hash.items[1]});
-            }
+                hash = updateChecksumFromRemotePath(hash, object.remote_path, bytes_count);
             offset = next_offset;
             ++index;
         }

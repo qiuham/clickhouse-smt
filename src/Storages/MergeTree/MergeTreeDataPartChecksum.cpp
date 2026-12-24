@@ -1,5 +1,6 @@
 #include <Storages/MergeTree/MergeTreeDataPartChecksum.h>
 #include <Common/SipHash.h>
+#include <Common/StringUtils.h>
 #include <base/hex.h>
 #include <IO/ReadHelpers.h>
 #include <IO/WriteHelpers.h>
@@ -26,6 +27,7 @@ namespace ErrorCodes
     extern const int BAD_SIZE_OF_FILE_IN_DATA_PART;
     extern const int FORMAT_VERSION_TOO_OLD;
     extern const int FILE_DOESNT_EXIST;
+    extern const int INCORRECT_DATA;
     extern const int UNEXPECTED_FILE_IN_DATA_PART;
     extern const int UNKNOWN_FORMAT;
     extern const int NO_FILE_IN_DATA_PART;
@@ -140,18 +142,18 @@ void assertFileNameIsRelativeAndContained(const String & name)
 
 }
 
-bool MergeTreeDataPartChecksums::read(ReadBuffer & in, size_t format_version)
+bool MergeTreeDataPartChecksums::read(ReadBuffer & in, size_t format_version, bool strict)
 {
     switch (format_version)
     {
         case 1:
             return false;
         case 2:
-            return readV2(in);
+            return readV2(in, strict);
         case 3:
-            return readV3(in);
+            return readV3(in, strict);
         case 4:
-            return readV4(in);
+            return readV4(in, strict);
         default:
             throw Exception(ErrorCodes::UNKNOWN_FORMAT, "Bad checksums format version: {}", DB::toString(format_version));
     }
@@ -170,11 +172,94 @@ bool MergeTreeDataPartChecksums::read(ReadBuffer & in)
     return true;
 }
 
-bool MergeTreeDataPartChecksums::readV2(ReadBuffer & in)
+namespace
+{
+
+/// The usual functions accept a number that overflows, an absent number and a VarUInt without its last byte: they return something
+/// wrong for them. The functions below are the same without `strict`, and throw for all of that with it.
+
+template <typename T>
+void readChecksumsNumber(T & x, ReadBuffer & in, bool strict)
+{
+    if (!strict)
+    {
+        readText(x, in);
+        return;
+    }
+    if (in.eof() || !isNumericASCII(*in.position()))
+        throw Exception(ErrorCodes::INCORRECT_DATA, "Expected a number in the checksums");
+    readIntText<ReadIntTextCheckOverflow::CHECK_OVERFLOW>(x, in);
+}
+
+void readChecksumsFlag(bool & x, ReadBuffer & in, bool strict)
+{
+    if (strict && !in.eof() && *in.position() != '0' && *in.position() != '1')
+        throw Exception(ErrorCodes::INCORRECT_DATA, "Expected 0 or 1 in the checksums");
+    readText(x, in);
+}
+
+template <typename T>
+void readChecksumsVarUInt(T & x, ReadBuffer & in, bool strict)
+{
+    if (!strict)
+    {
+        readVarUInt(x, in);
+        return;
+    }
+    UInt64 res = 0;
+    for (size_t shift = 0; shift < 64; shift += 7)
+    {
+        UInt8 byte = 0;
+        readBinary(byte, in);
+        /// Only one bit is left for the tenth byte, and it must be the last one.
+        if (shift == 63 && byte > 1)
+            break;
+        res |= static_cast<UInt64>(byte & 0x7F) << shift;
+        if (!(byte & 0x80))
+        {
+            x = res;
+            return;
+        }
+    }
+    throw Exception(ErrorCodes::INCORRECT_DATA, "A number in the checksums is not terminated or is too big");
+}
+
+void readChecksumsString(String & x, ReadBuffer & in, bool strict)
+{
+    if (!strict)
+    {
+        readStringBinary(x, in);
+        return;
+    }
+    size_t size = 0;
+    readChecksumsVarUInt(size, in, strict);
+    if (size > DEFAULT_MAX_STRING_SIZE)
+        throw Exception(ErrorCodes::INCORRECT_DATA, "Too long file name in the checksums: {} bytes", size);
+    x.resize(size);
+    in.readStrict(x.data(), size);
+}
+
+void readChecksumsBinaryFlag(bool & x, ReadBuffer & in, bool strict)
+{
+    if (!strict)
+    {
+        readBinaryLittleEndian(x, in);
+        return;
+    }
+    UInt8 byte = 0;
+    readBinary(byte, in);
+    if (byte > 1)
+        throw Exception(ErrorCodes::INCORRECT_DATA, "Expected 0 or 1 in the checksums");
+    x = byte;
+}
+
+}
+
+bool MergeTreeDataPartChecksums::readV2(ReadBuffer & in, bool strict)
 {
     size_t count = 0;
 
-    readText(count, in);
+    readChecksumsNumber(count, in, strict);
     assertString(" files:\n", in);
 
     for (size_t i = 0; i < count; ++i)
@@ -185,63 +270,70 @@ bool MergeTreeDataPartChecksums::readV2(ReadBuffer & in)
         readString(name, in);
         assertFileNameIsRelativeAndContained(name);
         assertString("\n\tsize: ", in);
-        readText(sum.file_size, in);
+        readChecksumsNumber(sum.file_size, in, strict);
         assertString("\n\thash: ", in);
-        readText(sum.file_hash.low64, in);
+        readChecksumsNumber(sum.file_hash.low64, in, strict);
         assertString(" ", in);
-        readText(sum.file_hash.high64, in);
+        readChecksumsNumber(sum.file_hash.high64, in, strict);
         assertString("\n\tcompressed: ", in);
-        readText(sum.is_compressed, in);
+        readChecksumsFlag(sum.is_compressed, in, strict);
         if (sum.is_compressed)
         {
             assertString("\n\tuncompressed size: ", in);
-            readText(sum.uncompressed_size, in);
+            readChecksumsNumber(sum.uncompressed_size, in, strict);
             assertString("\n\tuncompressed hash: ", in);
-            readText(sum.uncompressed_hash.low64, in);
+            readChecksumsNumber(sum.uncompressed_hash.low64, in, strict);
             assertString(" ", in);
-            readText(sum.uncompressed_hash.high64, in);
+            readChecksumsNumber(sum.uncompressed_hash.high64, in, strict);
         }
         assertChar('\n', in);
 
-        files.insert(std::make_pair(name, sum));
+        const auto [it, inserted] = files.insert(std::make_pair(name, sum));
+        if (strict && !inserted)
+            throw Exception(ErrorCodes::INCORRECT_DATA, "File {} is listed twice in the checksums", it->first);
     }
 
     return true;
 }
 
-bool MergeTreeDataPartChecksums::readV3(ReadBuffer & in)
+bool MergeTreeDataPartChecksums::readV3(ReadBuffer & in, bool strict)
 {
     size_t count = 0;
 
-    readVarUInt(count, in);
+    readChecksumsVarUInt(count, in, strict);
 
     for (size_t i = 0; i < count; ++i)
     {
         String name;
         Checksum sum;
 
-        readStringBinary(name, in);
+        readChecksumsString(name, in, strict);
         assertFileNameIsRelativeAndContained(name);
-        readVarUInt(sum.file_size, in);
+        readChecksumsVarUInt(sum.file_size, in, strict);
         readBinaryLittleEndian(sum.file_hash, in);
-        readBinaryLittleEndian(sum.is_compressed, in);
+        readChecksumsBinaryFlag(sum.is_compressed, in, strict);
 
         if (sum.is_compressed)
         {
-            readVarUInt(sum.uncompressed_size, in);
+            readChecksumsVarUInt(sum.uncompressed_size, in, strict);
             readBinaryLittleEndian(sum.uncompressed_hash, in);
         }
 
-        files.emplace(std::move(name), sum);
+        const auto [it, inserted] = files.emplace(std::move(name), sum);
+        if (strict && !inserted)
+            throw Exception(ErrorCodes::INCORRECT_DATA, "File {} is listed twice in the checksums", it->first);
     }
 
     return true;
 }
 
-bool MergeTreeDataPartChecksums::readV4(ReadBuffer & from)
+bool MergeTreeDataPartChecksums::readV4(ReadBuffer & from, bool strict)
 {
     CompressedReadBuffer in{from};
-    return readV3(in);
+    const bool res = readV3(in, strict);
+    if (strict)
+        assertEOF(in);
+    return res;
 }
 
 void MergeTreeDataPartChecksums::write(WriteBuffer & to) const

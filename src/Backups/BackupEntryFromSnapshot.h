@@ -1,55 +1,65 @@
 #pragma once
 
-#include <Backups/IBackupEntry.h>
-#include <Disks/DiskType.h>
+#include "config.h"
+
+#if CLICKHOUSE_CLOUD
+
+#include <Backups/BackupEntryWithChecksumCalculation.h>
+#include <Backups/IBackup.h>
+
 
 namespace DB
 {
 
-/// A backup entry that references one object of a SharedMergeTree part instead of copying it (docs web/19, design 4.1).
-/// `isFromRemoteFile()` is true, so `buildFileInfoForBackupEntry` records the object key and `writeBackupEntries` skips
-/// copying it (BackupFileInfo.cpp:128-132, BackupsWorker.cpp:891-895). The manifest stores `{object_key}` and, once,
-/// `{original_endpoint}`/`{original_namespace}` (BackupImpl.cpp:557-561).
-///
-/// The entry never reads the object: the read-buffer/checksum entry points throw (they are unreachable because a remote
-/// entry is never read during BACKUP). Only the producer's single-object determination touches the object metadata.
-class BackupEntryFromSnapshot : public IBackupEntry
+/// A file of a lightweight snapshot, as BACKUP FROM SNAPSHOT copies it (6d design 4.3): either an object of the disk the snapshot
+/// was taken from, or a file stored in the snapshot itself.
+struct SnapshotFile
 {
-public:
-    BackupEntryFromSnapshot(
-        const String & remote_path_,
-        UInt64 size_,
-        const String & endpoint_uri_,
-        const String & namespace_str,
-        const DataSourceDescription & data_source_description_);
-
-    UInt64 getSize() const override { return size; }
-    UInt128 getChecksum(const ReadSettings &) const override;
-    std::unique_ptr<SeekableReadBuffer> getReadBuffer(const ReadSettings &) const override;
-
-    bool isFromFile() const override { return false; }
-    bool isFromImmutableFile() const override { return false; }
-    bool isFromRemoteFile() const override { return true; }
-    bool isFromSnapshot() const override { return true; }
-    String getRemotePath() const override { return remote_path; }
-    String getEndpointURI() const override { return endpoint_uri; }
-    String getNamespace() const override { return namespace_; }
-
-    DataSourceDescription getDataSourceDescription() const override { return data_source_description; }
-
-private:
-    String remote_path;
+    BackupPtr snapshot;
+    String name;
     UInt64 size = 0;
-    String endpoint_uri;
-    String namespace_;
-    DataSourceDescription data_source_description;
+
+    /// Only for a reference to an object.
+    DiskPtr disk;
+    String object_key;
+    /// As it was when this BACKUP started. Every read is pinned to it.
+    String etag;
 };
 
-/// Whether a backup entry of a part may be replaced with a reference to its object. An empty file is never referenced: it
-/// stays an ordinary entry, and a restore rejects zero-sized object-key entries.
-inline bool isSnapshotRemoteCandidate(const BackupEntryPtr & entry)
+/// The only way a file of the snapshot is read.
+std::unique_ptr<ReadBufferFromFileBase> readSnapshotFile(const SnapshotFile & file, const ReadSettings & read_settings);
+
+/// A backup entry made by BACKUP FROM SNAPSHOT. It is neither a remote nor an immutable file for the rest of the code: the data is
+/// always copied, and only through `getReadBuffer`, because a native copy can't be conditional on the ETag.
+class BackupEntryFromSnapshot : public BackupEntryWithChecksumCalculation
 {
-    return entry && entry->getSize() != 0 && entry->isFromImmutableFile();
-}
+public:
+    /// Without `checksum_` it is calculated from the data.
+    BackupEntryFromSnapshot(SnapshotFile file_, const std::optional<UInt128> & checksum_);
+
+    const SnapshotFile & getSnapshotFile() const { return file; }
+
+    UInt64 getSize() const override { return file.size; }
+    UInt128 getChecksum(const ReadSettings & read_settings) const override;
+    std::optional<UInt128> getPartialChecksum(UInt64 limit, const ReadSettings & read_settings) const override;
+    std::unique_ptr<SeekableReadBuffer> getReadBuffer(const ReadSettings & read_settings) const override;
+
+    bool isFromSnapshot() const override { return true; }
+    bool isNativeCopyAllowed() const override { return false; }
+    String getRemotePath() const override { return file.object_key; }
+    DiskPtr getDisk() const override { return file.disk; }
+
+    DataSourceDescription getDataSourceDescription() const override;
+
+protected:
+    std::optional<UInt128> getPrecalculatedChecksum() const override { return checksum; }
+    bool isPartialChecksumAllowed() const override { return false; }
+
+private:
+    const SnapshotFile file;
+    const std::optional<UInt128> checksum;
+};
 
 }
+
+#endif

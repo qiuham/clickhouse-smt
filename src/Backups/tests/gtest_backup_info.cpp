@@ -1,4 +1,5 @@
 #include <Backups/BackupFactory.h>
+#include <Backups/BackupFromSnapshot.h>
 #include <Backups/BackupInfo.h>
 
 #include "config.h"
@@ -639,6 +640,39 @@ TEST(BackupInfo, FreezeNamedCollectionPreservesDestinationSnapshot)
     EXPECT_THROW((void)redacted.getNamedCollection(context), Exception);
     EXPECT_EQ(BackupFactory::instance().getDestinationIdentity(frozen, context), identity);
 }
+
+
+#if CLICKHOUSE_CLOUD
+TEST(BackupInfo, BackupFromSnapshotLocatorHidesNamedCollection)
+{
+    const String collection_name = "backup_from_snapshot_secret_collection";
+    auto create_query = make_intrusive<ASTCreateNamedCollectionQuery>();
+    create_query->collection_name = collection_name;
+    create_query->changes.emplace_back("url", Field("https://user:URLPASSWORD@bucket.s3.amazonaws.com/base"));
+    NamedCollectionFactory::instance().createFromSQL(*create_query);
+    SCOPE_EXIT({
+        auto drop_query = make_intrusive<ASTDropNamedCollectionQuery>();
+        drop_query->collection_name = collection_name;
+        drop_query->if_exists = true;
+        NamedCollectionFactory::instance().removeFromSQL(*drop_query);
+    });
+
+    auto context = getContext().context;
+    const auto from_collection = prepareLocatorForBackupFromSnapshot(BackupInfo::fromString("S3(" + collection_name + ", 'dir')"), context);
+    /// The collection itself is still used.
+    EXPECT_EQ(from_collection.id_arg, collection_name);
+    EXPECT_TRUE(from_collection.frozen_named_collection);
+    const String name = from_collection.toStringForLogging();
+    EXPECT_EQ(name, BackupFactory::instance().getDestinationIdentity(from_collection, context));
+    EXPECT_EQ(name.find(collection_name), String::npos);
+    EXPECT_EQ(name.find("URLPASSWORD"), String::npos);
+
+    const String explicit_name = prepareLocatorForBackupFromSnapshot(
+        BackupInfo::fromString("S3('https://user:URLPASSWORD@bucket.s3.amazonaws.com/base', 'KEYID', 'SECRETKEY')"), context).toStringForLogging();
+    for (const auto * secret : {"user", "URLPASSWORD", "KEYID", "SECRETKEY"})
+        EXPECT_EQ(explicit_name.find(secret), String::npos);
+}
+#endif
 #endif
 
 

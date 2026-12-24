@@ -23,6 +23,7 @@ class StorageSharedMergeTree;
 ///                                      SYSTEM UNLOCK (data = a random token) of this snapshot id is running
 ///   committed/{snapshot_id}            persistent, data = SnapshotCommitRecord; the commit point
 ///   committed/{snapshot_id}/{mount_id} persistent, data = SnapshotMountPin; a table mounts this snapshot (6c design 5.1)
+///   committed/{snapshot_id}/@backup-{holder_id}   ephemeral, data = SnapshotBackupHolder; a BACKUP FROM SNAPSHOT is running
 ///   mount_creating/{mount_id}          ephemeral, data = SnapshotMountGuard; a mounted table is being created
 ///   commit_mutex                       ephemeral, shared by a snapshot commit and a last-replica DROP
 ///   {table_uuid}/{part_name}/{snapshot_id}   persistent, data = SnapshotLockRecord
@@ -649,6 +650,38 @@ inline std::optional<SnapshotMountSourceInfo> tryParseSnapshotMountSourceInfo(st
         || info.object_storage_type.empty() || info.objects_namespace.empty())
         return std::nullopt;
     return info;
+}
+
+/// The data of `committed/{snapshot_id}/@backup-{holder_id}` (6d design 4.5): while a BACKUP FROM SNAPSHOT runs, it keeps the commit
+/// point, and so the locks. `holder_id` is a new random UUID, it is not the UUID of the backup.
+struct SnapshotBackupHolder
+{
+    String operation_id;   /// `id` in system.backups.
+    String destination;    /// BackupFactory::getDestinationIdentity, it has no credentials.
+};
+
+inline String snapshotBackupHolderPath(const String & snapshot_id, const String & holder_id)
+{
+    return snapshotCommittedPath(snapshot_id) + "/" + std::string(SNAPSHOT_BACKUP_HOLDER_PREFIX) + holder_id;
+}
+
+inline String serializeSnapshotBackupHolder(const SnapshotBackupHolder & holder)
+{
+    return serializeSnapshotMountRecord({{"operation_id", holder.operation_id}, {"destination", holder.destination}});
+}
+
+/// `name` is the name of the node.
+inline std::optional<SnapshotBackupHolder> tryParseSnapshotBackupHolder(std::string_view name, std::string_view data)
+{
+    if (!name.starts_with(SNAPSHOT_BACKUP_HOLDER_PREFIX))
+        return std::nullopt;
+    name.remove_prefix(SNAPSHOT_BACKUP_HOLDER_PREFIX.size());
+    if (!isCanonicalUUIDString(name))
+        return std::nullopt;
+    auto values = tryParseSnapshotMountRecord(data, {"operation_id", "destination"});
+    if (!values || (*values)[0].empty() || (*values)[1].empty())
+        return std::nullopt;
+    return SnapshotBackupHolder{std::move((*values)[0]), std::move((*values)[1])};
 }
 
 /// The disk of a mounted table must be the very disk that has the parts (6c design 3.4). Returns the name of the first of the six

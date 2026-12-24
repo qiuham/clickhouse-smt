@@ -120,6 +120,8 @@ Coordination::Requests makeRemoveStalePinRequests(
 {
     const fs::path table_path = zookeeper_path;
     const fs::path mount_path = table_path / SNAPSHOT_MOUNT_TABLE_NODE;
+    /// `removePinIfStale` returns before this for the holder of a BACKUP FROM SNAPSHOT.
+    chassert(!fs::path(pin_path).filename().string().starts_with(SNAPSHOT_BACKUP_HOLDER_PREFIX));
 
     Coordination::Requests ops;
     auto check_stat = [&](const String & path, int32_t version, int64_t czxid, int32_t cversion = -1)
@@ -218,10 +220,18 @@ std::optional<RemainingSnapshotMountPin> removePinIfStale(
         if (!zookeeper->tryGet(pin_path, pin_data, &pin_stat))
             return std::nullopt;
 
+        if (const auto holder = tryParseSnapshotBackupHolder(mount_id, pin_data))
+        {
+            remaining.kind = SnapshotPinKind::Backup;
+            remaining.description = fmt::format("BACKUP {} to {}", holder->operation_id, holder->destination);
+            return remaining;
+        }
+
         remaining.pin = isCanonicalUUIDString(mount_id) ? tryParseSnapshotMountPin(pin_data) : std::nullopt;
         if (!remaining.pin)
         {
             LOG_WARNING(log, "Unknown or malformed child '{}' of snapshot {}; leaving it alone", mount_id, snapshot_id);
+            remaining.kind = SnapshotPinKind::Unknown;
             remaining.description = fmt::format("unknown child {}", pin_path);
             return remaining;
         }

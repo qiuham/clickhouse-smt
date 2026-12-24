@@ -49,7 +49,7 @@
 #include <Common/scope_guard_safe.h>
 #include <base/sleep.h>
 #include <Backups/BackupEntriesCollector.h>
-#include <Backups/BackupEntryFromSnapshot.h>
+#include <Backups/BackupEntryFromRemotePath.h>
 #include <Backups/IBackup.h>
 #include <Backups/IBackupCoordination.h>
 #include <Backups/IBackupEntry.h>
@@ -3985,7 +3985,7 @@ void StorageSharedMergeTree::backupData(
                 auto object_key = singleObjectKey(entry_disk, entry->getFilePath());
                 if (!object_key)
                     continue;
-                entry = std::make_shared<BackupEntryFromSnapshot>(
+                entry = std::make_shared<BackupEntryFromRemotePath>(
                     *object_key, entry->getSize(), endpoint, namespace_, entry_disk->getDataSourceDescription());
             }
         }

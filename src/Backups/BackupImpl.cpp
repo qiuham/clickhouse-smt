@@ -22,6 +22,7 @@
 #include <IO/Archives/createArchiveReader.h>
 #include <IO/Archives/createArchiveWriter.h>
 #include <IO/ConcatReadBufferFromFile.h>
+#include <IO/LimitReadBuffer.h>
 #include <IO/ReadBufferFromMemory.h>
 #include <IO/ReadHelpers.h>
 #include <IO/StdStreamFromReadBuffer.h>
@@ -646,6 +647,21 @@ void BackupImpl::writeBackupMetadata()
 
 
 #if CLICKHOUSE_CLOUD
+bool BackupImpl::isFileEncryptedByDisk(const String & object_key) const
+{
+    if (open_mode == OpenMode::WRITE)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The backup file should not be opened for writing. Something is wrong internally");
+
+    std::lock_guard lock{mutex};
+    auto it = lightweight_snapshot_file_infos.find(object_key);
+    if (it == lightweight_snapshot_file_infos.end())
+        throw Exception(
+            ErrorCodes::BACKUP_ENTRY_NOT_FOUND,
+            "Backup {}: Entry with object key {} not found in the backup",
+            backup_name_for_logging, object_key);
+    return it->second.encrypted_by_disk;
+}
+
 bool BackupImpl::hasBaseBackup() const
 {
     std::lock_guard lock{mutex};
@@ -898,8 +914,12 @@ void BackupImpl::readBackupMetadata()
 
                 file_names.emplace(info.file_name, size_and_checksum);
                 file_object_keys.emplace(info.file_name, info.object_key);
+                const bool encrypted_by_disk = info.encrypted_by_disk;
                 /// The key is copied from `info.object_key` before `info` is moved into the value.
-                lightweight_snapshot_file_infos.try_emplace(info.object_key, std::move(info));
+                auto [it, inserted] = lightweight_snapshot_file_infos.try_emplace(info.object_key, std::move(info));
+                /// Several files can refer to one object, and only the first of them is kept: don't lose the mark of the others.
+                if (encrypted_by_disk)
+                    it->second.encrypted_by_disk = true;
             }
         }
         else
@@ -1787,7 +1807,24 @@ void BackupImpl::writeFile(const BackupFileInfo & info, BackupEntryPtr entry)
         auto read_buffer = entry->getReadBuffer(writer->getReadSettings());
         if (info.base_size != 0)
             read_buffer->seek(info.base_size, SEEK_SET);
-        copyData(*read_buffer, *out);
+        if (entry->isFromSnapshot())
+        {
+            /// Not every archive writer checks the size, and the metadata of the backup already has this one.
+            const UInt64 expected_size = info.size - info.base_size;
+            UInt64 copied_size = 0;
+            {
+                LimitReadBuffer limited(*read_buffer, {.read_no_more = expected_size});
+                copyData(limited, *out);
+                copied_size = limited.count();
+            }
+            if (copied_size != expected_size || !read_buffer->eof())
+                throw Exception(
+                    ErrorCodes::BACKUP_DAMAGED,
+                    "Backup {}: The size of file {} of the snapshot is not {}",
+                    backup_name_for_logging, quoteString(info.file_name), expected_size);
+        }
+        else
+            copyData(*read_buffer, *out);
         out->finalize();
     };
 
@@ -1796,7 +1833,7 @@ void BackupImpl::writeFile(const BackupFileInfo & info, BackupEntryPtr entry)
         LOG_TRACE(log, "Writing backup for file {} from {}: data file #{}, adding to archive", info.data_file_name, src_file_desc, info.data_file_index);
         write_info_to_archive(info.data_file_name);
     }
-    else if (src_disk && from_immutable_file)
+    else if (src_disk && from_immutable_file && !entry->isFromSnapshot())
     {
         LOG_TRACE(log, "Writing backup for file {} from {} (disk {}): data file #{}", info.data_file_name, src_file_desc, src_disk->getName(), info.data_file_index);
         writer->copyFileFromDisk(info.data_file_name, src_disk, src_file_path, info.encrypted_by_disk, info.base_size, info.size - info.base_size);

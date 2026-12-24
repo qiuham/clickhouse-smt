@@ -5,7 +5,7 @@
 /// Lightweight snapshots (docs web/19): definitions of the members that official headers declare under
 /// CLICKHOUSE_CLOUD (IBackup.h, BackupImpl.h, BackupsWorker.h) and of BackupsHelper.h.
 ///
-/// 6a implements the producer loop elsewhere (SnapshotCreationGuard, BackupEntryFromSnapshot, StorageSharedMergeTree);
+/// 6a implements the producer loop elsewhere (SnapshotCreationGuard, BackupEntryFromRemotePath, StorageSharedMergeTree);
 /// this file implements the unlock orchestration (6c design 6), the copy by object key of a RESTORE (6b), and the checks of a RESTORE
 /// that mounts the parts of a snapshot (6c design 2).
 
@@ -166,10 +166,30 @@ bool unlockSnapshotInTable(
     return true;
 }
 
-[[noreturn]] void throwSnapshotIsMounted(const String & snapshot_id, const std::vector<String> & mounts)
+[[noreturn]] void throwSnapshotIsMounted(const String & snapshot_id, const std::vector<RemainingSnapshotMountPin> & pins)
 {
-    throw Exception(ErrorCodes::PART_IS_TEMPORARILY_LOCKED,
-        "Snapshot {} cannot be unlocked, it is used by mounted tables: {}. Drop these tables first", snapshot_id, fmt::join(mounts, "; "));
+    Strings mounts;
+    Strings backups;
+    Strings unknown;
+    for (const auto & pin : pins)
+    {
+        switch (pin.kind)
+        {
+            case SnapshotPinKind::Mount: mounts.push_back(pin.description); break;
+            case SnapshotPinKind::Backup: backups.push_back(pin.description); break;
+            case SnapshotPinKind::Unknown: unknown.push_back(pin.description); break;
+        }
+    }
+
+    Strings reasons;
+    if (!mounts.empty())
+        reasons.push_back(fmt::format("it is used by mounted tables: {}. Drop these tables first", fmt::join(mounts, "; ")));
+    if (!backups.empty())
+        reasons.push_back(fmt::format(
+            "it is being copied by BACKUP FROM SNAPSHOT: {}. Wait until these backups finish, or cancel them", fmt::join(backups, "; ")));
+    if (!unknown.empty())
+        reasons.push_back(fmt::format("its commit point in Keeper has nodes that are not understood: {}", fmt::join(unknown, "; ")));
+    throw Exception(ErrorCodes::PART_IS_TEMPORARILY_LOCKED, "Snapshot {} cannot be unlocked: {}", snapshot_id, fmt::join(reasons, ". Also, "));
 }
 
 [[noreturn]] void throwSnapshotIdIsBusy(const String & snapshot_id)
@@ -194,15 +214,11 @@ int64_t closeSnapshotForUnlock(const zkutil::ZooKeeperPtr & zookeeper, const Str
         const auto pins = removeStaleSnapshotMountPins(zookeeper, snapshot_id, log);
         if (!pins.remaining.empty())
         {
-            std::vector<String> mounts;
             bool all_transient = true;
             for (const auto & pin : pins.remaining)
-            {
-                mounts.push_back(pin.description);
                 all_transient = all_transient && pin.transient;
-            }
             if (!all_transient || round + 1 == MAX_UNLOCK_ROUNDS)
-                throwSnapshotIsMounted(snapshot_id, mounts);
+                throwSnapshotIsMounted(snapshot_id, pins.remaining);
             sleepForMilliseconds(100);
             continue;
         }
@@ -315,12 +331,13 @@ void unlockSnapshotInOneTable(
     for (size_t round = 0; round < MAX_UNLOCK_ROUNDS; ++round)
     {
         const auto pins = removeStaleSnapshotMountPins(zookeeper, snapshot_id, log);
-        std::vector<String> mounts;
+        std::vector<RemainingSnapshotMountPin> used_by;
         for (const auto & pin : pins.remaining)
-            if (!pin.pin || pin.pin->source_table_uuid == table_uuid)   /// A malformed pin may be a pin of this table.
-                mounts.push_back(pin.description);
-        if (!mounts.empty())
-            throwSnapshotIsMounted(snapshot_id, mounts);
+            /// A malformed pin may be a pin of this table, and a BACKUP FROM SNAPSHOT copies the parts of all tables.
+            if (!pin.pin || pin.pin->source_table_uuid == table_uuid)
+                used_by.push_back(pin);
+        if (!used_by.empty())
+            throwSnapshotIsMounted(snapshot_id, used_by);
 
         if (!pins.committed && zookeeper->exists(in_progress_path))
         {
@@ -626,15 +643,20 @@ std::optional<String> readSnapshotMountDisk(const DiskPtr & disk, SnapshotMountS
     return std::nullopt;
 }
 
-void checkSnapshotMountDiskOfBackup(const SnapshotMountSourceInfo & info, const IBackup & backup)
+bool isSnapshotMountDiskOfBackup(const SnapshotMountSourceInfo & info, const IBackup & backup)
 {
     /// A snapshot whose files are all inline does not name them.
     const String endpoint = withoutTrailingSlashes(backup.getOriginalEndpoint());
     const String objects_namespace = backup.getOriginalNamespace();
-    if ((!endpoint.empty() && endpoint != info.endpoint) || (!objects_namespace.empty() && objects_namespace != info.objects_namespace))
+    return (endpoint.empty() || endpoint == info.endpoint) && (objects_namespace.empty() || objects_namespace == info.objects_namespace);
+}
+
+void checkSnapshotMountDiskOfBackup(const SnapshotMountSourceInfo & info, const IBackup & backup)
+{
+    if (!isSnapshotMountDiskOfBackup(info, backup))
         throw Exception(ErrorCodes::BAD_ARGUMENTS,
             "The snapshot was taken from endpoint '{}' and namespace '{}', but the parts of the source table are in endpoint '{}' and "
-            "namespace '{}'", endpoint, objects_namespace, info.endpoint, info.objects_namespace);
+            "namespace '{}'", backup.getOriginalEndpoint(), backup.getOriginalNamespace(), info.endpoint, info.objects_namespace);
 }
 
 SnapshotMountProvenancePtr computeSnapshotMountProvenance(

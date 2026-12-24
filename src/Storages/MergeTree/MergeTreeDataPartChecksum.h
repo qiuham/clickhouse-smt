@@ -70,10 +70,12 @@ struct MergeTreeDataPartChecksums
     /// Returns false if the checksum is too old.
     bool read(ReadBuffer & in);
     /// Assume that header with version (the first line) is read
-    bool read(ReadBuffer & in, size_t format_version);
-    bool readV2(ReadBuffer & in);
-    bool readV3(ReadBuffer & in);
-    bool readV4(ReadBuffer & from);
+    /// `strict`: also throw if a file is listed twice, or if there is something after the last file inside the compressed data.
+    /// What follows in `in` itself is up to the caller.
+    bool read(ReadBuffer & in, size_t format_version, bool strict = false);
+    bool readV2(ReadBuffer & in, bool strict = false);
+    bool readV3(ReadBuffer & in, bool strict = false);
+    bool readV4(ReadBuffer & from, bool strict = false);
 
     void write(WriteBuffer & to) const;
 

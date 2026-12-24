@@ -145,6 +145,7 @@ private:
     String getObjectKey(const String & file_name) const override;
     String getOriginalNamespace() const override { return original_namespace; }
     String getOriginalEndpoint() const override { return original_endpoint; }
+    bool isFileEncryptedByDisk(const String & object_key) const override;
     bool hasBaseBackup() const override;
     bool isLightweightSnapshot() const override;
 #else

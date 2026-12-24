@@ -3,10 +3,15 @@
 #include <Backups/IBackupEntry.h>
 
 #include <mutex>
+#include <string_view>
 
 
 namespace DB
 {
+
+/// The checksum of a file by the paths of its blobs (see `FromRemotePath` below): starts with 0, then this function is called for every
+/// blob of the file in their order. `bytes_count` is how many bytes of the file are in the blob.
+UInt128 updateChecksumFromRemotePath(UInt128 checksum, std::string_view remote_path, UInt64 bytes_count);
 
 /// Calculates the checksum and a partial checksum for a backup entry.
 class BackupEntryWithChecksumCalculation : public IBackupEntry

@@ -1,39 +1,70 @@
+#include "config.h"
+
+#if CLICKHOUSE_CLOUD
+
 #include <Backups/BackupEntryFromSnapshot.h>
 
-#include <Common/Exception.h>
+#include <Backups/BackupFromSnapshot.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
+#include <Disks/IDisk.h>
+#include <IO/ReadBufferFromFileBase.h>
+
 
 namespace DB
 {
 
-namespace ErrorCodes
+std::unique_ptr<ReadBufferFromFileBase> readSnapshotFile(const SnapshotFile & file, const ReadSettings & read_settings)
 {
-    extern const int NOT_IMPLEMENTED;
+    if (file.object_key.empty())
+        return file.snapshot->readFile(file.name);
+
+    StoredObject object(file.object_key, /*local_path_=*/ "", file.size);
+    object.etag = file.etag;
+    return file.disk->getObjectStorage()->readObject(object, read_settings);
 }
 
-BackupEntryFromSnapshot::BackupEntryFromSnapshot(
-    const String & remote_path_,
-    UInt64 size_,
-    const String & endpoint_uri_,
-    const String & namespace_str,
-    const DataSourceDescription & data_source_description_)
-    : remote_path(remote_path_)
-    , size(size_)
-    , endpoint_uri(endpoint_uri_)
-    , namespace_(namespace_str)
-    , data_source_description(data_source_description_)
+BackupEntryFromSnapshot::BackupEntryFromSnapshot(SnapshotFile file_, const std::optional<UInt128> & checksum_)
+    : file(std::move(file_))
+    , checksum(checksum_)
 {
 }
 
-UInt128 BackupEntryFromSnapshot::getChecksum(const ReadSettings &) const
+UInt128 BackupEntryFromSnapshot::getChecksum(const ReadSettings & read_settings) const
 {
-    throw Exception(ErrorCodes::NOT_IMPLEMENTED,
-        "BackupEntryFromSnapshot does not read the object it references; its checksum is not computed during BACKUP");
+    try
+    {
+        return BackupEntryWithChecksumCalculation::getChecksum(read_settings);
+    }
+    catch (...)
+    {
+        throwIfSnapshotFileChanged(file);
+        throw;
+    }
 }
 
-std::unique_ptr<SeekableReadBuffer> BackupEntryFromSnapshot::getReadBuffer(const ReadSettings &) const
+std::optional<UInt128> BackupEntryFromSnapshot::getPartialChecksum(UInt64 limit, const ReadSettings & read_settings) const
 {
-    throw Exception(ErrorCodes::NOT_IMPLEMENTED,
-        "BackupEntryFromSnapshot does not read the object it references; the object is copied on the destination side");
+    try
+    {
+        return BackupEntryWithChecksumCalculation::getPartialChecksum(limit, read_settings);
+    }
+    catch (...)
+    {
+        throwIfSnapshotFileChanged(file);
+        throw;
+    }
+}
+
+std::unique_ptr<SeekableReadBuffer> BackupEntryFromSnapshot::getReadBuffer(const ReadSettings & read_settings) const
+{
+    return readSnapshotFile(file, read_settings);
+}
+
+DataSourceDescription BackupEntryFromSnapshot::getDataSourceDescription() const
+{
+    return file.disk ? file.disk->getDataSourceDescription() : DataSourceDescription{};
 }
 
 }
+
+#endif

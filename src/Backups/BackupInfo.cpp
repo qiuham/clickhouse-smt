@@ -345,6 +345,8 @@ BackupInfo BackupInfo::fromAST(const IAST & ast)
 
 String BackupInfo::toStringForLogging() const
 {
+    if (!name_for_logging.empty())
+        return name_for_logging;
     return toAST()->formatForLogging();
 }
 
@@ -411,6 +413,7 @@ BackupInfo BackupInfo::withoutS3Credentials(ContextPtr context) const
     BackupInfo res = *this;
     /// The resolved snapshot contains the original overrides and cannot be kept after redacting them.
     res.frozen_named_collection.reset();
+    res.name_for_logging.clear();
 
     /// S3('url', 'access_key_id', 'secret_access_key') -> S3('url')
     if (res.id_arg.empty() && res.args.size() == 3)

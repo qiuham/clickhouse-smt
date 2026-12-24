@@ -71,11 +71,19 @@ enum class SnapshotMountPinState : UInt8
 SnapshotMountPinState computeSnapshotMountPinState(
     const String & snapshot_id, const String & mount_id, int64_t pin_czxid, const SnapshotMountTableState & state);
 
+enum class SnapshotPinKind : UInt8
+{
+    Mount,       /// The pin of a mounted table.
+    Backup,      /// The holder of a running BACKUP FROM SNAPSHOT (6d design 4.5). It is ephemeral, nobody else removes it.
+    Unknown,
+};
+
 /// A pin that was not removed.
 struct RemainingSnapshotMountPin
 {
+    SnapshotPinKind kind = SnapshotPinKind::Mount;
     String mount_id;                      /// The name of the node.
-    std::optional<SnapshotMountPin> pin;  /// nullopt: the node is not a well-formed pin.
+    std::optional<SnapshotMountPin> pin;  /// nullopt unless `kind` is Mount.
     /// It is expected to disappear or to change soon.
     bool transient = false;
     String description;                   /// For an error message.

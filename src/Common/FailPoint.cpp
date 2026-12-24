@@ -352,6 +352,8 @@ static struct InitFiu
     ONCE(smt_snapshot_mount_fail_between_batches) \
     ONCE(smt_snapshot_mount_drop_fail_after_pin) \
     PAUSEABLE(smt_snapshot_mount_pause_part_load) \
+    PAUSEABLE_ONCE(smt_snapshot_backup_pause_after_holder) \
+    PAUSEABLE_ONCE(smt_snapshot_backup_pause_before_copy) \
     REGULAR(transaction_force_unknown_state_after_commit) \
     ONCE(attach_to_group_failure) \
     ONCE(thread_group_switcher_post_attach_failure) \

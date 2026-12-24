@@ -17,6 +17,8 @@ struct BackupInfo
     ASTPtr function_arg;
     ASTs kv_args;
     NamedCollectionPtr frozen_named_collection;
+    /// If it's not empty, `toStringForLogging` returns it.
+    String name_for_logging;
 
     String toString() const;
     static BackupInfo fromString(const String & str);

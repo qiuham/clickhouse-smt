@@ -63,6 +63,7 @@ std::shared_ptr<StorageSharedMergeTree> getSnapshotMountSourceTable(const String
 std::optional<String> readSnapshotMountDisk(const DiskPtr & disk, SnapshotMountSourceInfo & info);
 
 /// The snapshot was taken from the disk described by `info`.
+bool isSnapshotMountDiskOfBackup(const SnapshotMountSourceInfo & info, const IBackup & backup);
 void checkSnapshotMountDiskOfBackup(const SnapshotMountSourceInfo & info, const IBackup & backup);
 
 /// Returns the provenance to persist when the restored table mounts the parts of a snapshot, nullptr when it is restored as usual.

@@ -103,6 +103,18 @@ private:
         const ClusterPtr & cluster,
         const BackupInfo & backup_info);
 
+#if CLICKHOUSE_CLOUD
+    /// Copies the lightweight snapshot at `snapshot_info` to an ordinary backup. `backup` is set as soon as the destination is opened.
+    void doBackupFromSnapshot(
+        BackupMutablePtr & backup,
+        const BackupInfo & snapshot_info,
+        const BackupOperationID & backup_id,
+        const BackupInfo & backup_info,
+        const BackupSettings & backup_settings,
+        std::shared_ptr<IBackupCoordination> backup_coordination,
+        const ContextPtr & context);
+#endif
+
     enum class ThreadPoolId : uint8_t;
 
     /// Builds file infos for specified backup entries.

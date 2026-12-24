@@ -18,6 +18,9 @@
 #include <Backups/getBackupDataFileName.h>
 #include <Core/UUID.h>
 #if CLICKHOUSE_CLOUD
+#include <Backups/BackupEntryFromSnapshot.h>
+#include <Backups/BackupFileInfo.h>
+#include <Backups/BackupFromSnapshot.h>
 #include <Backups/BackupsHelper.h>
 #include <Backups/SnapshotCreationGuard.h>
 #endif
@@ -39,6 +42,7 @@
 #include <Common/scope_guard_safe.h>
 #include <Common/ThreadPool.h>
 #include <Common/thread_local_rng.h>
+#include <Common/typeid_cast.h>
 #include <Common/formatReadable.h>
 #include <Common/ThrottlerArray.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
@@ -82,6 +86,10 @@ namespace FailPoints
 {
     extern const char backup_pause_on_start[];
     extern const char restore_pause_on_start[];
+#if CLICKHOUSE_CLOUD
+    extern const char smt_snapshot_backup_pause_after_holder[];
+    extern const char smt_snapshot_backup_pause_before_copy[];
+#endif
 }
 
 namespace ErrorCodes
@@ -415,6 +423,9 @@ struct BackupsWorker::BackupStarter
     ContextMutablePtr backup_context;
     BackupSettings backup_settings;
     BackupInfo backup_info;
+#if CLICKHOUSE_CLOUD
+    BackupInfo snapshot_info; /// Only for BACKUP FROM SNAPSHOT.
+#endif
     String backup_id;
     String backup_name_for_logging;
     bool on_cluster;
@@ -434,9 +445,16 @@ struct BackupsWorker::BackupStarter
         backup_settings = BackupSettings::fromBackupQuery(*backup_query);
         backup_context->makeQueryContext();
 
-        /// `BACKUP FROM SNAPSHOT` (milestone 6d) is not implemented; the rejection stays until that milestone.
         if (backup_query->base_snapshot_name)
+        {
+#if CLICKHOUSE_CLOUD
+            /// BACKUP ON *.*: the query names no tables, and the names in the metadata of the snapshot can be forged (6d design 4.2).
+            query_context->checkAccess(AccessType::BACKUP);
+            checkBackupFromSnapshotQuery(*backup_query, backup_settings);
+#else
             throw Exception(ErrorCodes::NOT_IMPLEMENTED, "BACKUP FROM SNAPSHOT is not supported in this build");
+#endif
+        }
 
         /// `BACKUP ... ASYNC` works after the request has ended.
         backup_context->resetClientRequestCallbacks();
@@ -453,6 +471,13 @@ struct BackupsWorker::BackupStarter
             throw Exception(
                 ErrorCodes::WRONG_BACKUP_SETTINGS,
                 "Setting `resumable_backup_from_snapshot` is only supported in ClickHouse Cloud");
+#if CLICKHOUSE_CLOUD
+        if (backup_query->base_snapshot_name)
+        {
+            snapshot_info = prepareLocatorForBackupFromSnapshot(BackupInfo::fromAST(*backup_query->base_snapshot_name), backup_context);
+            backup_info = prepareLocatorForBackupFromSnapshot(backup_info, backup_context);
+        }
+#endif
         backup_name_for_logging = backup_info.toStringForLogging();
         is_internal_backup = backup_settings.internal;
 
@@ -578,10 +603,20 @@ struct BackupsWorker::BackupStarter
         backup_coordination->startup();
 
         chassert(!backup);
-        backup = backups_worker.openBackupForWriting(backup_info, backup_settings, backup_coordination, backup_context);
+#if CLICKHOUSE_CLOUD
+        if (backup_query->base_snapshot_name)
+        {
+            backups_worker.doBackupFromSnapshot(backup, snapshot_info, backup_id, backup_info, backup_settings,
+                                                backup_coordination, backup_context);
+        }
+        else
+#endif
+        {
+            backup = backups_worker.openBackupForWriting(backup_info, backup_settings, backup_coordination, backup_context);
 
-        backups_worker.doBackup(backup, backup_query, backup_id, backup_settings, backup_coordination, backup_context,
-                                on_cluster, cluster, backup_info);
+            backups_worker.doBackup(backup, backup_query, backup_id, backup_settings, backup_coordination, backup_context,
+                                    on_cluster, cluster, backup_info);
+        }
 
         if (!is_internal_backup)
             backup_coordination->waitOtherHostsFinish(/* throw_if_error = */ true);
@@ -924,6 +959,56 @@ void BackupsWorker::doBackup(
 }
 
 
+#if CLICKHOUSE_CLOUD
+void BackupsWorker::doBackupFromSnapshot(
+    BackupMutablePtr & backup,
+    const BackupInfo & snapshot_info,
+    const OperationID & backup_id,
+    const BackupInfo & backup_info,
+    const BackupSettings & backup_settings,
+    std::shared_ptr<IBackupCoordination> backup_coordination,
+    const ContextPtr & context)
+{
+    const auto read_settings = getReadSettingsForBackup(context, backup_settings);
+    const auto process_list_element = context->getProcessListElement();
+
+    BackupFactory::CreateParams snapshot_open_params;
+    snapshot_open_params.open_mode = IBackup::OpenMode::READ;
+    snapshot_open_params.context = context;
+    snapshot_open_params.backup_info = snapshot_info;
+    /// The objects are read from the disk they are on, not with a remote snapshot reader.
+    snapshot_open_params.snapshot_from_current_service = true;
+    snapshot_open_params.read_settings = read_settings;
+    snapshot_open_params.write_settings = getWriteSettingsForBackup(context);
+    const BackupPtr snapshot = BackupFactory::instance().createBackup(snapshot_open_params);
+    checkBackupIsSnapshot(*snapshot);
+
+    /// Until the end of this function: the snapshot can be unlocked as soon as the status of the backup is final.
+    const SnapshotBackupHolderNode holder(context, snapshot->getBackupId(), {backup_id, getSnapshotBackupDestination(backup_info, context)});
+    FailPointInjection::pauseFailPoint(FailPoints::smt_snapshot_backup_pause_after_holder);
+
+    /// Everything about the source is checked before the destination is touched.
+    auto & thread_pool = getThreadPool(ThreadPoolId::BACKUP);
+    auto backup_entries = makeBackupEntriesFromSnapshot(snapshot, backup_settings, read_settings, context, thread_pool, process_list_element);
+    backup_coordination->setStage(Stage::BUILDING_FILE_INFOS, "", /* sync = */ true);
+    backup_coordination->addFileInfos(::DB::buildFileInfosForBackupEntries(
+        backup_entries, /* base_backup = */ nullptr, read_settings, thread_pool, process_list_element));
+
+    backup = openBackupForWriting(backup_info, backup_settings, backup_coordination, context);
+    setEngineSettings(backup_id, backup->getEngineSettings());
+
+    FailPointInjection::pauseFailPoint(FailPoints::smt_snapshot_backup_pause_before_copy);
+    writeBackupEntries(backup, std::move(backup_entries), backup_id, backup_coordination, /* is_internal_backup = */ false,
+                       ThreadPoolId::BACKUP, process_list_element);
+    backup_coordination->setStage(Stage::COMPLETED, "", /* sync = */ false);
+
+    backup->finalizeWriting();
+    setNumFilesAndSize(backup_id, backup->getNumFiles(), backup->getTotalSize(), backup->getNumEntries(),
+                       backup->getUncompressedSize(), backup->getCompressedSize(), 0, 0);
+}
+#endif
+
+
 void BackupsWorker::buildFileInfosForBackupEntries(const BackupPtr & backup, const BackupEntries & backup_entries, const ReadSettings & read_settings, std::shared_ptr<IBackupCoordination> backup_coordination, ThreadPoolId thread_pool_id, QueryStatusPtr process_list_element)
 {
     backup_coordination->setStage(Stage::BUILDING_FILE_INFOS, "", /* sync = */ true);
@@ -1000,7 +1085,22 @@ void BackupsWorker::writeBackupEntries(
                 if (process_list_element)
                     process_list_element->checkTimeLimit();
 
+#if CLICKHOUSE_CLOUD
+                /// `writeFile` takes the entry away.
+                const auto snapshot_entry = typeid_cast<std::shared_ptr<const BackupEntryFromSnapshot>>(entry);
+                try
+                {
+                    backup->writeFile(file_info, std::move(entry));
+                }
+                catch (...)
+                {
+                    if (snapshot_entry)
+                        throwIfSnapshotFileChanged(snapshot_entry->getSnapshotFile());
+                    throw;
+                }
+#else
                 backup->writeFile(file_info, std::move(entry));
+#endif
 
                 maybeSleepForTesting();
 
