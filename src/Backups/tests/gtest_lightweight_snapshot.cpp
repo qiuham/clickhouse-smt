@@ -5,8 +5,14 @@
 #include <gtest/gtest.h>
 
 #include <Backups/BackupEntryFromSnapshot.h>
+#include <Backups/DDLAdjustingForBackupVisitor.h>
 #include <Backups/SnapshotCommon.h>
 #include <Backups/SnapshotMountCleanup.h>
+#include <Parsers/ASTCreateQuery.h>
+#include <Parsers/ParserCreateQuery.h>
+#include <Parsers/parseQuery.h>
+#include <Storages/MergeTree/extractZooKeeperPathFromReplicatedTableDef.h>
+#include <Storages/SharedMergeTree/SnapshotMountReplay.h>
 
 using namespace DB;
 
@@ -559,6 +565,74 @@ TEST(LightweightSnapshot, MountEngineDecision)
     EXPECT_EQ(decide("ReplicatedMergeTree", "", true), Decision::ReplicatedAsShared);
     EXPECT_EQ(decide("", "ReplicatedMergeTree", false), Decision::NotShared);
     EXPECT_EQ(decide("", "ReplicatedMergeTree", true), Decision::ReplicatedAsShared);
+}
+
+TEST(LightweightSnapshot, MountExpandedKeeperPathTemplate)
+{
+    const String def = "/clickhouse/tables/{uuid}/{shard}";
+    EXPECT_TRUE(isExpandedKeeperPathTemplate("/clickhouse/tables/{uuid}/default", def));
+    EXPECT_TRUE(isExpandedKeeperPathTemplate(def, def));
+    /// The UUID of another table, no value of a macro, another path.
+    EXPECT_FALSE(isExpandedKeeperPathTemplate("/clickhouse/tables/6c26c26c-0000-4000-8000-000000000001/default", def));
+    EXPECT_FALSE(isExpandedKeeperPathTemplate("/clickhouse/tables/{uuid}/", def));
+    EXPECT_FALSE(isExpandedKeeperPathTemplate("/my/{uuid}/default", def));
+    EXPECT_FALSE(isExpandedKeeperPathTemplate("/x/clickhouse/tables/{uuid}/default", def));
+    /// The value of a macro may contain '/'.
+    EXPECT_TRUE(isExpandedKeeperPathTemplate("/clickhouse/tables/{uuid}/dc1/01", def));
+    /// Everything except the macros is taken literally.
+    EXPECT_TRUE(isExpandedKeeperPathTemplate("/a.b/s1-{uuid}/x", "/a.b/{shard}-{uuid}/x"));
+    EXPECT_FALSE(isExpandedKeeperPathTemplate("/aXb/s1-{uuid}/x", "/a.b/{shard}-{uuid}/x"));
+    EXPECT_TRUE(isExpandedKeeperPathTemplate("/fixed", "/fixed"));
+}
+
+TEST(LightweightSnapshot, MountCommonKeeperPathInTableDef)
+{
+    auto check = [](const String & engine)
+    {
+        ParserCreateQuery parser;
+        const auto ast = parseQuery(parser, "CREATE TABLE d.t (k UInt64, v UInt64) ENGINE = " + engine + " ORDER BY k",
+            /*max_query_size=*/ 0, /*max_parser_depth=*/ 1000, /*max_parser_backtracks=*/ 1000000);
+        return hasCommonZooKeeperPathInSharedTableDef(ast->as<const ASTCreateQuery &>());
+    };
+    EXPECT_TRUE(check("SharedMergeTree('/clickhouse/tables/{uuid}/default', '{replica}')"));
+    EXPECT_TRUE(check("SharedReplacingMergeTree('/clickhouse/tables/{uuid}/default', '{replica}', v)"));
+    /// A default path without {uuid} is possible too.
+    EXPECT_TRUE(check("SharedMergeTree('/my/default/t', '{replica}')"));
+    EXPECT_FALSE(check("SharedMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}')"));
+    EXPECT_FALSE(check("SharedMergeTree('/{layer}/{uuid}/x', '{replica}')"));
+    EXPECT_FALSE(check("SharedMergeTree"));
+    EXPECT_FALSE(check("SharedReplacingMergeTree(v)"));
+    EXPECT_FALSE(check("SharedMergeTree(concat('/x/', '{uuid}'), '{replica}')"));
+    EXPECT_FALSE(check("ReplicatedMergeTree('/clickhouse/tables/{uuid}/default', '{replica}')"));
+    EXPECT_FALSE(check("MergeTree"));
+}
+
+TEST(LightweightSnapshot, MountReplayConstructionState)
+{
+    using State = ReplayConstructionState;
+    const String own = "table-uuid|server-uuid";
+    EXPECT_EQ(computeReplayConstructionState(true, own, own), State::BrokenWithOwnReplica);
+    EXPECT_EQ(computeReplayConstructionState(false, own, own), State::MalformedWithOwnReplica);
+    /// No replica, or one of another table or of another server: it is not ours, so DROP must not touch it.
+    for (const std::optional<String> & creator_info :
+        {std::optional<String>{}, std::optional<String>{""}, std::optional<String>{"other|server-uuid"}, std::optional<String>{"table-uuid|other"}})
+    {
+        EXPECT_EQ(computeReplayConstructionState(true, creator_info, own), State::BrokenWithoutReplica);
+        EXPECT_EQ(computeReplayConstructionState(false, creator_info, own), State::MalformedWithoutReplica);
+    }
+}
+
+TEST(LightweightSnapshot, MountUnavailableIsReportedAsAnyException)
+{
+    try
+    {
+        throw SnapshotMountUnavailable(42, "Pin {} is gone", "x");
+    }
+    catch (const Exception & e)
+    {
+        EXPECT_EQ(e.code(), 42);
+        EXPECT_EQ(e.message(), "Pin x is gone");
+    }
 }
 
 TEST(LightweightSnapshot, MountRequestEstimate)

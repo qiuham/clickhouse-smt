@@ -6,6 +6,9 @@
 #include <Parsers/ASTFunction.h>
 #include <Parsers/ASTLiteral.h>
 #include <Storages/StorageReplicatedMergeTree.h>
+#include <Common/re2.h>
+
+#include <boost/algorithm/string/replace.hpp>
 
 
 namespace DB
@@ -90,6 +93,55 @@ namespace
     }
 }
 
+
+#if CLICKHOUSE_CLOUD
+bool isExpandedKeeperPathTemplate(const String & path, const String & path_template)
+{
+    static constexpr std::string_view uuid_macro = "{uuid}";
+    String pattern;
+    size_t pos = 0;
+    while (pos < path_template.size())
+    {
+        const size_t begin = path_template.find('{', pos);
+        const size_t end = begin == String::npos ? String::npos : path_template.find('}', begin);
+        if (end == String::npos)
+        {
+            pattern += re2::RE2::QuoteMeta(std::string_view(path_template).substr(pos));
+            break;
+        }
+        pattern += re2::RE2::QuoteMeta(std::string_view(path_template).substr(pos, begin - pos));
+        const auto macro = std::string_view(path_template).substr(begin, end + 1 - begin);
+        /// The value of a macro may contain '/'.
+        pattern += macro == uuid_macro ? re2::RE2::QuoteMeta(macro) : ".+";
+        pos = end + 1;
+    }
+    return re2::RE2::FullMatch(path, pattern);
+}
+
+void restoreDefaultKeeperPathOfMountedTable(const ASTPtr & create_query, const ContextPtr & global_context)
+{
+    auto & create = create_query->as<ASTCreateQuery &>();
+    if (!create.storage || !create.storage->engine || !create.storage->engine->arguments)
+        return;
+    auto & engine_args = create.storage->engine->arguments->children;
+    if (engine_args.size() < 2)
+        return;
+    auto * path_ast = engine_args[0]->as<ASTLiteral>();
+    auto * replica_name_ast = engine_args[1]->as<ASTLiteral>();
+    if (!path_ast || path_ast->value.getType() != Field::Types::String
+        || !replica_name_ast || replica_name_ast->value.getType() != Field::Types::String)
+        return;
+
+    const auto & server_settings = global_context->getServerSettings();
+    const String default_path = server_settings[ServerSetting::default_replica_path].value;
+    String path = path_ast->value.safeGet<String>();
+    if (create.uuid != UUIDHelpers::Nil)
+        boost::replace_all(path, toString(create.uuid), "{uuid}");
+    if (replica_name_ast->value.safeGet<String>() == server_settings[ServerSetting::default_replica_name].value
+        && isExpandedKeeperPathTemplate(path, default_path))
+        path_ast->value = default_path;   /// Not erased: the definition of an ordinary SharedMergeTree table has the default arguments too.
+}
+#endif
 
 bool DDLAdjustingForBackupVisitor::needChildVisit(const ASTPtr &, const ASTPtr &)
 {

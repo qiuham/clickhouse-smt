@@ -16,10 +16,12 @@
 #include <Interpreters/DDLWorker.h>
 #include <Interpreters/DatabaseCatalog.h>
 #include <Parsers/ASTBackupQuery.h>
+#include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTQueryWithOnCluster.h>
 #include <Parsers/ASTQueryWithTableAndOutput.h>
 #include <Parsers/ParserQuery.h>
 #include <Parsers/parseQuery.h>
+#include <Storages/MergeTree/extractZooKeeperPathFromReplicatedTableDef.h>
 #include <base/sort.h>
 #include <Poco/Net/NetException.h>
 #include <Common/DNSResolver.h>
@@ -118,6 +120,13 @@ void DDLLogEntry::setSettingsIfRequired(ContextPtr context)
     parent_table_uuid = context->getParentTable();
     if (parent_table_uuid.has_value())
         version = std::max(version, PARENT_TABLE_UUID_VERSION);
+
+#if CLICKHOUSE_CLOUD
+    /// The other replicas need the settings and the backup/restore flag to keep the path in Keeper of a table that mounts a snapshot,
+    /// see DDLTaskBase::makeQueryContext.
+    if (context->getSnapshotMountProvenanceToPersist())
+        version = std::max(version, BACKUP_RESTORE_FLAG_IN_ZK_VERSION);
+#endif
 
     /// NORMALIZE_CREATE_ON_INITIATOR_VERSION does not affect entry format in ZooKeeper
     if (version == NORMALIZE_CREATE_ON_INITIATOR_VERSION)
@@ -378,6 +387,18 @@ ContextMutablePtr DDLTaskBase::makeQueryContext(ContextPtr from_context, const Z
             if (const auto * value = entry.settings->tryGet("s3_allow_server_credentials_in_user_queries"))
                 query_context->setSetting("s3_allow_server_credentials_in_user_queries", *value);
         }
+
+#if CLICKHOUSE_CLOUD
+        /// RESTORE gives a table that mounts a snapshot the same explicit path in Keeper on all the replicas. If a constraint of this host
+        /// turned the 3 of `RestorerFromBackup` into 2, the path would be silently replaced by the default one, with the macros of this
+        /// host, and an ordinary empty table might be created there. Every other table, also of a RESTORE, keeps the strict clamp.
+        const auto * create = query ? query->as<ASTCreateQuery>() : nullptr;
+        if (entry.is_backup_restore && create && hasCommonZooKeeperPathInSharedTableDef(*create))
+        {
+            if (const auto * value = entry.settings->tryGet("database_replicated_allow_replicated_engine_arguments"))
+                query_context->setSetting("database_replicated_allow_replicated_engine_arguments", *value);
+        }
+#endif
     }
 
     return query_context;
@@ -722,6 +743,9 @@ ContextMutablePtr DatabaseReplicatedTask::makeQueryContext(ContextPtr from_conte
 
     if (is_initial_query)
     {
+#if CLICKHOUSE_CLOUD
+        query_context->setSnapshotMountProvenanceToPersist(snapshot_mount_provenance);
+#endif
         txn->addOp(zkutil::makeRemoveRequest(entry_path + "/try", -1));
         txn->addOp(zkutil::makeCreateRequest(entry_path + "/committed", host_id_str, zkutil::CreateMode::Persistent));
         txn->addOp(zkutil::makeSetRequest(database->zookeeper_path + "/max_log_ptr", toString(getLogEntryNumber(entry_name)), -1));

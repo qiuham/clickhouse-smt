@@ -1,6 +1,7 @@
 #include <Storages/StorageSharedMergeTree.h>
 
 #include <Storages/SharedMergeTree/KeeperMultiRead.h>
+#include <Storages/SharedMergeTree/SnapshotMountReplay.h>
 #include <Backups/BackupsHelper.h>
 #include <Backups/IBackup.h>
 #include <Backups/IRestoreCoordination.h>
@@ -9,6 +10,7 @@
 #include <Backups/SnapshotMountCleanup.h>
 #include <Backups/SnapshotMountCreation.h>
 #include <Core/Settings.h>
+#include <Core/ServerUUID.h>
 #include <Core/UUID.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
 #include <IO/WriteHelpers.h>
@@ -145,9 +147,45 @@ void StorageSharedMergeTree::setSnapshotMountSource(const String & data)
     }
     auto source = tryParseSnapshotMountSourceInfo(data);
     if (!source)
-        throw Exception(ErrorCodes::CORRUPTED_DATA, "Node {}/{} is malformed", zookeeper_path, SNAPSHOT_MOUNT_TABLE_NODE);
+        throw SnapshotMountUnavailable(ErrorCodes::CORRUPTED_DATA, "Node {}/{} is malformed", zookeeper_path, SNAPSHOT_MOUNT_TABLE_NODE);
     snapshot_mount_source = std::make_shared<const SnapshotMountSourceInfo>(std::move(*source));
     is_snapshot_mount = true;
+}
+
+ReplayConstructionState StorageSharedMergeTree::degradeReplayedSnapshotMount(const SnapshotMountUnavailable & reason)
+{
+    /// This attempt did not register the replica, but an earlier one may have: the server stopped before the DDL entry was finished. Its
+    /// node must stay known then, otherwise DROP would leave it, and no other replica could ever be the last one. An error of Keeper is
+    /// thrown: the entry is tried again.
+    std::optional<String> creator_info;
+    if (String data; getZooKeeper()->tryGet(fs::path(replica_path) / "creator_info", data))
+        creator_info = std::move(data);
+    const auto state = computeReplayConstructionState(
+        isSnapshotMount(), creator_info, toString(getStorageID().uuid) + "|" + toString(ServerUUID::get()));
+
+    snapshot_mount_broken = true;
+    std::string_view how_to_drop;
+    switch (state)
+    {
+        case ReplayConstructionState::None:
+            UNREACHABLE();
+        case ReplayConstructionState::BrokenWithOwnReplica:
+            how_to_drop = "DROP removes this replica from Keeper";
+            break;
+        case ReplayConstructionState::MalformedWithOwnReplica:
+            how_to_drop = "DROP cannot finish until the node `snapshot_mount` is restored or this replica is removed from Keeper by hand";
+            break;
+        case ReplayConstructionState::BrokenWithoutReplica:
+        case ReplayConstructionState::MalformedWithoutReplica:
+            has_metadata_in_zookeeper = false;
+            how_to_drop = "DROP removes only the local table, nothing in Keeper";
+            break;
+    }
+    LOG_ERROR(log, "The table is created without access to its parts, because the snapshot cannot be mounted on this server: {}. {}. "
+        "Table in Keeper: {}, replica: {}. If the nodes of the table are still there after it was dropped on all replicas, and no server "
+        "uses or creates it, remove them: clickhouse keeper-client -q \"rmr '{}'\". Never remove a pin or a holder of a snapshot by hand",
+        reason.message(), how_to_drop, zookeeper_path, replica_path, zookeeper_path);
+    return state;
 }
 
 std::optional<String> StorageSharedMergeTree::findSnapshotMountProblem(const zkutil::ZooKeeperPtr & zookeeper) const

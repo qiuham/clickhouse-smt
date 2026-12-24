@@ -404,6 +404,14 @@ ClusterPtr DatabaseReplicated::tryGetAllGroupsCluster() const
     return cluster_all_groups;
 }
 
+#if CLICKHOUSE_CLOUD
+size_t DatabaseReplicated::getNumberOfShardsInAllGroups() const
+{
+    auto component_guard = Coordination::setCurrentComponent("DatabaseReplicated::getNumberOfShardsInAllGroups");
+    return getClusterImpl(/*all_groups=*/ true)->getShardsInfo().size();
+}
+#endif
+
 void DatabaseReplicated::setCluster(ClusterPtr && new_cluster, bool all_groups)
 {
     std::lock_guard lock{mutex};
@@ -1270,6 +1278,12 @@ void DatabaseReplicated::checkTableEngine(const ASTCreateQuery & query, ASTStora
         (startsWith(storage.engine->name, "Replicated") || startsWith(storage.engine->name, "Shared"));
     if (!replicated_table || !storage.engine->arguments)
         return;
+
+#if CLICKHOUSE_CLOUD
+    /// A table that mounts a snapshot: RestorerFromBackup has expanded {shard} on purpose, all the replicas must use the same path.
+    if (query_context->getSnapshotMountProvenanceToPersist())
+        return;
+#endif
 
     ASTs & args_ref = storage.engine->arguments->children;
     ASTs args = args_ref;

@@ -511,6 +511,9 @@ String DatabaseReplicatedDDLWorker::tryEnqueueAndExecuteEntry(DDLLogEntry & entr
     chassert(!task->entry.query.empty());
     chassert(!zookeeper->exists(task->getFinishedNodePath()));
     task->is_initial_query = true;
+#if CLICKHOUSE_CLOUD
+    task->snapshot_mount_provenance = query_context->getSnapshotMountProvenanceToPersist();
+#endif
 
     UInt64 timeout = query_context->getSettingsRef()[Setting::database_replicated_initial_query_timeout_sec];
     StopToken cancellation = query_context->getDDLQueryCancellation();

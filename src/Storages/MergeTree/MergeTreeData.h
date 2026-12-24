@@ -1228,8 +1228,8 @@ public:
     MergeTreeData & checkStructureAndGetMergeTreeData(const StoragePtr & source_table, const StorageMetadataPtr & src_snapshot, const StorageMetadataPtr & my_snapshot) const;
     MergeTreeData & checkStructureAndGetMergeTreeData(IStorage & source_table, const StorageMetadataPtr & src_snapshot, const StorageMetadataPtr & my_snapshot) const;
 
-    /// Throws if the parts of this table cannot be attached or moved to another table (called by the check above).
-    virtual void assertCanBeSourceOfPartitionCommands() const { }
+    /// Throws if the parts of this table cannot be attached or moved to the table `target` (called by the check above).
+    virtual void assertCanBeSourceOfPartitionCommands(const MergeTreeData & /*target*/) const { }
 
     /// Level for a part adopted from `source_data` (ATTACH/REPLACE PARTITION FROM, CLONE AS,
     /// MOVE PARTITION TO TABLE). Preserve the source level only when this table merges parts

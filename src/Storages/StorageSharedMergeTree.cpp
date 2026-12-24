@@ -4,6 +4,7 @@
 #include <Storages/SharedMergeTree/PartsKillerThread.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsRemover.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
+#include <Storages/SharedMergeTree/SnapshotMountReplay.h>
 #include <Storages/MergeTree/MergeTreeDataPartBuilder.h>
 #include <Storages/MergeTree/MergeTreeDataSelectExecutor.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
@@ -425,7 +426,8 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     const String & date_column_name,
     const MergingParams & merging_params_,
     std::unique_ptr<MergeTreeSettings> settings_,
-    const SnapshotMountProvenancePtr & snapshot_mount_provenance)
+    const SnapshotMountProvenancePtr & snapshot_mount_provenance,
+    bool is_ddl_replay)
     : MergeTreeData(
         table_id_,
         metadata_,
@@ -505,10 +507,22 @@ StorageSharedMergeTree::StorageSharedMergeTree(
         if (!zookeeper)
             throw Exception(ErrorCodes::NO_ZOOKEEPER, "Can't create SharedMergeTree table without Keeper");
         auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), false);
-        const String path_on_disk = snapshot_mount_provenance
-            ? createSnapshotMountTable(metadata_snapshot, *snapshot_mount_provenance)
-            : createTableAndReplicaIfNotExist(metadata_snapshot);
-        initializeSharedDirectory(path_on_disk, /*table_is_visible=*/ false);
+        auto replay_state = ReplayConstructionState::None;
+        String path_on_disk;
+        try
+        {
+            path_on_disk = snapshot_mount_provenance
+                ? createSnapshotMountTable(metadata_snapshot, *snapshot_mount_provenance)
+                : createTableAndReplicaIfNotExist(metadata_snapshot);
+        }
+        catch (const SnapshotMountUnavailable & e)
+        {
+            if (!is_ddl_replay)
+                throw;
+            replay_state = degradeReplayedSnapshotMount(e);
+        }
+        if (replay_state == ReplayConstructionState::None)
+            initializeSharedDirectory(path_on_disk, /*table_is_visible=*/ false);
     }
     else if (zookeeper)
     {
@@ -1137,7 +1151,7 @@ String StorageSharedMergeTree::createTableAndReplicaIfNotExist(const StorageMeta
     /// Another replica of a table that mounts a snapshot is one too, whatever query creates it.
     if (isSnapshotMount())
         if (const auto problem = findSnapshotMountProblem(zookeeper))
-            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Cannot create a replica of the table: {}", *problem);
+            throw SnapshotMountUnavailable(ErrorCodes::BAD_ARGUMENTS, "Cannot create a replica of the table: {}", *problem);
     setSharedPathOnDisk(path_on_disk);
     Int32 metadata_version = checkTableStructure(zookeeper, metadata_snapshot, /*strict=*/ true);
     setInMemoryMetadata(metadata_snapshot->withMetadataVersion(metadata_version));
@@ -1161,6 +1175,17 @@ StorageSharedMergeTree::DatabaseStartupState StorageSharedMergeTree::getDatabase
     return {.database = std::move(database), .status = std::nullopt};
 }
 
+bool StorageSharedMergeTree::isCreatorOfReplica(const zkutil::ZooKeeperPtr & zookeeper, const String & creator_info) const
+{
+    const String prefix = toString(getStorageID().uuid) + "|";
+    if (!creator_info.starts_with(prefix))
+        return false;
+    if (creator_info == prefix + toString(ServerUUID::get()))
+        return true;
+    /// An ordinary table may be moved to a new server.
+    return !isSnapshotMount() && !zookeeper->exists(fs::path(zookeeper_path) / SNAPSHOT_MOUNT_TABLE_NODE);
+}
+
 std::expected<String, SharedMergeTreeStartupResult> StorageSharedMergeTree::loadReplicaFromKeeper(
     const zkutil::ZooKeeperPtr & zookeeper, bool allow_structure_replace)
 {
@@ -1177,11 +1202,11 @@ std::expected<String, SharedMergeTreeStartupResult> StorageSharedMergeTree::load
         LOG_WARNING(log, "No metadata in ZooKeeper for {}: table will stay in readonly mode", replica_path);
         return std::unexpected(SharedMergeTreeStartupResult::Failed);
     }
-    /// The replica was created for this table (its UUID), not for another table at the same path.
-    if (!creator_info.starts_with(toString(getStorageID().uuid) + "|"))
+    /// The replica was created for this table, not for another table at the same path.
+    if (!isCreatorOfReplica(zookeeper, creator_info))
     {
         has_metadata_in_zookeeper = false;
-        LOG_WARNING(log, "Replica {} belongs to another table ({}): table will stay in readonly mode", replica_path, creator_info);
+        LOG_WARNING(log, "Replica {} belongs to another table or server ({}): table will stay in readonly mode", replica_path, creator_info);
         return std::unexpected(SharedMergeTreeStartupResult::Failed);
     }
     /// The instance of the replica this table works with; a new replica under the same name is another one.
@@ -1399,7 +1424,7 @@ void StorageSharedMergeTree::createReplica(const zkutil::ZooKeeperPtr & zookeepe
         }
 
         if (failed_idx == pin_check_idx)
-            throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+            throw SnapshotMountUnavailable(ErrorCodes::TABLE_IS_READ_ONLY,
                 "Pin {} of table {} was removed during CREATE", getSnapshotMountPinPath(), zookeeper_path);
 
         if ((code == Coordination::Error::ZBADVERSION && failed_idx == table_check_idx) || code == Coordination::Error::ZNONODE)
@@ -2225,11 +2250,14 @@ String StorageSharedMergeTree::getSchemaCacheNamespace() const
     return {};
 }
 
-void StorageSharedMergeTree::assertCanBeSourceOfPartitionCommands() const
+void StorageSharedMergeTree::assertCanBeSourceOfPartitionCommands(const MergeTreeData & target) const
 {
-    if (isSnapshotMount())
+    /// SharedMergeTree links the files on the shared disk (replacePartitionFrom); the other engines would work with local copies of the
+    /// parts, without the check of the pin.
+    /// NOLINT(storage-cast): a reference to the table that executes the command, not a proxy.
+    if (isSnapshotMount() && !dynamic_cast<const StorageSharedMergeTree *>(&target))
         throw Exception(ErrorCodes::TABLE_IS_PERMANENTLY_READ_ONLY,
-            "Table {} mounts the parts of a lightweight snapshot, they cannot be attached or moved to another table",
+            "Table {} mounts the parts of a lightweight snapshot, they can only be attached to a SharedMergeTree table on the same shared disk",
             getStorageID().getNameForLogs());
 }
 
@@ -2309,7 +2337,7 @@ void StorageSharedMergeTree::drop()
     {
         String creator_info;
         if (!zookeeper->tryGet(fs::path(replica_path) / "creator_info", creator_info)
-            || !creator_info.starts_with(toString(getStorageID().uuid) + "|"))
+            || !isCreatorOfReplica(zookeeper, creator_info))
         {
             LOG_INFO(log, "No replica of this table at {}, nothing to remove in Keeper", replica_path);
             return;

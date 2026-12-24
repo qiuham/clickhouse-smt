@@ -1687,6 +1687,9 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
     auto lock_source = source_table->lockForShare(query_context->getCurrentQueryId(), settings[Setting::lock_acquire_timeout]);
     assertSameSharedDisk(*this, *source);
     assertWritable(*this);
+    /// Before the partitions are listed: a table whose RESTORE was interrupted has only some of the parts.
+    if (source->isSnapshotMount())
+        source->assertSnapshotMountIsReadable(query_context);
     /// The source parts are read from the shared tree of the source: it must be initialized (an uninitialized source would
     /// resolve `fs::path("") / part.name` to the root of the shared disk and `allPartitions()` to NO_ZOOKEEPER).
     if (source->getSharedPathOnDisk().empty() || !source->arePartsLoadedOnce())
@@ -1728,7 +1731,8 @@ bool StorageSharedMergeTree::replacePartitionFromById(
     const size_t step = steps->prepare(what);
     auto metadata = getSharedDisk()->getMetadataStorage();
     const String shared_path = getSharedPathOnDisk();
-    const String source_shared_path = source.getSharedPathOnDisk();
+    /// The parts of a table that mounts a snapshot are in the directory of the source table of the snapshot.
+    const String source_shared_path = source.isSnapshotMount() ? source.getPartsRootOnDisk() : source.getSharedPathOnDisk();
     /// REPLACE PARTITION FROM the table itself: one history of ALTERs, the new parts keep the versions of the old ones.
     const bool same_table = &source == this;
     const fs::path source_partition_path = fs::path(source.zookeeper_path) / "parts" / partition_id;
@@ -1737,6 +1741,8 @@ bool StorageSharedMergeTree::replacePartitionFromById(
     for (size_t retry = 0; retry < MAX_RETRIES; ++retry)
     {
         check_interrupted();
+        if (source.isSnapshotMount())
+            source.assertSnapshotMountIsReadable(query_context);
         auto zookeeper = getZooKeeper();
         auto alter_version = readAlterPartitionVersion(*this, zookeeper);
         const auto structures = takeStructures(source, *this, query_context, check_interrupted, wait_left);
@@ -1785,6 +1791,13 @@ bool StorageSharedMergeTree::replacePartitionFromById(
         ops.emplace_back(checkStructureVersion(*this, structures.target));
         if (!same_table)
             ops.emplace_back(checkStructureVersion(source, structures.source));
+        /// In the same multi as the hard links: while the pin exists, the source table cannot remove the mounted parts.
+        std::optional<size_t> pin_check_op;
+        if (source.isSnapshotMount())
+        {
+            pin_check_op = ops.size();
+            ops.emplace_back(source.makeCheckSnapshotMountPinRequest());
+        }
         if (source_parts_root_version != -1)
             ops.emplace_back(zkutil::makeCheckRequest(fs::path(source.zookeeper_path) / "parts", source_parts_root_version));
         checkSourcePartition(ops, source_partition_path, *read_sources);
@@ -1858,6 +1871,10 @@ bool StorageSharedMergeTree::replacePartitionFromById(
             }, {});
             return true;
         }
+        if (pin_check_op && failed_op == pin_check_op)
+            throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+                "Cannot execute {}: pin {} of the source table {} was removed, its parts are not protected any more",
+                what, source.getSnapshotMountPinPath(), source.getStorageID().getNameForLogs());
         const bool source_partition_appeared = missing_partition_ops && failed_op
             && *failed_op >= missing_partition_ops->first && *failed_op < missing_partition_ops->second;
         /// ZNODEEXISTS is retried only for a lost create race of the disk (a refcount node; commitCommand leaves `failed_op`

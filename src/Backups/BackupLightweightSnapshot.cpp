@@ -27,9 +27,11 @@
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
 #include <Common/quoteString.h>
+#include <Common/typeid_cast.h>
 #include <Core/UUID.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
 #include <Core/Settings.h>
+#include <Databases/DatabaseReplicated.h>
 #include <Databases/IDatabase.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/getKeeperMetadataStorage.h>
 #include <Disks/IDisk.h>
@@ -541,11 +543,23 @@ void checkSnapshotMountSettings(const RestoreSettings & restore_settings)
             "The setting mount_readonly_parts_from_snapshot requires snapshot_from_current_service = 1");
     if (restore_settings.internal || !restore_settings.cluster_host_ids.empty())
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The setting mount_readonly_parts_from_snapshot is not supported with ON CLUSTER");
+    if (restore_settings.base_backup_info)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "The setting base_backup cannot be used with mount_readonly_parts_from_snapshot: a lightweight snapshot is never incremental");
 }
 
 SnapshotMountBackup readSnapshotMountBackup(
     const IBackup & backup, const String & data_path_in_backup, const ContextPtr & context, const String & table_name)
 {
+    /// An ordinary backup may have any id, including the id of a committed snapshot, so its format is checked first.
+    if (!backup.isLightweightSnapshot())
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "The backup (id '{}') is not a lightweight snapshot: its parts cannot be mounted", backup.getBackupId());
+    if (backup.hasBaseBackup())
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "The backup (id '{}') has a base backup: a lightweight snapshot is never incremental, its parts cannot be mounted",
+            backup.getBackupId());
+
     SnapshotMountBackup res;
 
     /// As MergeTreeData::restorePartsFromBackup.
@@ -584,8 +598,9 @@ std::shared_ptr<StorageSharedMergeTree> getSnapshotMountSourceTable(const String
     auto table = castStorage<StorageSharedMergeTree>(storage, DeferredTable::Load);
     if (!table)
         throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
-            "The source SharedMergeTree table (UUID '{}') is not attached on this server, its parts cannot be mounted. Attach it, or "
-            "restore the table without mount_readonly_parts_from_snapshot", source_table_uuid);
+            "The source SharedMergeTree table (UUID '{}') is not attached on this server, its parts cannot be mounted. Run the RESTORE on a "
+            "server where it is attached, after that an ordinary CREATE TABLE with the same UUID adds a replica of the mounted table here; "
+            "or restore the table without mount_readonly_parts_from_snapshot", source_table_uuid);
     return table;
 }
 
@@ -657,18 +672,27 @@ SnapshotMountProvenancePtr computeSnapshotMountProvenance(
                 "without mount_readonly_parts_from_snapshot, or without restore_replicated_merge_tree_to_shared_merge_tree", table_name);
         case SnapshotMountEngineDecision::ViewWithSharedInnerTable:
             throw Exception(ErrorCodes::NOT_IMPLEMENTED,
-                "Materialized view {} has an inner SharedMergeTree table, mount_readonly_parts_from_snapshot does not support that",
-                table_name);
+                "Materialized view {} has an inner SharedMergeTree table, mount_readonly_parts_from_snapshot does not support that: the inner "
+                "table would be read-only, and every INSERT into the table the view reads from would fail. Exclude the view with EXCEPT, or "
+                "restore it without mount_readonly_parts_from_snapshot", table_name);
         case SnapshotMountEngineDecision::Mount:
             break;
     }
 
-    /// The CREATE query of a Replicated database is executed by a DDL worker, with a context that knows nothing about the mount.
+    /// The initiator of a Replicated database creates the table in Keeper, the other replicas join it (DatabaseReplicatedTask).
     const auto database = DatabaseCatalog::instance().getDatabase(create_query.getDatabase());
-    if (database->getEngineName() != "Atomic")
+    if (const auto * replicated = typeid_cast<const DatabaseReplicated *>(database.get()))
+    {
+        /// The shards of a database have different data, but there is one mounted table.
+        if (const size_t num_shards = replicated->getNumberOfShardsInAllGroups(); num_shards > 1)
+            throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+                "Table {} cannot be restored with mount_readonly_parts_from_snapshot: its Replicated database has {} shards, only one is supported",
+                table_name, num_shards);
+    }
+    else if (database->getEngineName() != "Atomic")
         throw Exception(ErrorCodes::NOT_IMPLEMENTED,
-            "Table {} cannot be restored with mount_readonly_parts_from_snapshot: the engine of its database is {}, only Atomic is supported",
-            table_name, database->getEngineName());
+            "Table {} cannot be restored with mount_readonly_parts_from_snapshot: the engine of its database is {}, only Atomic and Replicated "
+            "are supported", table_name, database->getEngineName());
 
     auto from_backup = readSnapshotMountBackup(*backup, data_path_in_backup, context, table_name);
     const auto source_table = getSnapshotMountSourceTable(source_table_uuid, context);

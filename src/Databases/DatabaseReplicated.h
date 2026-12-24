@@ -132,6 +132,11 @@ public:
     /// Returns cluster consisting of database replicas
     ClusterPtr tryGetCluster() const;
     ClusterPtr tryGetAllGroupsCluster() const;
+#if CLICKHOUSE_CLOUD
+    /// The number of shards of the replicas of all replica groups, read from Keeper now. Unlike tryGetAllGroupsCluster it also works if
+    /// this replica belongs to no group. Throws if it cannot be found out.
+    size_t getNumberOfShardsInAllGroups() const;
+#endif
 
     void drop(ContextPtr /*context*/) override;
 

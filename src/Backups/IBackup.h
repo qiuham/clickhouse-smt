@@ -141,6 +141,13 @@ public:
     /// are located in, according to the metadata of the snapshot.
     /// Empty if the backup is not a lightweight snapshot.
     virtual String getOriginalEndpoint() const { return ""; }
+
+    /// Whether this backup is incremental, i.e. refers to a base backup. Never opens the base backup.
+    virtual bool hasBaseBackup() const { return false; }
+
+    /// Whether this backup is a lightweight snapshot. A snapshot all of whose files are inlined has no object keys,
+    /// so this must be used instead of looking for them.
+    virtual bool isLightweightSnapshot() const { return false; }
 #endif
     /// Returns the checksum of the entry's data.
     /// This function does the same as `read(file_name)->getChecksum()` but faster.

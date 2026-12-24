@@ -26,9 +26,11 @@
 #include <Interpreters/ProcessList.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTFunction.h>
+#include <Parsers/ASTLiteral.h>
 #include <Parsers/ParserCreateQuery.h>
 #include <Parsers/parseQuery.h>
 #include <Storages/IStorage.h>
+#include <Storages/MergeTree/extractZooKeeperPathFromReplicatedTableDef.h>
 #include <Storages/StorageFactory.h>
 #include <Common/ZooKeeper/ZooKeeperRetries.h>
 #include <Common/escapeForFileName.h>
@@ -75,6 +77,31 @@ namespace Stage = BackupCoordinationStage;
 
 namespace
 {
+#if CLICKHOUSE_CLOUD
+    /// The definition of a table without the path in Keeper and the replica name, if it is a SharedMergeTree table.
+    ASTPtr withoutKeeperPathOfSharedTable(const ASTPtr & table_def)
+    {
+        auto res = table_def->clone();
+        auto * create = res->as<ASTCreateQuery>();
+        if (!create || !create->storage || !create->storage->engine)
+            return res;
+        auto & engine = *create->storage->engine;
+        if (!engine.name.starts_with("Shared") || !engine.name.ends_with("MergeTree") || !engine.arguments)
+            return res;
+        auto & args = engine.arguments->children;
+        auto is_string = [](const ASTPtr & arg)
+        {
+            const auto * literal = arg->as<ASTLiteral>();
+            return literal && literal->value.getType() == Field::Types::String;
+        };
+        if (args.size() >= 2 && is_string(args[0]) && is_string(args[1]))
+            args.erase(args.begin(), args.begin() + 2);
+        if (args.empty())
+            engine.setNoEmptyArgs(true);
+        return res;
+    }
+#endif
+
     /// Whether a specified name corresponds one of the tables backuping ACL.
     bool isSystemAccessTableName(const QualifiedTableName & table_name)
     {
@@ -939,6 +966,9 @@ void RestorerFromBackup::createTable(const QualifiedTableName & table_name)
         create_query_context->setUnderRestore(true);
 #if CLICKHOUSE_CLOUD
         create_query_context->setSnapshotMountProvenanceToPersist(snapshot_mount_provenance);
+        /// The other replicas find the mounted table in Keeper by its path. With another path they would create an ordinary empty table.
+        if (snapshot_mount_provenance && database->getEngineName() == "Replicated")
+            setCommonZooKeeperPathInReplicatedTableDef(*create_table_query, create_query_context);
 #endif
 
         /// Execute CREATE TABLE query (we call IDatabase::createTableRestoredFromBackup() to allow the database to do some
@@ -999,6 +1029,15 @@ void RestorerFromBackup::checkTable(const QualifiedTableName & table_name)
             !context->getSettingsRef()[Setting::restore_replicated_merge_tree_to_shared_merge_tree])
         {
             ASTPtr existing_table_def = database->getCreateTableQuery(resolved_id.table_name, context);
+#if CLICKHOUSE_CLOUD
+            /// createTable() has changed the path, maybe on another server. What the table mounts is checked before the parts are mounted.
+            if (restore_settings.mount_readonly_parts_from_snapshot && restore_settings.shouldRestoreTableData()
+                && database->getEngineName() == "Replicated")
+            {
+                existing_table_def = withoutKeeperPathOfSharedTable(existing_table_def);
+                table_def_from_backup = withoutKeeperPathOfSharedTable(table_def_from_backup);
+            }
+#endif
             if (!BackupUtils::compareRestoredTableDef(*existing_table_def, *table_def_from_backup, context->getGlobalContext()))
             {
                 throw Exception(

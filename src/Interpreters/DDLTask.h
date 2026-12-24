@@ -1,5 +1,7 @@
 #pragma once
 
+#include "config.h"
+
 #include <Core/Types.h>
 #include <Interpreters/Cluster.h>
 #include <Common/OpenTelemetryTracingContext.h>
@@ -31,6 +33,10 @@ class ASTQueryWithOnCluster;
 using ZooKeeperPtr = std::shared_ptr<zkutil::ZooKeeper>;
 using ClusterPtr = std::shared_ptr<Cluster>;
 class DatabaseReplicated;
+
+#if CLICKHOUSE_CLOUD
+struct SnapshotMountProvenance;
+#endif
 
 class ZooKeeperMetadataTransaction;
 using ZooKeeperMetadataTransactionPtr = std::shared_ptr<ZooKeeperMetadataTransaction>;
@@ -187,6 +193,11 @@ struct DatabaseReplicatedTask : public DDLTaskBase
     void createSyncedNodeIfNeed(const ZooKeeperPtr & zookeeper) override;
 
     DatabaseReplicated * database;
+#if CLICKHOUSE_CLOUD
+    /// Of the RESTORE that enqueued this query. Only in the memory of the initiator, which creates the table in Keeper: the other
+    /// replicas find in Keeper that the table mounts the parts of a snapshot.
+    std::shared_ptr<const SnapshotMountProvenance> snapshot_mount_provenance;
+#endif
 };
 
 /// The main purpose of ZooKeeperMetadataTransaction is to execute all zookeeper operation related to query

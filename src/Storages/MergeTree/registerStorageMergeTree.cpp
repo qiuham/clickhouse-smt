@@ -47,6 +47,8 @@
 #include <Interpreters/evaluateConstantExpression.h>
 #include <Interpreters/DDLTask.h>
 
+#include <boost/algorithm/string/replace.hpp>
+
 
 namespace DB
 {
@@ -403,6 +405,47 @@ std::optional<String> extractZooKeeperPathFromReplicatedTableDef(const ASTCreate
         }
         throw;
     }
+}
+
+void setCommonZooKeeperPathInReplicatedTableDef(ASTCreateQuery & query, const ContextPtr & local_context)
+{
+    auto & engine = *query.storage->engine;
+    chassert(isReplicated(engine.name));
+    if (!engine.arguments)
+    {
+        engine.arguments = make_intrusive<ASTExpressionList>();
+        engine.children.push_back(engine.arguments);
+    }
+    auto & engine_args = engine.arguments->children;
+
+    /// As the DDL worker of the database will do it here: the macros of the server, then the shard of the database.
+    auto ddl_context = Context::createCopy(local_context);
+    ddl_context->setDDLOrOnClusterInternal(true);
+    const StorageID table_id{query.getDatabase(), query.getTable(), query.uuid};
+    const auto znode = extractZooKeeperPathAndReplicaNameFromEngineArgs(
+        query, table_id, engine.name, engine_args, LoadingStrictnessLevel::SECONDARY_CREATE, ddl_context, /*validate_substitutions=*/ false);
+
+    /// {uuid} stays a macro: DROP finds by it the parent node to remove, and a BACKUP of the table can be restored as another table.
+    String common_path = znode.full_path;
+    if (znode.full_path_for_metadata.contains("{uuid}"))
+        boost::replace_all(common_path, toString(query.uuid), "{uuid}");
+    engine_args[0]->as<ASTLiteral &>().value = common_path;
+    engine_args[1]->as<ASTLiteral &>().value = local_context->getServerSettings()[ServerSetting::default_replica_name].toString();
+}
+
+bool hasCommonZooKeeperPathInSharedTableDef(const ASTCreateQuery & query)
+{
+    if (!query.storage || !query.storage->engine || !query.storage->engine->arguments)
+        return false;
+    const auto & engine = *query.storage->engine;
+    const auto & engine_args = engine.arguments->children;
+    if (!engine.name.starts_with("Shared") || !engine.name.ends_with("MergeTree") || engine_args.size() < 2)
+        return false;
+    const auto * path = engine_args[0]->as<ASTLiteral>();
+    const auto * replica_name = engine_args[1]->as<ASTLiteral>();
+    if (!path || path->value.getType() != Field::Types::String || !replica_name || replica_name->value.getType() != Field::Types::String)
+        return false;
+    return !boost::replace_all_copy(path->value.safeGet<String>(), "{uuid}", "").contains('{');
 }
 
 static StoragePtr create(const StorageFactory::Arguments & args)
@@ -1231,7 +1274,8 @@ static StoragePtr create(const StorageFactory::Arguments & args)
             merging_params,
             std::move(storage_settings),
             /// Only a table that is created now (RESTORE creates it with SECONDARY_CREATE): an attached one finds its source in Keeper.
-            args.mode < LoadingStrictnessLevel::ATTACH ? args.getLocalContext()->getSnapshotMountProvenanceToPersist() : nullptr);
+            args.mode < LoadingStrictnessLevel::ATTACH ? args.getLocalContext()->getSnapshotMountProvenanceToPersist() : nullptr,
+            /*is_ddl_replay=*/ txn && !txn->isInitialQuery());
     }
 #endif
 

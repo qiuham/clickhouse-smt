@@ -646,6 +646,22 @@ void BackupImpl::writeBackupMetadata()
 
 
 #if CLICKHOUSE_CLOUD
+bool BackupImpl::hasBaseBackup() const
+{
+    std::lock_guard lock{mutex};
+    return base_backup_info.has_value() || base_backup_uuid.has_value();
+}
+
+bool BackupImpl::isLightweightSnapshot() const
+{
+    /// While writing, `version` is always the current one, whatever is being written.
+    if (open_mode == OpenMode::WRITE)
+        return params.is_lightweight_snapshot;
+
+    std::lock_guard lock{mutex};
+    return version == CURRENT_BACKUP_VERSION;
+}
+
 void BackupImpl::recalculateMetadataCounters()
 {
     num_files = 0;

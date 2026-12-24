@@ -61,6 +61,8 @@ class CommittedSteps;
 class DatabaseDDLOperations;
 class SnapshotMountHolders;
 struct SnapshotMountProvenance;
+class SnapshotMountUnavailable;
+enum class ReplayConstructionState : UInt8;
 using SnapshotMountProvenancePtr = std::shared_ptr<const SnapshotMountProvenance>;
 class IBackup;
 class IDatabase;
@@ -175,7 +177,9 @@ public:
         const String & date_column_name,
         const MergingParams & merging_params_,
         std::unique_ptr<MergeTreeSettings> settings_,
-        const SnapshotMountProvenancePtr & snapshot_mount_provenance = nullptr);
+        const SnapshotMountProvenancePtr & snapshot_mount_provenance = nullptr,
+        /// The CREATE was executed by another replica of the Replicated database before.
+        bool is_ddl_replay = false);
 
     ~StorageSharedMergeTree() override;
 
@@ -260,10 +264,10 @@ public:
     /// after `{table}/path_on_disk` was read, that is, before any part is loaded or written.
     bool isSnapshotMount() const { return is_snapshot_mount; }
     /// The directory with the parts, in the form of `relative_data_path`. For a table that mounts a snapshot it is the directory of the
-    /// source table: only for reading and for the caches. Everything the table writes or removes is in its own directory.
+    /// source table: only for reading, for the caches, and as the source of hard links (replacePartitionFrom). Everything the table writes or removes is in its own directory.
     String getPartsRootOnDisk() const;
     String getSchemaCacheNamespace() const override;
-    void assertCanBeSourceOfPartitionCommands() const override;
+    void assertCanBeSourceOfPartitionCommands(const MergeTreeData & target) const override;
     bool arePartsLoadedOnce() const { return parts_loaded_once; }
 
     /// Creates block_numbers/{p} and parts/{p} if they are not there.
@@ -749,6 +753,10 @@ private:
     TablePathState prepareTablePath(const zkutil::ZooKeeperPtr & zookeeper);
     void addCreateTableRequests(Coordination::Requests & ops, const StorageMetadataPtr & metadata_snapshot, const String & path_on_disk) const;
     void addCreateReplicaRequests(Coordination::Requests & ops, const StorageMetadataPtr & metadata_snapshot) const;
+    /// Whether the replica with this `creator_info` was created for this table (its UUID). For a table that mounts a snapshot also by this
+    /// server: a replica of another server must never be used or removed, it may be what keeps the mounted parts. `snapshot_mount` is
+    /// looked for in Keeper, because a table that was not activated does not know what it is. Keeper errors are thrown.
+    bool isCreatorOfReplica(const zkutil::ZooKeeperPtr & zookeeper, const String & creator_info) const;
     /// ATTACH and every activation: validates the replica and resolves its real local structure. The result carries
     /// `path_on_disk` on success, or distinguishes waiting for database startup from a real failure.
     std::expected<String, SharedMergeTreeStartupResult> loadReplicaFromKeeper(
@@ -785,6 +793,8 @@ private:
     void requireFreePathForSnapshotMount(const zkutil::ZooKeeperPtr & zookeeper, const std::function<void()> & check_cancelled);
     /// After a lost answer to the multi that creates the table.
     bool decideSnapshotMountCreated(SnapshotMountHolders & holders, const String & mount_id);
+    /// The snapshot cannot be mounted here, and the CREATE is a replay: the table is left readonly instead of an error.
+    ReplayConstructionState degradeReplayedSnapshotMount(const SnapshotMountUnavailable & reason);
     /// `snapshot_mount` was read for the first time or again: it never changes.
     void setSnapshotMountSource(const String & data);
     /// Why the parts of the table cannot be read: the pin is not there, or the disk is another one. Errors of Keeper are thrown.

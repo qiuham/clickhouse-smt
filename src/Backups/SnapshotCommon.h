@@ -369,6 +369,8 @@ inline String snapshotMountGuardPath(const String & mount_id)
 /// `@` is not allowed in a snapshot id, on purpose: the builds that do not know the holders leave a lock parent with an
 /// unknown child alone, so they never remove the part of a mounted table (6c design 7.3).
 inline constexpr std::string_view SNAPSHOT_MOUNT_HOLDER_PREFIX = "@mount-";
+/// A child of `committed/{snapshot_id}` that belongs to a BACKUP made from the snapshot. The other children are the pins of the mounts.
+inline constexpr std::string_view SNAPSHOT_BACKUP_HOLDER_PREFIX = "@backup-";
 
 inline String snapshotMountHolderName(const String & mount_id)
 {
@@ -585,7 +587,7 @@ struct SnapshotMountSourceInfo
     int64_t committed_czxid = 0;
     String backup_uuid;
     String source_table_uuid;
-    /// The directory of the source table, without a trailing slash. Only for reading.
+    /// The directory of the source table, without a trailing slash. Only for reading and as the source of hard links.
     String source_path_on_disk;
 
     /// The disk. The paths and the endpoint are stored without a trailing slash; the endpoint may be empty.

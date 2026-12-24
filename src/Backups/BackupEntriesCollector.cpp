@@ -31,6 +31,9 @@
 
 #if CLICKHOUSE_CLOUD
 #include <Interpreters/SharedDatabaseCatalog.h>
+#include <Parsers/ASTFunction.h>
+#include <Storages/StorageProxy.h>
+#include <Storages/StorageSharedMergeTree.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -843,6 +846,15 @@ void BackupEntriesCollector::makeBackupEntriesForTablesDefs()
 
         ASTPtr new_create_query = table_info.create_table_query;
         table_info.replicated_table_zk_path = extractZooKeeperPathFromReplicatedTableDef(new_create_query->as<const ASTCreateQuery &>(), context);
+#if CLICKHOUSE_CLOUD
+        if (const auto * storage_def = new_create_query->as<const ASTCreateQuery &>().storage;
+            table_info.storage && storage_def && storage_def->engine && storage_def->engine->name.starts_with("Shared"))
+        {
+            const auto shared_table = castStorage<StorageSharedMergeTree>(table_info.storage, DeferredTable::Load);
+            if (shared_table && shared_table->isSnapshotMount())
+                restoreDefaultKeeperPathOfMountedTable(new_create_query, context->getGlobalContext());
+        }
+#endif
         adjustCreateQueryForBackup(new_create_query, context->getGlobalContext());
         renameDatabaseAndTableNameInCreateQuery(new_create_query, renaming_map, context->getGlobalContext());
 
