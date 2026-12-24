@@ -3,10 +3,13 @@
 #include <base/types.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace DB
@@ -15,21 +18,27 @@ namespace DB
 class StorageSharedMergeTree;
 
 /// The Keeper layout of the lightweight-snapshot lock tree (design 3.1).
-/// `/clickhouse/snapshot/` holds three service children and one `{table_uuid}` child per locked table:
-///   in_progress/{snapshot_id}          ephemeral, empty data, written before any part lock
+/// `/clickhouse/snapshot/` holds four service children and one `{table_uuid}` child per locked table:
+///   in_progress/{snapshot_id}          ephemeral; the creation (empty data, written before any part lock) or the
+///                                      SYSTEM UNLOCK (data = a random token) of this snapshot id is running
 ///   committed/{snapshot_id}            persistent, data = SnapshotCommitRecord; the commit point
+///   committed/{snapshot_id}/{mount_id} persistent, data = SnapshotMountPin; a table mounts this snapshot (6c design 5.1)
+///   mount_creating/{mount_id}          ephemeral, data = SnapshotMountGuard; a mounted table is being created
 ///   commit_mutex                       ephemeral, shared by a snapshot commit and a last-replica DROP
 ///   {table_uuid}/{part_name}/{snapshot_id}   persistent, data = SnapshotLockRecord
+///   {table_uuid}/{part_name}/@mount-{mount_id}   persistent, data = SnapshotMountHolder; keeps the part for a mounted table
 inline constexpr std::string_view SNAPSHOT_ROOT_PATH = "/clickhouse/snapshot";
 inline constexpr std::string_view SNAPSHOT_IN_PROGRESS_NAME = "in_progress";
 inline constexpr std::string_view SNAPSHOT_COMMITTED_NAME = "committed";
 inline constexpr std::string_view SNAPSHOT_COMMIT_MUTEX_NAME = "commit_mutex";
+inline constexpr std::string_view SNAPSHOT_MOUNT_CREATING_NAME = "mount_creating";
 
-/// The three service children of the root are never table-UUID lock trees; every scan of the lock
+/// The four service children of the root are never table-UUID lock trees; every scan of the lock
 /// tree (unlock, dead-lock reclaimer, system.snapshot_parts) excludes them.
 inline bool isSnapshotServiceNode(std::string_view name)
 {
-    return name == SNAPSHOT_IN_PROGRESS_NAME || name == SNAPSHOT_COMMITTED_NAME || name == SNAPSHOT_COMMIT_MUTEX_NAME;
+    return name == SNAPSHOT_IN_PROGRESS_NAME || name == SNAPSHOT_COMMITTED_NAME || name == SNAPSHOT_COMMIT_MUTEX_NAME
+        || name == SNAPSHOT_MOUNT_CREATING_NAME;
 }
 
 /// A snapshot id is one tight path segment (design 4.1, entry validation; agy P1.2): non-empty, characters from
@@ -72,6 +81,13 @@ inline bool isValidTableUUIDString(std::string_view s)
             return false;
     }
     return true;
+}
+
+/// A UUID as `toString(UUID)` prints it. The records of the mounts and their node names hold only this form, so they are compared
+/// as strings.
+inline bool isCanonicalUUIDString(std::string_view s)
+{
+    return isValidTableUUIDString(s) && std::none_of(s.begin(), s.end(), [](char c) { return c >= 'A' && c <= 'F'; });
 }
 
 /// `SnapshotLockRecord` (design 3.2): the data of a lock child. Fixed 24 bytes little-endian:
@@ -314,6 +330,323 @@ inline String snapshotLockChildPath(const String & table_uuid, const String & pa
 inline String snapshotLockParentPath(const String & table_uuid, const String & part_name)
 {
     return std::string(SNAPSHOT_ROOT_PATH) + "/" + table_uuid + "/" + part_name;
+}
+
+/// The Keeper path of the "in progress" marker of a snapshot id.
+inline String snapshotInProgressPath(const String & snapshot_id)
+{
+    return std::string(SNAPSHOT_ROOT_PATH) + "/" + std::string(SNAPSHOT_IN_PROGRESS_NAME) + "/" + snapshot_id;
+}
+
+/// The Keeper path of the commit point of a snapshot.
+inline String snapshotCommittedPath(const String & snapshot_id)
+{
+    return std::string(SNAPSHOT_ROOT_PATH) + "/" + std::string(SNAPSHOT_COMMITTED_NAME) + "/" + snapshot_id;
+}
+
+/// The nodes of a table that mounts a snapshot (6c design 5.1), relative to the root of the table.
+/// `snapshot_mount` (data = SnapshotMountSourceInfo) makes the table a mounted one. Its children: `creating` (ephemeral, until the
+/// first activation) and `ready` (persistent, created together with the last published parts).
+inline constexpr std::string_view SNAPSHOT_MOUNT_TABLE_NODE = "snapshot_mount";
+inline constexpr std::string_view SNAPSHOT_MOUNT_CREATING_NODE = "creating";
+inline constexpr std::string_view SNAPSHOT_MOUNT_READY_NODE = "ready";
+/// `manifests` belongs to the layout of the first version of the engine, and every earlier build refuses to open a table that has
+/// it. A mounted table creates it for exactly that: a build that does not know `snapshot_mount` would otherwise open the table as
+/// an ordinary writable one whose parts it cannot find (6c design 7.2).
+inline constexpr std::string_view LEGACY_MANIFESTS_TABLE_NODE = "manifests";
+
+/// `mount_id` is a new random UUID for every attempt to create a mounted table, so it identifies the instance of the table.
+inline String snapshotMountPinPath(const String & snapshot_id, const String & mount_id)
+{
+    return snapshotCommittedPath(snapshot_id) + "/" + mount_id;
+}
+
+inline String snapshotMountGuardPath(const String & mount_id)
+{
+    return std::string(SNAPSHOT_ROOT_PATH) + "/" + std::string(SNAPSHOT_MOUNT_CREATING_NAME) + "/" + mount_id;
+}
+
+/// `@` is not allowed in a snapshot id, on purpose: the builds that do not know the holders leave a lock parent with an
+/// unknown child alone, so they never remove the part of a mounted table (6c design 7.3).
+inline constexpr std::string_view SNAPSHOT_MOUNT_HOLDER_PREFIX = "@mount-";
+
+inline String snapshotMountHolderName(const String & mount_id)
+{
+    return std::string(SNAPSHOT_MOUNT_HOLDER_PREFIX) + mount_id;
+}
+
+/// The `mount_id` in the name of a holder; nullopt when the name is not one of a holder.
+inline std::optional<String> tryGetMountIdFromHolderName(std::string_view name)
+{
+    if (!name.starts_with(SNAPSHOT_MOUNT_HOLDER_PREFIX))
+        return std::nullopt;
+    name.remove_prefix(SNAPSHOT_MOUNT_HOLDER_PREFIX.size());
+    if (!isCanonicalUUIDString(name))
+        return std::nullopt;
+    return String(name);
+}
+
+/// The records of the mounts are texts: the line `format version: 1`, then one `key: value` line per field, every field exactly
+/// once and in a fixed order. A backslash and a newline in a value are escaped. Anything else is a parse failure.
+inline constexpr std::string_view SNAPSHOT_MOUNT_RECORD_HEADER = "format version: 1";
+
+inline String serializeSnapshotMountRecord(std::initializer_list<std::pair<std::string_view, std::string_view>> fields)
+{
+    String data(SNAPSHOT_MOUNT_RECORD_HEADER);
+    data += '\n';
+    for (const auto & [key, value] : fields)
+    {
+        data += key;
+        data += ": ";
+        for (char c : value)
+        {
+            if (c == '\\')
+                data += "\\\\";
+            else if (c == '\n')
+                data += "\\n";
+            else
+                data += c;
+        }
+        data += '\n';
+    }
+    return data;
+}
+
+/// The values of `keys`, in the same order.
+inline std::optional<std::vector<String>> tryParseSnapshotMountRecord(
+    std::string_view data, std::initializer_list<std::string_view> keys)
+{
+    auto read_line = [&]() -> std::optional<std::string_view>
+    {
+        const size_t end = data.find('\n');
+        if (end == std::string_view::npos)
+            return std::nullopt;
+        const auto line = data.substr(0, end);
+        data.remove_prefix(end + 1);
+        return line;
+    };
+
+    if (read_line() != SNAPSHOT_MOUNT_RECORD_HEADER)
+        return std::nullopt;
+
+    std::vector<String> values;
+    values.reserve(keys.size());
+    for (std::string_view key : keys)
+    {
+        auto line = read_line();
+        if (!line || !line->starts_with(key))
+            return std::nullopt;
+        line->remove_prefix(key.size());
+        if (!line->starts_with(": "))
+            return std::nullopt;
+        line->remove_prefix(2);
+
+        String value;
+        for (size_t i = 0; i < line->size(); ++i)
+        {
+            if ((*line)[i] != '\\')
+            {
+                value += (*line)[i];
+                continue;
+            }
+            if (++i == line->size())
+                return std::nullopt;
+            if ((*line)[i] == '\\')
+                value += '\\';
+            else if ((*line)[i] == 'n')
+                value += '\n';
+            else
+                return std::nullopt;
+        }
+        values.push_back(std::move(value));
+    }
+    if (!data.empty())
+        return std::nullopt;
+    return values;
+}
+
+/// The data of a holder.
+struct SnapshotMountHolder
+{
+    String snapshot_id;
+    String mount_id;
+};
+
+inline String serializeSnapshotMountHolder(const SnapshotMountHolder & holder)
+{
+    return serializeSnapshotMountRecord({{"snapshot_id", holder.snapshot_id}, {"mount_id", holder.mount_id}});
+}
+
+/// `name` is the name of the node: a holder whose data names another mount is malformed.
+inline std::optional<SnapshotMountHolder> tryParseSnapshotMountHolder(std::string_view name, std::string_view data)
+{
+    const auto mount_id = tryGetMountIdFromHolderName(name);
+    auto values = tryParseSnapshotMountRecord(data, {"snapshot_id", "mount_id"});
+    if (!mount_id || !values || !isValidSnapshotId((*values)[0]) || (*values)[1] != *mount_id)
+        return std::nullopt;
+    return SnapshotMountHolder{std::move((*values)[0]), std::move((*values)[1])};
+}
+
+/// The data of a guard.
+struct SnapshotMountGuard
+{
+    String snapshot_id;
+};
+
+inline String serializeSnapshotMountGuard(const SnapshotMountGuard & guard)
+{
+    return serializeSnapshotMountRecord({{"snapshot_id", guard.snapshot_id}});
+}
+
+inline std::optional<SnapshotMountGuard> tryParseSnapshotMountGuard(std::string_view data)
+{
+    auto values = tryParseSnapshotMountRecord(data, {"snapshot_id"});
+    if (!values || !isValidSnapshotId((*values)[0]))
+        return std::nullopt;
+    return SnapshotMountGuard{std::move((*values)[0])};
+}
+
+/// A canonical absolute Keeper path: starts with '/', no trailing '/', and no empty, "." or ".." components.
+inline bool isSafeSnapshotMountKeeperPath(const String & path)
+{
+    if (path.size() < 2 || path.front() != '/' || path.back() == '/')
+        return false;
+    size_t component_begin = 1;
+    while (component_begin < path.size())
+    {
+        const size_t slash = path.find('/', component_begin);
+        const size_t component_end = slash == String::npos ? path.size() : slash;
+        const std::string_view component(path.data() + component_begin, component_end - component_begin);
+        if (component.empty() || component == "." || component == ".." || component.find('\0') != std::string_view::npos)
+            return false;
+        if (slash == String::npos)
+            break;
+        component_begin = slash + 1;
+    }
+    return true;
+}
+
+/// A canonical relative disk path: non-empty, no leading or trailing '/', and no empty, "." or ".." components.
+inline bool isSafeSnapshotMountDiskPath(const String & path)
+{
+    if (path.empty() || path.front() == '/' || path.back() == '/')
+        return false;
+    size_t component_begin = 0;
+    while (component_begin <= path.size())
+    {
+        const size_t slash = path.find('/', component_begin);
+        const size_t component_end = slash == String::npos ? path.size() : slash;
+        const std::string_view component(path.data() + component_begin, component_end - component_begin);
+        if (component.empty() || component == "." || component == ".." || component.find('\0') != std::string_view::npos)
+            return false;
+        if (slash == String::npos)
+            break;
+        component_begin = slash + 1;
+    }
+    return true;
+}
+
+/// The data of a pin.
+struct SnapshotMountPin
+{
+    String source_table_uuid;
+    /// The root of the mounted table in Keeper.
+    String mounted_zookeeper_path;
+    /// The name the mounted table was created with, for messages only: a RENAME does not change it.
+    String mounted_table_name;
+};
+
+inline String serializeSnapshotMountPin(const SnapshotMountPin & pin)
+{
+    return serializeSnapshotMountRecord({
+        {"source_table_uuid", pin.source_table_uuid},
+        {"mounted_zookeeper_path", pin.mounted_zookeeper_path},
+        {"mounted_table_name", pin.mounted_table_name}});
+}
+
+inline std::optional<SnapshotMountPin> tryParseSnapshotMountPin(std::string_view data)
+{
+    auto values = tryParseSnapshotMountRecord(data, {"source_table_uuid", "mounted_zookeeper_path", "mounted_table_name"});
+    if (!values || !isCanonicalUUIDString((*values)[0]))
+        return std::nullopt;
+    const String & path = (*values)[1];
+    if (!isSafeSnapshotMountKeeperPath(path))
+        return std::nullopt;
+    return SnapshotMountPin{std::move((*values)[0]), std::move((*values)[1]), std::move((*values)[2])};
+}
+
+/// The data of `{table}/snapshot_mount`: where a mounted table finds the parts, and the identity of the disk that has them (6c
+/// design 3.4 and 3.6). It holds neither the address of the backup nor any credentials.
+struct SnapshotMountSourceInfo
+{
+    String mount_id;
+    String snapshot_id;
+    /// The instance of the commit point: another snapshot may take the same id later.
+    int64_t committed_czxid = 0;
+    String backup_uuid;
+    String source_table_uuid;
+    /// The directory of the source table, without a trailing slash. Only for reading.
+    String source_path_on_disk;
+
+    /// The disk. The paths and the endpoint are stored without a trailing slash; the endpoint may be empty.
+    String metadata_type;
+    String metadata_zookeeper_name;
+    String metadata_zookeeper_path;
+    String object_storage_type;
+    String objects_namespace;
+    String endpoint;
+};
+
+inline String serializeSnapshotMountSourceInfo(const SnapshotMountSourceInfo & info)
+{
+    const String committed_czxid = std::to_string(info.committed_czxid);
+    return serializeSnapshotMountRecord({
+        {"mount_id", info.mount_id},
+        {"snapshot_id", info.snapshot_id},
+        {"committed_czxid", committed_czxid},
+        {"backup_uuid", info.backup_uuid},
+        {"source_table_uuid", info.source_table_uuid},
+        {"source_path_on_disk", info.source_path_on_disk},
+        {"metadata_type", info.metadata_type},
+        {"metadata_zookeeper_name", info.metadata_zookeeper_name},
+        {"metadata_zookeeper_path", info.metadata_zookeeper_path},
+        {"object_storage_type", info.object_storage_type},
+        {"objects_namespace", info.objects_namespace},
+        {"endpoint", info.endpoint}});
+}
+
+inline std::optional<SnapshotMountSourceInfo> tryParseSnapshotMountSourceInfo(std::string_view data)
+{
+    auto values = tryParseSnapshotMountRecord(data, {
+        "mount_id", "snapshot_id", "committed_czxid", "backup_uuid", "source_table_uuid", "source_path_on_disk", "metadata_type",
+        "metadata_zookeeper_name", "metadata_zookeeper_path", "object_storage_type", "objects_namespace", "endpoint"});
+    if (!values)
+        return std::nullopt;
+
+    SnapshotMountSourceInfo info;
+    const String & czxid = (*values)[2];
+    const auto [end, error] = std::from_chars(czxid.data(), czxid.data() + czxid.size(), info.committed_czxid);
+    if (error != std::errc{} || end != czxid.data() + czxid.size() || info.committed_czxid <= 0)
+        return std::nullopt;
+
+    info.mount_id = std::move((*values)[0]);
+    info.snapshot_id = std::move((*values)[1]);
+    info.backup_uuid = std::move((*values)[3]);
+    info.source_table_uuid = std::move((*values)[4]);
+    info.source_path_on_disk = std::move((*values)[5]);
+    info.metadata_type = std::move((*values)[6]);
+    info.metadata_zookeeper_name = std::move((*values)[7]);
+    info.metadata_zookeeper_path = std::move((*values)[8]);
+    info.object_storage_type = std::move((*values)[9]);
+    info.objects_namespace = std::move((*values)[10]);
+    info.endpoint = std::move((*values)[11]);
+
+    if (!isCanonicalUUIDString(info.mount_id) || !isValidSnapshotId(info.snapshot_id) || !isCanonicalUUIDString(info.backup_uuid)
+        || !isCanonicalUUIDString(info.source_table_uuid) || !isSafeSnapshotMountDiskPath(info.source_path_on_disk)
+        || info.metadata_type.empty() || info.metadata_zookeeper_name.empty() || !isSafeSnapshotMountKeeperPath(info.metadata_zookeeper_path)
+        || info.object_storage_type.empty() || info.objects_namespace.empty())
+        return std::nullopt;
+    return info;
 }
 
 }

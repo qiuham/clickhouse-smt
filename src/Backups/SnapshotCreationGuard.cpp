@@ -26,11 +26,6 @@ namespace ErrorCodes
 namespace
 {
 
-String snapshotInProgressPath(const String & snapshot_id)
-{
-    return std::string(SNAPSHOT_ROOT_PATH) + "/" + std::string(SNAPSHOT_IN_PROGRESS_NAME) + "/" + snapshot_id;
-}
-
 String snapshotCommittedRoot()
 {
     return std::string(SNAPSHOT_ROOT_PATH) + "/" + std::string(SNAPSHOT_COMMITTED_NAME);

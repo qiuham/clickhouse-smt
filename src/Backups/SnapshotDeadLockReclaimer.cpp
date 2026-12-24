@@ -5,6 +5,7 @@
 #include <Backups/SnapshotDeadLockReclaimer.h>
 
 #include <Backups/SnapshotCommon.h>
+#include <Backups/SnapshotMountCleanup.h>
 #include <Common/Exception.h>
 #include <Common/logger_useful.h>
 #include <Common/ProfileEvents.h>
@@ -16,7 +17,6 @@
 #include <Core/ServerSettings.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/StorageID.h>
-#include <Storages/StorageSharedMergeTree.h>
 
 namespace ProfileEvents
 {
@@ -29,38 +29,6 @@ namespace DB
 namespace ServerSetting
 {
     extern const ServerSettingsUInt64 snapshot_cleaner_period;
-}
-
-namespace
-{
-
-/// Removes an empty lock parent and, when that emptied its `{table_uuid}` directory, the directory too (design 4.6).
-/// Best-effort: a child appearing meanwhile (ZNOTEMPTY) or a concurrent removal (ZNONODE/ZBADVERSION) leaves it for the
-/// next round. Uses the shared CheckStat(version, czxid) + Remove(version) fence of the unlock path.
-void reclaimEmptyParent(const zkutil::ZooKeeperPtr & zookeeper, const String & parent_path, const String & table_root)
-{
-    Strings children;
-    if (zookeeper->tryGetChildren(parent_path, children) != Coordination::Error::ZOK || !children.empty())
-        return;
-
-    Coordination::Stat parent_stat;
-    if (!zookeeper->exists(parent_path, &parent_stat))
-        return;
-
-    Coordination::Requests ops;
-    Coordination::Responses responses;
-    ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(parent_path, parent_stat.version, parent_stat.czxid));
-    ops.emplace_back(zkutil::makeRemoveRequest(parent_path, parent_stat.version));
-    const auto code = zookeeper->tryMulti(ops, responses);
-    if (code != Coordination::Error::ZOK && code != Coordination::Error::ZNONODE && code != Coordination::Error::ZBADVERSION)
-        return;
-
-    /// The `{table_uuid}` directory went empty: best-effort remove it (ignore ZNOTEMPTY/ZNONODE).
-    Strings table_children;
-    if (zookeeper->tryGetChildren(table_root, table_children) == Coordination::Error::ZOK && table_children.empty())
-        zookeeper->tryRemove(table_root);
-}
-
 }
 
 SnapshotDeadLockReclaimer::SnapshotDeadLockReclaimer(ContextPtr global_context)
@@ -150,6 +118,11 @@ void SnapshotDeadLockReclaimer::run()
         else if (in_progress_code != Coordination::Error::ZOK)
             throw zkutil::KeeperException::fromPath(in_progress_code, in_progress_dir);
 
+        /// The pins of the mounted tables that do not exist any more; the scan below then removes their holders.
+        for (const String & snapshot_id : committed_children)
+            if (isValidSnapshotId(snapshot_id))
+                removeStaleSnapshotMountPins(zookeeper, snapshot_id, log);
+
         for (const String & table_uuid : top)
         {
             if (isSnapshotServiceNode(table_uuid))
@@ -191,65 +164,55 @@ void SnapshotDeadLockReclaimer::run()
 
                 if (children.empty())
                 {
-                    reclaimEmptyParent(zookeeper, parent_path, table_root);
+                    removeEmptySnapshotLockParent(zookeeper, parent_path, table_root);
                     continue;
                 }
 
                 /// Pre-validate every child before deleting anything (design 4.6, agy P1.2): an unknown id or an unparseable
                 /// record degrades the whole parent and leaves all its children alone — never delete half of a damaged parent.
-                bool degraded = false;
-                for (const String & sid : children)
-                {
-                    if (!isValidSnapshotId(sid))
-                    {
-                        degraded = true;
-                        break;
-                    }
-                    String child_data;
-                    Coordination::Stat child_stat;
-                    if (!zookeeper->tryGet(parent_path + "/" + sid, child_data, &child_stat))
-                        continue;   /// Removed concurrently.
-                    if (!tryParseSnapshotLockRecord(child_data))
-                    {
-                        degraded = true;
-                        break;
-                    }
-                }
-                if (degraded)
+                const auto lock_children = readSnapshotLockChildren(zookeeper, parent_path, children);
+                if (!lock_children)
                 {
                     LOG_WARNING(log, "Unknown or malformed child under {}; leaving the whole part alone", parent_path);
                     continue;
                 }
 
-                for (const String & sid : children)
+                bool removed = false;
+                for (const auto & child : *lock_children)
                 {
-                    const auto decision = computeReclaimLockChildDecision(sid, committed_children, in_progress_children);
+                    const String child_path = parent_path + "/" + child.name;
+                    if (child.holder)
+                    {
+                        if (removeOrphanSnapshotMountHolder(zookeeper, child_path, *child.holder, child.version)
+                            == SnapshotMountHolderRemoval::Removed)
+                        {
+                            LOG_INFO(log, "Removed {}: its mounted table does not exist", child_path);
+                            removed = true;
+                        }
+                        continue;
+                    }
+
+                    const auto decision = computeReclaimLockChildDecision(child.name, committed_children, in_progress_children);
                     if (decision != ReclaimLockChildDecision::Reclaim)
                         continue;
 
-                    const String child_path = parent_path + "/" + sid;
-                    Coordination::Stat child_stat;
-                    String child_data;
-                    if (!zookeeper->tryGet(child_path, child_data, &child_stat))
-                        continue;   /// Removed concurrently.
-
                     Coordination::Requests ops;
                     Coordination::Responses responses;
-                    zkutil::addCheckNotExistsRequest(
-                        ops, *zookeeper, root + "/" + std::string(SNAPSHOT_COMMITTED_NAME) + "/" + sid);
-                    zkutil::addCheckNotExistsRequest(
-                        ops, *zookeeper, root + "/" + std::string(SNAPSHOT_IN_PROGRESS_NAME) + "/" + sid);
-                    ops.emplace_back(zkutil::makeRemoveRequest(child_path, child_stat.version));
+                    zkutil::addCheckNotExistsRequest(ops, *zookeeper, snapshotCommittedPath(child.name));
+                    zkutil::addCheckNotExistsRequest(ops, *zookeeper, snapshotInProgressPath(child.name));
+                    ops.emplace_back(zkutil::makeRemoveRequest(child_path, child.version));
 
                     const auto code = zookeeper->tryMulti(ops, responses);
                     if (code == Coordination::Error::ZOK)
                     {
                         ProfileEvents::increment(ProfileEvents::SharedMergeTreeSnapshotDeadLocksReclaimed);
-                        reclaimEmptyParent(zookeeper, parent_path, table_root);
+                        removed = true;
                     }
                     /// ZNONODE (unlocked meanwhile), ZBADVERSION (rewritten) and ZNODEEXISTS from the check (now held):
                     /// leave it for the next round.
                 }
+                if (removed)
+                    removeEmptySnapshotLockParent(zookeeper, parent_path, table_root);
             }
         }
     }

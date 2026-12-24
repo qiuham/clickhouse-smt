@@ -6,7 +6,7 @@
 /// CLICKHOUSE_CLOUD (IBackup.h, BackupImpl.h, BackupsWorker.h) and of BackupsHelper.h.
 ///
 /// 6a implements the producer loop elsewhere (SnapshotCreationGuard, BackupEntryFromSnapshot, StorageSharedMergeTree);
-/// this file implements the unlock orchestration (design 4.5) and the copy by object key of a RESTORE (6b), and keeps the
+/// this file implements the unlock orchestration (6c design 6) and the copy by object key of a RESTORE (6b), and keeps the
 /// later milestone (6c mount provenance) as throwing / nullptr stubs.
 
 #include <Backups/BackupFactory.h>
@@ -18,10 +18,14 @@
 #include <Backups/BackupsWorker.h>
 #include <Backups/IBackup.h>
 #include <Backups/SnapshotCommon.h>
+#include <Backups/SnapshotMountCleanup.h>
 #include <Common/Exception.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
+#include <Common/ZooKeeper/ZooKeeperCommon.h>
+#include <Common/logger_useful.h>
 #include <Common/quoteString.h>
+#include <Core/UUID.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
 #include <Disks/IDisk.h>
 #include <IO/ReadBufferFromFileBase.h>
@@ -30,6 +34,13 @@
 #include <Interpreters/Context.h>
 #include <Parsers/ASTAlterQuery.h>
 #include <Parsers/ASTSystemQuery.h>
+#include <Storages/StorageSharedMergeTree.h>
+#include <base/scope_guard.h>
+#include <base/sleep.h>
+
+#include <functional>
+
+#include <fmt/ranges.h>
 
 
 namespace DB
@@ -37,118 +48,289 @@ namespace DB
 
 namespace ErrorCodes
 {
+    extern const int ABORTED;
     extern const int BACKUP_DAMAGED;
     extern const int BAD_ARGUMENTS;
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
+    extern const int PART_IS_TEMPORARILY_LOCKED;
 }
 
 namespace
 {
 
-/// A CheckStat request comparing only version and czxid (the shared fence of the unlock / reclaimer paths).
-Coordination::RequestPtr makeCheckStatRequest(const String & path, int32_t version, int64_t czxid)
-{
-    Coordination::Stat stat{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
-    stat.version = version;
-    stat.czxid = czxid;
-    return zkutil::makeCheckRequest(path, -1, /*not_exists=*/ false, stat);
-}
+constexpr size_t MAX_UNLOCK_ROUNDS = 10;
 
-/// Removes the lock children of `snapshot_id` under one `{table_uuid}` directory (design 4.5), cleaning up the empty parents
-/// and the empty `{table_uuid}` it leaves behind.
+/// Removes the locks of `snapshot_id` under one `{table_uuid}` directory, and the holders of this snapshot whose mount does not
+/// exist (6c design 6.1 and 6.2), cleaning up the empty parents and the empty `{table_uuid}` it leaves behind.
 ///
-/// The shared scan filter is enforced on every child of a parent before anything is removed: a parent with any unknown /
-/// auxiliary child (not a legal snapshot id, or whose SnapshotLockRecord does not parse) is degraded as a whole and left alone
-/// (a warning, nothing removed), as in the reclaimer and `system.snapshot_parts`.
-void unlockSnapshotInTable(const zkutil::ZooKeeperPtr & zookeeper, const String & table_root, const String & snapshot_id, const LoggerPtr & log)
+/// A parent with any unknown or malformed child is left alone as a whole (a warning, nothing removed), as in the reclaimer and
+/// `system.snapshot_parts`. The holders of other snapshots are known children: they neither block the parent nor are touched.
+///
+/// `make_lock_fence` builds the checks that every removal of a lock is committed with: they prove that this unlock may still
+/// remove the locks of this id. `make_holder_fence` does the same for the holders, in addition to the absence of the pin and the
+/// guard. Returns false at once when a fence fails, with nothing removed by that request.
+bool unlockSnapshotInTable(
+    const zkutil::ZooKeeperPtr & zookeeper,
+    const String & table_root,
+    const String & snapshot_id,
+    const std::function<Coordination::Requests()> & make_lock_fence,
+    const std::function<Coordination::Requests()> & make_holder_fence,
+    const LoggerPtr & log)
 {
     Strings parts;
     const auto code = zookeeper->tryGetChildren(table_root, parts);
     if (code == Coordination::Error::ZNONODE)
-        return;
+        return true;
     if (code != Coordination::Error::ZOK)
         throw zkutil::KeeperException::fromPath(code, table_root);
 
     for (const String & part : parts)
     {
         const String parent_path = table_root + "/" + part;
-
-        /// Every child of the parent must be a legal snapshot id with a parseable record, else the whole parent is degraded.
-        Strings children;
-        const auto children_code = zookeeper->tryGetChildren(parent_path, children);
+        Strings names;
+        const auto children_code = zookeeper->tryGetChildren(parent_path, names);
         if (children_code == Coordination::Error::ZNONODE)
             continue;
         if (children_code != Coordination::Error::ZOK)
             throw zkutil::KeeperException::fromPath(children_code, parent_path);
 
-        bool degraded = false;
-        for (const String & sid : children)
-        {
-            if (!isValidSnapshotId(sid))
-            {
-                degraded = true;
-                break;
-            }
-            String data;
-            Coordination::Stat stat;
-            if (!zookeeper->tryGet(parent_path + "/" + sid, data, &stat))
-                continue;   /// Removed concurrently.
-            if (!tryParseSnapshotLockRecord(data))
-            {
-                degraded = true;
-                break;
-            }
-        }
-        if (degraded)
+        const auto children = readSnapshotLockChildren(zookeeper, parent_path, names);
+        if (!children)
         {
             LOG_WARNING(log, "Unknown or malformed child under {}; leaving the whole part alone", parent_path);
             continue;
         }
 
-        const String child_path = parent_path + "/" + snapshot_id;
-        String data;
-        Coordination::Stat child_stat;
-        if (!zookeeper->tryGet(child_path, data, &child_stat))
-            continue;   /// Not held by this snapshot (or removed meanwhile): idempotent.
-
-        /// Only a removal (ZOK) or a concurrent removal (ZNONODE) is success; anything else fails the unlock.
-        const auto remove_code = zookeeper->tryRemove(child_path, child_stat.version);
-        if (remove_code != Coordination::Error::ZOK && remove_code != Coordination::Error::ZNONODE)
-            throw zkutil::KeeperException::fromPath(remove_code, child_path);
-
-        Strings remaining;
-        const auto remaining_code = zookeeper->tryGetChildren(parent_path, remaining);
-        if (remaining_code == Coordination::Error::ZNONODE)
-            continue;
-        if (remaining_code != Coordination::Error::ZOK)
-            throw zkutil::KeeperException::fromPath(remaining_code, parent_path);
-        if (!remaining.empty())
-            continue;
-
-        Coordination::Stat parent_stat;
-        if (zookeeper->exists(parent_path, &parent_stat))
+        bool removed = false;
+        for (const auto & child : *children)
         {
-            Coordination::Requests ops;
+            const String child_path = parent_path + "/" + child.name;
+            if (child.holder)
+            {
+                if (child.holder->snapshot_id != snapshot_id)
+                    continue;
+                switch (removeOrphanSnapshotMountHolder(zookeeper, child_path, *child.holder, child.version, make_holder_fence()))
+                {
+                    case SnapshotMountHolderRemoval::Removed:
+                        removed = true;
+                        break;
+                    case SnapshotMountHolderRemoval::Kept:
+                        break;
+                    case SnapshotMountHolderRemoval::FenceFailed:
+                        return false;
+                }
+                continue;
+            }
+
+            if (child.name != snapshot_id)
+                continue;
+            auto ops = make_lock_fence();
+            const size_t fence_size = ops.size();
+            ops.emplace_back(zkutil::makeRemoveRequest(child_path, child.version));
             Coordination::Responses responses;
-            ops.emplace_back(makeCheckStatRequest(parent_path, parent_stat.version, parent_stat.czxid));
-            ops.emplace_back(zkutil::makeRemoveRequest(parent_path, parent_stat.version));
-            const auto parent_code = zookeeper->tryMulti(ops, responses);
-            /// ZNOTEMPTY (a child appeared), ZBADVERSION/ZNONODE (removed meanwhile) are tolerable; anything else throws.
-            if (parent_code != Coordination::Error::ZOK && parent_code != Coordination::Error::ZNONODE
-                && parent_code != Coordination::Error::ZNOTEMPTY && parent_code != Coordination::Error::ZBADVERSION)
-                zkutil::KeeperMultiException::check(parent_code, ops, responses);
+            const auto remove_code = zookeeper->tryMulti(ops, responses);
+            if (remove_code != Coordination::Error::ZOK)
+            {
+                if (zkutil::getFailedOpIndex(remove_code, responses) < fence_size)
+                    return false;
+                /// Only a concurrent removal is success; anything else fails the unlock.
+                if (remove_code != Coordination::Error::ZNONODE)
+                    zkutil::KeeperMultiException::check(remove_code, ops, responses);
+            }
+            removed = true;
         }
 
-        Strings table_children;
-        if (zookeeper->tryGetChildren(table_root, table_children) == Coordination::Error::ZOK && table_children.empty())
-        {
-            const auto table_code = zookeeper->tryRemove(table_root);
-            if (table_code != Coordination::Error::ZOK && table_code != Coordination::Error::ZNONODE
-                && table_code != Coordination::Error::ZNOTEMPTY)
-                throw zkutil::KeeperException::fromPath(table_code, table_root);
-        }
+        if (removed)
+            removeEmptySnapshotLockParent(zookeeper, parent_path, table_root);
     }
+    return true;
+}
+
+[[noreturn]] void throwSnapshotIsMounted(const String & snapshot_id, const std::vector<String> & mounts)
+{
+    throw Exception(ErrorCodes::PART_IS_TEMPORARILY_LOCKED,
+        "Snapshot {} cannot be unlocked, it is used by mounted tables: {}. Drop these tables first", snapshot_id, fmt::join(mounts, "; "));
+}
+
+[[noreturn]] void throwSnapshotIdIsBusy(const String & snapshot_id)
+{
+    throw Exception(ErrorCodes::PART_IS_TEMPORARILY_LOCKED,
+        "Snapshot {} is being created or unlocked by another query, retry later", snapshot_id);
+}
+
+/// The first step of SYSTEM UNLOCK SNAPSHOT (6c design 6.1, A): replaces the commit point with an ephemeral `in_progress` marker of
+/// this session, in one multi. Keeper itself refuses to remove a commit point with pins, so a mount that appears after the pins were
+/// listed is never missed; from then on no table can mount the snapshot, and nobody can create another one with the same id.
+/// Returns the czxid of the marker. Nothing is unlocked if it throws.
+int64_t closeSnapshotForUnlock(const zkutil::ZooKeeperPtr & zookeeper, const String & snapshot_id, const LoggerPtr & log)
+{
+    const String committed_path = snapshotCommittedPath(snapshot_id);
+    const String in_progress_path = snapshotInProgressPath(snapshot_id);
+    /// All queries of the server share the session, so its id alone does not tell whose marker it is when an answer is lost.
+    const String token = toString(UUIDHelpers::generateV4());
+
+    for (size_t round = 0; round < MAX_UNLOCK_ROUNDS; ++round)
+    {
+        const auto pins = removeStaleSnapshotMountPins(zookeeper, snapshot_id, log);
+        if (!pins.remaining.empty())
+        {
+            std::vector<String> mounts;
+            bool all_transient = true;
+            for (const auto & pin : pins.remaining)
+            {
+                mounts.push_back(pin.description);
+                all_transient = all_transient && pin.transient;
+            }
+            if (!all_transient || round + 1 == MAX_UNLOCK_ROUNDS)
+                throwSnapshotIsMounted(snapshot_id, mounts);
+            sleepForMilliseconds(100);
+            continue;
+        }
+
+        Coordination::Requests ops;
+        if (pins.committed)
+            ops.emplace_back(zkutil::makeRemoveRequest(committed_path, pins.version));
+        else   /// Unlocked before, or that unlock was interrupted: the locks that are left are removed.
+            zkutil::addCheckNotExistsRequest(ops, *zookeeper, committed_path);
+        ops.emplace_back(zkutil::makeCreateRequest(in_progress_path, token, zkutil::CreateMode::Ephemeral));
+
+        Coordination::Responses responses;
+        Coordination::Error code = Coordination::Error::ZOK;
+        bool answer_lost = false;
+        try
+        {
+            code = zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
+        }
+        catch (const Coordination::Exception & e)
+        {
+            if (!Coordination::isHardwareError(e.code))
+                throw;
+            LOG_INFO(log, "The answer to the unlock of snapshot {} was lost ({}), checking the result", snapshot_id, e.code);
+            answer_lost = true;
+        }
+
+        if (answer_lost || code == Coordination::Error::ZOK)
+        {
+            /// Our marker exists only if the whole multi was applied. If the session is gone, this throws, the marker goes away
+            /// with the session, and the query can be run again.
+            String data;
+            Coordination::Stat stat;
+            if (zookeeper->tryGet(in_progress_path, data, &stat) && data == token && stat.ephemeralOwner == zookeeper->getClientID())
+                return stat.czxid;
+            if (!answer_lost)
+                throw Exception(ErrorCodes::ABORTED, "The unlock of snapshot {} was interrupted, run it again", snapshot_id);
+            continue;
+        }
+
+        if (zkutil::getFailedOpIndex(code, responses) + 1 == ops.size())
+        {
+            if (code == Coordination::Error::ZNODEEXISTS)
+                throwSnapshotIdIsBusy(snapshot_id);
+            zkutil::KeeperMultiException::check(code, ops, responses);
+        }
+        /// ZNOTEMPTY: a new pin. ZNONODE, ZBADVERSION, ZNODEEXISTS: the commit point was removed, changed or created. Look again.
+    }
+    throw Exception(ErrorCodes::PART_IS_TEMPORARILY_LOCKED, "The state of snapshot {} keeps changing, retry later", snapshot_id);
+}
+
+void unlockSnapshotInAllTables(const zkutil::ZooKeeperPtr & zookeeper, const String & snapshot_id, const LoggerPtr & log)
+{
+    const String root = std::string(SNAPSHOT_ROOT_PATH);
+    const String in_progress_path = snapshotInProgressPath(snapshot_id);
+    const int64_t marker_czxid = closeSnapshotForUnlock(zookeeper, snapshot_id, log);
+
+    /// Every removal below checks that the marker is still ours: when the session is lost, another query may take the id.
+    auto make_fence = [&]
+    {
+        return Coordination::Requests{StorageSharedMergeTree::makeCheckStatRequest(
+            in_progress_path, /*version=*/ -1, marker_czxid, zookeeper->getClientID())};
+    };
+
+    /// The marker goes away after a failure too, otherwise the id would stay occupied until the server closes its session. The
+    /// locks that are left belong to no snapshot then: the reclaimer or another SYSTEM UNLOCK SNAPSHOT removes them.
+    SCOPE_EXIT({
+        try
+        {
+            auto ops = make_fence();
+            ops.emplace_back(zkutil::makeRemoveRequest(in_progress_path, -1));
+            Coordination::Responses responses;
+            const auto code = zookeeper->tryMulti(ops, responses);
+            if (code != Coordination::Error::ZOK)
+                LOG_WARNING(log, "Cannot remove {}: {}", in_progress_path, code);
+        }
+        catch (...)
+        {
+            tryLogCurrentException(log, "Cannot remove " + in_progress_path);
+        }
+    });
+
+    /// A straight scan of the lock tree (design 4.5), with the shared node filter.
+    Strings top;
+    const auto top_code = zookeeper->tryGetChildren(root, top);
+    if (top_code != Coordination::Error::ZOK)
+        throw zkutil::KeeperException::fromPath(top_code, root);
+
+    for (const String & table_uuid : top)
+    {
+        if (isSnapshotServiceNode(table_uuid))
+            continue;
+        if (!isValidTableUUIDString(table_uuid))
+        {
+            LOG_WARNING(log, "Unknown child '{}' under {} (not a table UUID); leaving it alone", table_uuid, root);
+            continue;
+        }
+        if (!unlockSnapshotInTable(zookeeper, root + "/" + table_uuid, snapshot_id, make_fence, make_fence, log))
+            throw Exception(ErrorCodes::ABORTED,
+                "The unlock of snapshot {} was interrupted because the Keeper session was lost, run it again", snapshot_id);
+    }
+}
+
+/// ALTER TABLE ... UNLOCK SNAPSHOT (6c design 6.2): only the locks of this table; the commit point is left alone.
+void unlockSnapshotInOneTable(
+    const zkutil::ZooKeeperPtr & zookeeper, const String & snapshot_id, const String & table_uuid, const LoggerPtr & log)
+{
+    const String committed_path = snapshotCommittedPath(snapshot_id);
+    const String in_progress_path = snapshotInProgressPath(snapshot_id);
+
+    for (size_t round = 0; round < MAX_UNLOCK_ROUNDS; ++round)
+    {
+        const auto pins = removeStaleSnapshotMountPins(zookeeper, snapshot_id, log);
+        std::vector<String> mounts;
+        for (const auto & pin : pins.remaining)
+            if (!pin.pin || pin.pin->source_table_uuid == table_uuid)   /// A malformed pin may be a pin of this table.
+                mounts.push_back(pin.description);
+        if (!mounts.empty())
+            throwSnapshotIsMounted(snapshot_id, mounts);
+
+        if (!pins.committed && zookeeper->exists(in_progress_path))
+        {
+            /// It may have been committed between the two reads: then the next round sees that.
+            if (zookeeper->exists(committed_path))
+                continue;
+            throwSnapshotIdIsBusy(snapshot_id);
+        }
+
+        /// A new pin changes `cversion`, so no lock is removed after a mount of this table that was not seen above.
+        auto make_lock_fence = [&]
+        {
+            Coordination::Requests fence;
+            if (pins.committed)
+                fence.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(
+                    committed_path, /*version=*/ -1, pins.czxid, /*ephemeral_owner=*/ -1, pins.cversion));
+            else
+            {
+                zkutil::addCheckNotExistsRequest(fence, *zookeeper, committed_path);
+                zkutil::addCheckNotExistsRequest(fence, *zookeeper, in_progress_path);
+            }
+            return fence;
+        };
+        auto make_holder_fence = [] { return Coordination::Requests{}; };
+        const String table_root = std::string(SNAPSHOT_ROOT_PATH) + "/" + table_uuid;
+        if (unlockSnapshotInTable(zookeeper, table_root, snapshot_id, make_lock_fence, make_holder_fence, log))
+            return;
+    }
+    throw Exception(ErrorCodes::PART_IS_TEMPORARILY_LOCKED, "The state of snapshot {} keeps changing, retry later", snapshot_id);
 }
 
 }
@@ -307,36 +489,9 @@ void BackupsWorker::unlockSnapshot(ASTPtr unlock_query, ContextPtr context, cons
     }
 
     if (table_uuid)
-    {
-        /// ALTER TABLE ... UNLOCK SNAPSHOT: only this table's locks; the committed marker is left alone (design 4.5).
-        unlockSnapshotInTable(zookeeper, root + "/" + toString(*table_uuid), snapshot_id, log);
-        return;
-    }
-
-    /// SYSTEM UNLOCK SNAPSHOT: a straight scan of the lock tree (design 4.5), with the shared node filter.
-    Strings top;
-    const auto top_code = zookeeper->tryGetChildren(root, top);
-    if (top_code == Coordination::Error::ZNONODE)
-        return;
-    if (top_code != Coordination::Error::ZOK)
-        throw zkutil::KeeperException::fromPath(top_code, root);
-
-    for (const String & table_uuid_str : top)
-    {
-        if (isSnapshotServiceNode(table_uuid_str))
-            continue;
-        if (!isValidTableUUIDString(table_uuid_str))
-        {
-            LOG_WARNING(log, "Unknown child '{}' under {} (not a table UUID); leaving it alone", table_uuid_str, root);
-            continue;
-        }
-        unlockSnapshotInTable(zookeeper, root + "/" + table_uuid_str, snapshot_id, log);
-    }
-
-    const String committed_path = root + "/" + std::string(SNAPSHOT_COMMITTED_NAME) + "/" + snapshot_id;
-    const auto committed_code = zookeeper->tryRemove(committed_path, -1);
-    if (committed_code != Coordination::Error::ZOK && committed_code != Coordination::Error::ZNONODE)
-        throw zkutil::KeeperException::fromPath(committed_code, committed_path);
+        unlockSnapshotInOneTable(zookeeper, snapshot_id, toString(*table_uuid), log);
+    else
+        unlockSnapshotInAllTables(zookeeper, snapshot_id, log);
 }
 
 BackupMutablePtr BackupsWorker::openBackupForUnlockSnapshot(const BackupInfo & backup_info, const ContextPtr & context) const

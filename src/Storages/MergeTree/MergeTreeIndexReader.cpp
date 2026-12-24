@@ -159,7 +159,7 @@ void MergeTreeIndexReader::read(size_t mark, const IMergeTreeIndexCondition * co
     {
         if (part->getState() == MergeTreeDataPartState::Active)
         {
-            VectorSimilarityIndexCacheKey key{part->getDataPartStorage().getDiskName() + ":" + part->getRelativePathOfActivePart(),
+            VectorSimilarityIndexCacheKey key{part->getSchemaDependentCacheKey(part->getRelativePathOfActivePart()),
                                               index->getFileName(),
                                               mark};
             granule = vector_similarity_index_cache->getOrSet(key, load_func);

@@ -248,6 +248,11 @@ public:
     Int32 getMinMetadataVersionOfLocalParts() const;
     /// Neither the replica nor the table (the setting) is readonly.
     void assertNotReadonly() const;
+    /// The table in Keeper mounts the parts of a lightweight snapshot, which are in the directory of another table (6c). Known
+    /// after `{table}/path_on_disk` was read; this build does not open such a table (see readPathOnDisk).
+    bool isSnapshotMount() const { return is_snapshot_mount; }
+    String getSchemaCacheNamespace() const override;
+    void assertCanBeSourceOfPartitionCommands() const override;
     bool arePartsLoadedOnce() const { return parts_loaded_once; }
 
     /// Block number locks: `{table}/block_numbers/{partition_id}/block-`. Creates the partition (block_numbers/{p} and
@@ -732,7 +737,8 @@ private:
         const zkutil::ZooKeeperPtr & zookeeper, bool allow_structure_replace);
     /// The shared directory of the table, once `path_on_disk` is known: the table touches no other directory of the disk.
     void initializeSharedDirectory(const String & path_on_disk, bool table_is_visible);
-    /// Reads `path_on_disk` (and the instance of the table) and refuses a layout that is not ours (the v1 layout has `manifests` or no `path_on_disk`).
+    /// Reads `path_on_disk` (and the instance of the table) and refuses a layout that is not ours (the v1 layout has `manifests` or no `path_on_disk`)
+    /// and a table that mounts a snapshot.
     String readPathOnDisk(const zkutil::ZooKeeperPtr & zookeeper);
     /// Compares the local structure with `{table}/metadata` and `{table}/columns`; returns the version of `metadata`.
     Int32 checkTableStructure(const zkutil::ZooKeeperPtr & zookeeper, const StorageMetadataPtr & metadata_snapshot, bool strict) const;
@@ -842,6 +848,7 @@ private:
     /// The czxids of the root of the table and of this replica in Keeper: the instances this replica works with.
     int64_t table_czxid = 0;
     int64_t replica_czxid = 0;
+    std::atomic<bool> is_snapshot_mount {false};
     /// The first full load of the parts finished: reads are allowed from then on.
     std::atomic<bool> parts_loaded_once {false};
     /// The replica was away for so long that ALTER entries its parts need are gone: no reads until a complete round of the parts

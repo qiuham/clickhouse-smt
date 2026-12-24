@@ -1193,8 +1193,16 @@ String StorageSharedMergeTree::readPathOnDisk(const zkutil::ZooKeeperPtr & zooke
     const fs::path table_path = zookeeper_path;
     String path_on_disk;
     Coordination::Stat table_stat;
+    /// A table that mounts a snapshot has `snapshot_mount`, and also `manifests` for the builds that do not know `snapshot_mount`
+    /// (6c design 7.2). It must never be opened as an ordinary table: its parts are in the directory of the source table.
+    is_snapshot_mount = zookeeper->exists(table_path / SNAPSHOT_MOUNT_TABLE_NODE);
+    if (is_snapshot_mount)
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+            "The table at {} in Keeper mounts the parts of a lightweight snapshot; this version cannot open such tables yet",
+            zookeeper_path);
+
     /// Tables of the first version of this engine are not migrated (design 15.1, item 3).
-    if (!zookeeper->exists(zookeeper_path, &table_stat) || zookeeper->exists(table_path / "manifests")
+    if (!zookeeper->exists(zookeeper_path, &table_stat) || zookeeper->exists(table_path / LEGACY_MANIFESTS_TABLE_NODE)
         || !zookeeper->tryGet(table_path / "path_on_disk", path_on_disk) || path_on_disk.empty())
         throw Exception(ErrorCodes::BAD_ARGUMENTS,
             "The table at {} in Keeper is not a SharedMergeTree table of this version (no `path_on_disk`, or it has `manifests`)",
@@ -2141,6 +2149,22 @@ Int32 StorageSharedMergeTree::getMinMetadataVersionOfLocalParts() const
 bool StorageSharedMergeTree::isReadonlyBySetting() const
 {
     return (*getSettings())[MergeTreeSetting::table_readonly];
+}
+
+String StorageSharedMergeTree::getSchemaCacheNamespace() const
+{
+    /// The source table reads the same files, and its definition may be different.
+    if (isSnapshotMount())
+        return "mount:" + toString(getStorageID().uuid) + ":";
+    return {};
+}
+
+void StorageSharedMergeTree::assertCanBeSourceOfPartitionCommands() const
+{
+    if (isSnapshotMount())
+        throw Exception(ErrorCodes::TABLE_IS_PERMANENTLY_READ_ONLY,
+            "Table {} mounts the parts of a lightweight snapshot, they cannot be attached or moved to another table",
+            getStorageID().getNameForLogs());
 }
 
 void StorageSharedMergeTree::assertNotReadonly() const

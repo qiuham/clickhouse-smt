@@ -1586,6 +1586,45 @@ TEST_P(CoordinationTest, TestMultiWatches)
     }
 }
 
+/// The cleanup of the mounts of lightweight snapshots relies on this (Backups/SnapshotMountCleanup.h).
+TEST_P(CoordinationTest, TestNodesCreatedByOneMultiHaveSameCzxid)
+{
+    using namespace DB;
+    using namespace Coordination;
+
+    const auto storage_ptr = DB::KeeperStorage::create(500, "", this->keeper_context);
+    DB::KeeperStorage & storage = *storage_ptr;
+    int32_t zxid = 0;
+
+    const auto process = [&](const ZooKeeperRequestPtr & request)
+    {
+        const int32_t new_zxid = ++zxid;
+        storage.preprocessRequest(request, 1, 0, new_zxid, /*check_acl=*/true, /*digest=*/std::nullopt, /*log_idx=*/0);
+        auto responses = storage.processRequest(request, 1, new_zxid);
+        EXPECT_EQ(responses.size(), 1);
+        EXPECT_EQ(responses[0].response->error, Error::ZOK);
+        return responses[0].response;
+    };
+    const auto get_czxid = [&](const std::string & path)
+    {
+        const auto response = process(std::dynamic_pointer_cast<ZooKeeperRequest>(zkutil::makeGetRequest(path)));
+        return dynamic_cast<const GetResponse &>(*response).stat.czxid;
+    };
+
+    const Requests ops{
+        zkutil::makeCreateRequest("/table", "", zkutil::CreateMode::Persistent),
+        zkutil::makeCreateRequest("/table/child", "", zkutil::CreateMode::Persistent),
+        zkutil::makeCreateRequest("/pin", "", zkutil::CreateMode::Persistent),
+    };
+    process(std::make_shared<ZooKeeperMultiRequest>(ops, ACLs{}));
+    process(std::dynamic_pointer_cast<ZooKeeperRequest>(zkutil::makeCreateRequest("/table/later", "", zkutil::CreateMode::Persistent)));
+
+    const auto czxid = get_czxid("/table");
+    EXPECT_EQ(get_czxid("/table/child"), czxid);
+    EXPECT_EQ(get_czxid("/pin"), czxid);
+    EXPECT_NE(get_czxid("/table/later"), czxid);
+}
+
 TEST_P(CoordinationTest, TestCheckStat)
 {
     using namespace DB;

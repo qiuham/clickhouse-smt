@@ -6,6 +6,7 @@
 
 #include <Backups/BackupEntryFromSnapshot.h>
 #include <Backups/SnapshotCommon.h>
+#include <Backups/SnapshotMountCleanup.h>
 
 using namespace DB;
 
@@ -139,6 +140,7 @@ TEST(LightweightSnapshot, ServiceNodes)
     EXPECT_TRUE(isSnapshotServiceNode("in_progress"));
     EXPECT_TRUE(isSnapshotServiceNode("committed"));
     EXPECT_TRUE(isSnapshotServiceNode("commit_mutex"));
+    EXPECT_TRUE(isSnapshotServiceNode("mount_creating"));
     EXPECT_FALSE(isSnapshotServiceNode("f5728353-44bb-4575-85e8-28deb893657a"));
     EXPECT_FALSE(isSnapshotServiceNode("in_progress_"));
 }
@@ -325,6 +327,193 @@ TEST(LightweightSnapshot, RemoteCandidate)
 
     /// An entry that already references an object isn't replaced again.
     EXPECT_FALSE(isSnapshotRemoteCandidate(std::make_shared<BackupEntryFromSnapshot>("key", 10, "endpoint", "bucket", DataSourceDescription{})));
+}
+
+/// 6c (design 5): the records of the mounts and the judgement of a pin.
+
+namespace
+{
+
+const String mount_a = "aaaaaaaa-0000-4000-8000-000000000001";
+const String mount_b = "bbbbbbbb-0000-4000-8000-000000000002";
+const String source_uuid = "f5728353-44bb-4575-85e8-28deb893657a";
+
+SnapshotMountSourceInfo makeSourceInfo(const String & mount_id)
+{
+    SnapshotMountSourceInfo info;
+    info.mount_id = mount_id;
+    info.snapshot_id = "s1";
+    info.committed_czxid = 42;
+    info.backup_uuid = "cccccccc-0000-4000-8000-000000000003";
+    info.source_table_uuid = source_uuid;
+    info.source_path_on_disk = "shared_merge_tree/x";
+    info.metadata_type = "Keeper";
+    info.metadata_zookeeper_name = "default";
+    info.metadata_zookeeper_path = "/clickhouse/disks/s3";
+    info.object_storage_type = "S3";
+    info.objects_namespace = "bucket";
+    info.endpoint = "https://s3.example/data";
+    return info;
+}
+
+}
+
+TEST(LightweightSnapshot, MountHolderRecord)
+{
+    const String name = snapshotMountHolderName(mount_a);
+    EXPECT_EQ(name, "@mount-" + mount_a);
+    /// The builds before 6c rely on this to leave the parent of a holder alone.
+    EXPECT_FALSE(isValidSnapshotId(name));
+    EXPECT_EQ(tryGetMountIdFromHolderName(name), mount_a);
+    EXPECT_FALSE(tryGetMountIdFromHolderName("@mount-"));
+    EXPECT_FALSE(tryGetMountIdFromHolderName("@mount-x"));
+    EXPECT_FALSE(tryGetMountIdFromHolderName("@mount-AAAAAAAA-0000-4000-8000-000000000001"));
+    EXPECT_FALSE(tryGetMountIdFromHolderName(mount_a));
+
+    const String data = serializeSnapshotMountHolder({"s1", mount_a});
+    EXPECT_EQ(data, "format version: 1\nsnapshot_id: s1\nmount_id: " + mount_a + "\n");
+    const auto parsed = tryParseSnapshotMountHolder(name, data);
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->snapshot_id, "s1");
+    EXPECT_EQ(parsed->mount_id, mount_a);
+
+    /// The name and the data must name the same mount.
+    EXPECT_FALSE(tryParseSnapshotMountHolder(snapshotMountHolderName(mount_b), data));
+    EXPECT_FALSE(tryParseSnapshotMountHolder(name, ""));
+    EXPECT_FALSE(tryParseSnapshotMountHolder(name, data + "x"));
+    EXPECT_FALSE(tryParseSnapshotMountHolder(name, data.substr(0, data.size() - 1)));
+    EXPECT_FALSE(tryParseSnapshotMountHolder(name, "format version: 2\nsnapshot_id: s1\nmount_id: " + mount_a + "\n"));
+    EXPECT_FALSE(tryParseSnapshotMountHolder(name, "format version: 1\nmount_id: " + mount_a + "\nsnapshot_id: s1\n"));
+    EXPECT_FALSE(tryParseSnapshotMountHolder(name, serializeSnapshotMountHolder({"a/b", mount_a})));
+}
+
+TEST(LightweightSnapshot, MountGuardAndPinRecords)
+{
+    const auto guard = tryParseSnapshotMountGuard(serializeSnapshotMountGuard({"s1"}));
+    ASSERT_TRUE(guard.has_value());
+    EXPECT_EQ(guard->snapshot_id, "s1");
+    EXPECT_FALSE(tryParseSnapshotMountGuard(""));
+    EXPECT_FALSE(tryParseSnapshotMountGuard(serializeSnapshotMountGuard({""})));
+
+    /// A name may hold any characters.
+    const SnapshotMountPin pin{source_uuid, "/clickhouse/tables/a\\b", "db.`x\ny`"};
+    const auto parsed = tryParseSnapshotMountPin(serializeSnapshotMountPin(pin));
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->source_table_uuid, pin.source_table_uuid);
+    EXPECT_EQ(parsed->mounted_zookeeper_path, pin.mounted_zookeeper_path);
+    EXPECT_EQ(parsed->mounted_table_name, pin.mounted_table_name);
+    EXPECT_FALSE(tryParseSnapshotMountPin(serializeSnapshotMountPin({"x", "/t", "n"})));
+    for (const auto * path : {"", "/", "t", "/t/", "//t", "/a//b", "/a/../b", "/a/./b", "/..", "/."})
+        EXPECT_FALSE(tryParseSnapshotMountPin(serializeSnapshotMountPin({source_uuid, path, "n"})));
+    /// An unknown escape sequence.
+    EXPECT_FALSE(tryParseSnapshotMountPin(
+        "format version: 1\nsource_table_uuid: " + source_uuid + "\nmounted_zookeeper_path: /t\nmounted_table_name: a\\t\n"));
+}
+
+TEST(LightweightSnapshot, MountSourceInfoRecord)
+{
+    auto info = makeSourceInfo(mount_a);
+    const String data = serializeSnapshotMountSourceInfo(info);
+    const auto parsed = tryParseSnapshotMountSourceInfo(data);
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->mount_id, mount_a);
+    EXPECT_EQ(parsed->committed_czxid, 42);
+    EXPECT_EQ(serializeSnapshotMountSourceInfo(*parsed), data);
+
+    /// A snapshot whose files are all inline has no endpoint.
+    info.endpoint = "";
+    EXPECT_TRUE(tryParseSnapshotMountSourceInfo(serializeSnapshotMountSourceInfo(info)));
+
+    info = makeSourceInfo(mount_a);
+    info.committed_czxid = 0;
+    EXPECT_FALSE(tryParseSnapshotMountSourceInfo(serializeSnapshotMountSourceInfo(info)));
+    info = makeSourceInfo("not-a-uuid");
+    EXPECT_FALSE(tryParseSnapshotMountSourceInfo(serializeSnapshotMountSourceInfo(info)));
+    info = makeSourceInfo(mount_a);
+    info.source_path_on_disk += "/";
+    EXPECT_FALSE(tryParseSnapshotMountSourceInfo(serializeSnapshotMountSourceInfo(info)));
+    for (const auto * bad : {"../x", "a/../b", "a//b", "a/./b", "/a", "a/"})
+    {
+        auto copy = makeSourceInfo(mount_a);
+        copy.source_path_on_disk = bad;
+        EXPECT_FALSE(tryParseSnapshotMountSourceInfo(serializeSnapshotMountSourceInfo(copy)).has_value());
+    }
+    for (const auto * bad : {"//x", "/a//b", "/a/../b", "/a/./b", "/a/"})
+    {
+        auto copy = makeSourceInfo(mount_a);
+        copy.metadata_zookeeper_path = bad;
+        EXPECT_FALSE(tryParseSnapshotMountSourceInfo(serializeSnapshotMountSourceInfo(copy)).has_value());
+    }
+}
+
+TEST(LightweightSnapshot, MountPinState)
+{
+    using State = SnapshotMountPinState;
+    using Node = SnapshotMountTableState::Node;
+    constexpr int64_t pin_czxid = 100;
+    const auto judge = [&](const SnapshotMountTableState & state) { return computeSnapshotMountPinState("s1", mount_a, pin_czxid, state); };
+
+    SnapshotMountTableState state;
+    EXPECT_EQ(judge(state), State::TableRemoved);
+
+    state.table = Node{pin_czxid, 0, 0};
+    EXPECT_EQ(judge(state), State::NotMountedTable);
+
+    /// `snapshot_mount` that cannot be parsed is not understood, so nothing is removed.
+    state.mount = Node{pin_czxid, 0, 0};
+    EXPECT_EQ(judge(state), State::Valid);
+
+    state.source_info = makeSourceInfo(mount_b);
+    EXPECT_EQ(judge(state), State::Contradiction);
+    state.table->czxid = state.mount->czxid = pin_czxid + 1;
+    EXPECT_EQ(judge(state), State::ReplacedByNewMount);
+
+    /// The same `mount_id`, but another czxid of any of the two nodes, or another snapshot.
+    state.source_info = makeSourceInfo(mount_a);
+    EXPECT_EQ(judge(state), State::Contradiction);
+    state.table->czxid = pin_czxid;
+    EXPECT_EQ(judge(state), State::Contradiction);
+    state.mount->czxid = pin_czxid;
+    state.source_info->snapshot_id = "s2";
+    EXPECT_EQ(judge(state), State::Contradiction);
+    state.source_info->snapshot_id = "s1";
+
+    /// DROP.
+    state.dropped = Node{200, 0, 0};
+    EXPECT_EQ(judge(state), State::DropInterrupted);
+    state.drop_lock_exists = true;
+    EXPECT_EQ(judge(state), State::BeingDropped);
+    state.drop_lock_exists = false;
+    state.replicas_node = Node{pin_czxid, 0, 0};
+    EXPECT_EQ(judge(state), State::Valid);
+    state.dropped.reset();
+    EXPECT_EQ(judge(state), State::NoReplicas);
+    state.ready_exists = true;
+    EXPECT_EQ(judge(state), State::NoReplicas);
+    state.ready_exists = false;
+    state.creating_exists = true;
+    EXPECT_EQ(judge(state), State::Valid);
+    state.creating_exists = false;
+    state.replicas_node.reset();
+    EXPECT_EQ(judge(state), State::BeingDropped);
+    state.replicas_node = Node{pin_czxid, 0, 0};
+
+    /// Replicas that were only registered.
+    SnapshotMountTableState::Replica replica;
+    replica.name = "r1";
+    replica.host = Node{pin_czxid, 0, 0};
+    replica.never_activated = true;
+    state.replicas = {replica, replica};
+    EXPECT_EQ(judge(state), State::NeverActivated);
+    state.creating_exists = true;
+    EXPECT_EQ(judge(state), State::Valid);
+    state.creating_exists = false;
+    /// The data was published: another replica may still be activated.
+    state.ready_exists = true;
+    EXPECT_EQ(judge(state), State::Valid);
+    state.ready_exists = false;
+    state.replicas[1].never_activated = false;
+    EXPECT_EQ(judge(state), State::Valid);
 }
 
 #endif

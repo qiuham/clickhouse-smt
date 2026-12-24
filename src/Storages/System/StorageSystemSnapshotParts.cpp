@@ -83,22 +83,32 @@ void StorageSystemSnapshotParts::fillData(MutableColumns & res_columns, ContextP
 
             /// Two passes (agy P1.10): first the id legality of every child (any unknown child degrades the whole part and
             /// emits no row), only then the record parsing (a bad record or a size disagreement is a whole-query error).
+            /// The holders of mounted tables are not snapshots: they are not counted, and a malformed one is an unknown child.
             bool degraded = false;
-            for (const String & sid : children)
+            Strings snapshot_ids;
+            for (const String & child : children)
             {
-                if (!isValidSnapshotId(sid))
+                if (isValidSnapshotId(child))
                 {
-                    degraded = true;
-                    LOG_WARNING(log, "Unknown child '{}' under {}; the part is not counted", sid, parent_path);
-                    break;
+                    snapshot_ids.push_back(child);
+                    continue;
                 }
+                if (tryGetMountIdFromHolderName(child))
+                {
+                    String data;
+                    if (!zookeeper->tryGet(parent_path + "/" + child, data) || tryParseSnapshotMountHolder(child, data))
+                        continue;
+                }
+                degraded = true;
+                LOG_WARNING(log, "Unknown child '{}' under {}; the part is not counted", child, parent_path);
+                break;
             }
             if (degraded)
                 continue;
 
             UInt64 valid_count = 0;
             std::optional<SnapshotLockRecord> sizes;
-            for (const String & sid : children)
+            for (const String & sid : snapshot_ids)
             {
                 String data;
                 Coordination::Stat stat;

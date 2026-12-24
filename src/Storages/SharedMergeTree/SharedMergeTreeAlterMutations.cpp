@@ -593,6 +593,8 @@ CancellationCode StorageSharedMergeTree::killMutation(const String & mutation_id
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::killMutation");
     assertWritableForAlter();
+    /// Mutations do not run while the table is readonly by its setting, and their entries are not changed either.
+    assertNotReadonly();
     LOG_INFO(log, "Killing mutation {}", mutation_id);
     auto code = mutations.kill(getZooKeeper(), mutation_id);
     /// The kill is in the local view before the next query (stateless fix plan item 12).

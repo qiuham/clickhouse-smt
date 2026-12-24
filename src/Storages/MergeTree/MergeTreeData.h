@@ -722,6 +722,10 @@ public:
     void refreshDataParts(UInt64 interval_milliseconds);
     void refreshDataPartsOnce(UInt64 interval_milliseconds);
 
+    /// The prefix of the keys of this table in the caches of deserialized objects that depend on the table definition
+    /// (IMergeTreeDataPart::getSchemaDependentCacheKey). Empty unless the table reads the part files of another table.
+    virtual String getSchemaCacheNamespace() const { return {}; }
+
     /// Returns a pointer to primary index cache if it is enabled.
     PrimaryIndexCachePtr getPrimaryIndexCache() const;
 
@@ -1223,6 +1227,9 @@ public:
     /// Tables structure should be locked.
     MergeTreeData & checkStructureAndGetMergeTreeData(const StoragePtr & source_table, const StorageMetadataPtr & src_snapshot, const StorageMetadataPtr & my_snapshot) const;
     MergeTreeData & checkStructureAndGetMergeTreeData(IStorage & source_table, const StorageMetadataPtr & src_snapshot, const StorageMetadataPtr & my_snapshot) const;
+
+    /// Throws if the parts of this table cannot be attached or moved to another table (called by the check above).
+    virtual void assertCanBeSourceOfPartitionCommands() const { }
 
     /// Level for a part adopted from `source_data` (ATTACH/REPLACE PARTITION FROM, CLONE AS,
     /// MOVE PARTITION TO TABLE). Preserve the source level only when this table merges parts

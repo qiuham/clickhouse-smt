@@ -583,6 +583,11 @@ public:
     /// the name of part when it was or will be in Active state.
     String getRelativePathOfActivePart() const;
 
+    /// The key of `path` (a path of this part) in the caches of deserialized objects that depend on the definition of the table:
+    /// the primary index, the vector similarity index and the text index. Two tables that read the same files must not share them
+    /// (see MergeTreeData::getSchemaCacheNamespace). The caches of the raw data (marks, uncompressed blocks) do not use it.
+    String getSchemaDependentCacheKey(const String & path) const;
+
     bool isProjectionPart() const { return parent_part != nullptr; }
 
     void setPatchPartIndex(PatchPartIndex patch_part_index_);

@@ -704,7 +704,7 @@ IMergeTreeDataPart::IndexPtr IMergeTreeDataPart::tryGetIndex() const
 
 IMergeTreeDataPart::IndexPtr IMergeTreeDataPart::loadIndexToCache(PrimaryIndexCache & index_cache) const
 {
-    auto key = PrimaryIndexCache::hash(getDataPartStorage().getDiskName() + ":" + getRelativePathOfActivePart());
+    auto key = PrimaryIndexCache::hash(getSchemaDependentCacheKey(getRelativePathOfActivePart()));
     auto callback = [this] { return loadIndex(); };
     return index_cache.getOrSet(key, callback);
 }
@@ -715,7 +715,7 @@ void IMergeTreeDataPart::moveIndexToCache(PrimaryIndexCache & index_cache)
     if (!index)
         return;
 
-    auto key = PrimaryIndexCache::hash(getDataPartStorage().getDiskName() + ":" + getRelativePathOfActivePart());
+    auto key = PrimaryIndexCache::hash(getSchemaDependentCacheKey(getRelativePathOfActivePart()));
     index_cache.set(key, std::const_pointer_cast<Index>(index));
     index.reset();
 
@@ -728,7 +728,7 @@ void IMergeTreeDataPart::removeIndexFromCache(PrimaryIndexCache * index_cache) c
     if (!index_cache)
         return;
 
-    auto key = PrimaryIndexCache::hash(getDataPartStorage().getDiskName() + ":" + getRelativePathOfActivePart());
+    auto key = PrimaryIndexCache::hash(getSchemaDependentCacheKey(getRelativePathOfActivePart()));
     index_cache->remove(key);
 }
 
@@ -740,7 +740,7 @@ void IMergeTreeDataPart::removeFromVectorIndexCache(VectorSimilarityIndexCache *
     if (!vector_similarity_index_cache)
         return;
 
-    vector_similarity_index_cache->removeEntriesFromCache(getDataPartStorage().getDiskName() + ":" + getRelativePathOfActivePart());
+    vector_similarity_index_cache->removeEntriesFromCache(getSchemaDependentCacheKey(getRelativePathOfActivePart()));
 }
 
 void IMergeTreeDataPart::setIndex(Columns index_columns)
@@ -2817,6 +2817,11 @@ std::optional<String> IMergeTreeDataPart::getRelativePathForDetachedPart(const S
 String IMergeTreeDataPart::getRelativePathOfActivePart() const
 {
     return fs::path(getDataPartStorage().getFullRootPath()) / name / "";
+}
+
+String IMergeTreeDataPart::getSchemaDependentCacheKey(const String & path) const
+{
+    return storage.getSchemaCacheNamespace() + getDataPartStorage().getDiskName() + ":" + path;
 }
 
 void IMergeTreeDataPart::renameToDetached(const String & prefix, bool ignore_error)
