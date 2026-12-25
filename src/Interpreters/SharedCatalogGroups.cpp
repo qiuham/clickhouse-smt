@@ -11,6 +11,8 @@
 #include <Common/quoteString.h>
 #include <base/sort.h>
 
+#include <algorithm>
+#include <iterator>
 #include <set>
 #include <string_view>
 #include <tuple>
@@ -257,6 +259,43 @@ std::vector<CatalogPlan::Target> makeCatalogUndropTargets(
             "Table {} ({}) is being dropped, has been dropped, or the database engine does not support UNDROP", backQuote(table_name), uuid);
     checkIsNotInnerTable(state, *object, "undrop");
     return makeRestoreTargets(state, *object);
+}
+
+std::vector<CatalogPlan::Target> makeCatalogRenameTargets(
+    const CatalogTargetState & state, const UUID & uuid, const UUID & new_database_uuid, const String & new_name)
+{
+    const auto object = getObject(state, uuid);
+    const auto & record = object->record;
+    if (record.isDatabase() || record.stage != CatalogObjectStage::Created)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Object {} (`{}`) cannot be renamed, it is {}", uuid, record.name, toText(record.stage));
+    checkIsNotInnerTable(state, *object, "rename");
+
+    std::vector<CatalogPlan::Target> targets;
+    targets.push_back(makeTarget(*object, CatalogObjectStage::Created));
+    targets.back().after->name = new_name;
+    targets.back().after->parent_uuid = new_database_uuid;
+    if (record.parent_uuid == new_database_uuid)
+        return targets;
+
+    /// Also the temporary table of a refresh: the group is always in one database.
+    for (const auto & [_, inner] : state.objects)
+    {
+        if (inner->record.main_uuid != uuid || inner->record.stage != CatalogObjectStage::Created)
+            continue;
+        targets.push_back(makeTarget(*inner, CatalogObjectStage::Created));
+        targets.back().after->parent_uuid = new_database_uuid;
+    }
+    return targets;
+}
+
+std::vector<CatalogPlan::Target> makeCatalogExchangeTargets(const CatalogTargetState & state, const UUID & first, const UUID & second)
+{
+    const auto first_object = getObject(state, first);
+    const auto second_object = getObject(state, second);
+    auto targets = makeCatalogRenameTargets(state, first, second_object->record.parent_uuid, second_object->record.name);
+    auto others = makeCatalogRenameTargets(state, second, first_object->record.parent_uuid, first_object->record.name);
+    std::ranges::move(others, std::back_inserter(targets));
+    return targets;
 }
 
 CatalogPlan::Target makeCatalogDataVerifiedTarget(const CatalogTargetState & state, const CatalogObject & object, UInt64 now)

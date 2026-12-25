@@ -73,6 +73,7 @@ struct ContextSharedPart;
 #if CLICKHOUSE_CLOUD
 struct SnapshotMountProvenance;
 struct SharedCatalogDDL;
+class SharedCatalogQueryNames;
 class StatelessWorkersProvider;
 class SharedMergeTreeServerThread;
 class SnapshotDeadLockReclaimer;
@@ -764,6 +765,8 @@ protected:
 #if CLICKHOUSE_CLOUD
     /// The same for the Shared Catalog. Every copy of the context must have it.
     std::shared_ptr<const SharedCatalogDDL> shared_catalog_ddl;
+    /// Of a SELECT, see SharedCatalogQueryNames. The copies of the context share it.
+    std::shared_ptr<SharedCatalogQueryNames> shared_catalog_query_names;
 #endif
     std::optional<UUID> parent_table_uuid; /// See comment on setParentTable().
     StopToken ddl_query_cancellation; // See comment on setDDLQueryCancellation().
@@ -816,6 +819,8 @@ public:
     static ContextMutablePtr createGlobal(ContextSharedPart * shared_part);
     static ContextMutablePtr createCopy(const ContextWeakPtr & other);
     static ContextMutablePtr createCopy(const ContextMutablePtr & other);
+    /// For a SELECT: all its tables in the Shared Catalog are found by the names of one moment (keepSharedCatalogNames).
+    static ContextMutablePtr createCopyForSelect(const ContextPtr & other);
     static ContextMutablePtr createCopy(const ContextPtr & other);
     static SharedContextHolder createShared();
 
@@ -1265,6 +1270,10 @@ public:
     /// Only for the queries that the Shared Catalog itself executes, and for the tables that it creates by their records.
     void setSharedCatalogDDL(std::shared_ptr<const SharedCatalogDDL> ddl) { shared_catalog_ddl = std::move(ddl); }
     const std::shared_ptr<const SharedCatalogDDL> & getSharedCatalogDDL() const { return shared_catalog_ddl; }
+    /// From now on this context and its copies find the tables of the Shared Catalog by the names of one moment. Does nothing if it is so already.
+    void keepSharedCatalogNames();
+    void setSharedCatalogQueryNames(std::shared_ptr<SharedCatalogQueryNames> names) { shared_catalog_query_names = std::move(names); }
+    const std::shared_ptr<SharedCatalogQueryNames> & getSharedCatalogQueryNames() const { return shared_catalog_query_names; }
     std::shared_ptr<StatelessWorkersProvider> getStatelessWorkersProvider() const;
     /// The server-wide threads of SharedMergeTree (PartsKillerThread, SnapshotCleanerThread): created when the first table asks
     /// for them, stopped and destroyed by the shutdown of the server (as the schedule pools).

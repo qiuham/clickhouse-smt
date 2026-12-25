@@ -70,7 +70,7 @@ InterpreterSelectIntersectExceptQuery::InterpreterSelectIntersectExceptQuery(
     const ASTPtr & query_ptr_,
     ContextPtr context_,
     const SelectQueryOptions & options_)
-    :InterpreterSelectIntersectExceptQuery(query_ptr_, Context::createCopy(context_), options_)
+    :InterpreterSelectIntersectExceptQuery(query_ptr_, Context::createCopyForSelect(context_), options_)
 {
 }
 

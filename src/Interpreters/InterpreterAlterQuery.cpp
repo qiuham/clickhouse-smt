@@ -550,18 +550,22 @@ BlockIO InterpreterAlterQuery::executeToTable(const ASTAlterQuery & alter)
     if (!UserDefinedSQLFunctionFactory::instance().empty())
         UserDefinedSQLFunctionVisitor::visit(query_ptr, getContext());
 
-    auto table_id = getContext()->tryResolveStorageID(alter);
+    StorageID table_id = StorageID::createEmpty();
     StoragePtr table;
-
-    if (table_id)
+    auto resolve_table = [&]
     {
+        table_id = getContext()->tryResolveStorageID(alter);
+        if (!table_id)
+            return;
         query_ptr->as<ASTAlterQuery &>().setDatabase(table_id.database_name);
         /// Resolve once here so every branch below validates against the real structure instead of
         /// the columns-only metadata a lazily loaded table reports.
         table = resolveStorageProxyLoading(DatabaseCatalog::instance().tryGetTable(table_id, getContext()));
-    }
+    };
+    resolve_table();
 
-    if (!alter.cluster.empty() && !maybeRemoveOnCluster(query_ptr, getContext()))
+    const bool has_cluster = !alter.cluster.empty();
+    if (has_cluster && !maybeRemoveOnCluster(query_ptr, getContext()))
     {
         /// NOLINT(storage-cast): `table` is resolved above.
         if (table && table->as<StorageKeeperMap>())
@@ -612,6 +616,11 @@ BlockIO InterpreterAlterQuery::executeToTable(const ASTAlterQuery & alter)
 
         return executeDDLQueryOnCluster(query_ptr, getContext(), params);
     }
+#if CLICKHOUSE_CLOUD
+    /// maybeRemoveOnCluster waits until this server knows what the others have created.
+    if (has_cluster && !table)
+        resolve_table();
+#endif
 
     getContext()->checkAccess(getRequiredAccess(table));
     checkNoRowPolicyForExport(alter, getContext()->resolveDatabase(alter.getDatabase()), getContext());
@@ -700,7 +709,7 @@ BlockIO InterpreterAlterQuery::executeToDatabase(const ASTAlterQuery & alter)
             throw Exception(ErrorCodes::LOGICAL_ERROR, "Wrong parameter type in ALTER DATABASE query");
     }
 
-    if (!alter.cluster.empty())
+    if (!alter.cluster.empty() && !maybeRemoveOnCluster(query_ptr, getContext()))
     {
         DDLQueryOnClusterParams params;
         params.access_to_check = getRequiredAccess(nullptr);

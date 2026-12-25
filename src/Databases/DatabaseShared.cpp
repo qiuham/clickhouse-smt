@@ -5,6 +5,7 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/DDLGuard.h>
 #include <Interpreters/DatabaseCatalog.h>
+#include <Interpreters/SharedCatalogAlter.h>
 #include <Interpreters/SharedCatalogDDL.h>
 #include <Interpreters/SharedCatalogEngines.h>
 #include <Interpreters/SharedCatalogPublished.h>
@@ -50,28 +51,43 @@ DatabaseShared::DatabaseShared(const String & name_, const UUID & uuid_)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "A Shared database has no UUID");
 }
 
-const SharedCatalogPublishedObject * DatabaseShared::tryGetPublished(const SharedCatalogSnapshot * snapshot, const String & table_name) const
+std::optional<SharedCatalogPublishedObject> DatabaseShared::tryGetPublished(const String & table_name, const ContextPtr & context) const
 {
-    return snapshot ? snapshot->tryGetTable(uuid, table_name) : nullptr;
+    const auto [snapshot, names] = DatabaseCatalog::instance().getSharedCatalogSnapshotAndNames(context);
+    if (!snapshot)
+        return std::nullopt;
+    const auto table_uuid = names->tryGetTable(uuid, table_name);
+    const auto * table = table_uuid ? snapshot->tryGet(*table_uuid) : nullptr;
+    return table ? std::make_optional(*table) : std::nullopt;
 }
 
-bool DatabaseShared::isTableExist(const String & name, ContextPtr) const
+template <typename Function>
+void DatabaseShared::forEachPublished(const ContextPtr & context, Function && function) const
+{
+    const auto [snapshot, names] = DatabaseCatalog::instance().getSharedCatalogSnapshotAndNames(context);
+    if (!snapshot)
+        return;
+    if (const auto tables = names->tables.find(uuid); tables != names->tables.end())
+        for (const auto & [name, table_uuid] : tables->second)
+            if (const auto * table = snapshot->tryGet(table_uuid))
+                function(name, *table);
+}
+
+bool DatabaseShared::isTableExist(const String & name, ContextPtr context) const
 {
     /// Also if it is broken: its name is taken.
-    return tryGetPublished(DatabaseCatalog::instance().getSharedCatalogSnapshot().get(), name) != nullptr;
+    return tryGetPublished(name, context).has_value();
 }
 
-StoragePtr DatabaseShared::tryGetTable(const String & name, ContextPtr) const
+StoragePtr DatabaseShared::tryGetTable(const String & name, ContextPtr context) const
 {
-    const auto snapshot = DatabaseCatalog::instance().getSharedCatalogSnapshot();
-    const auto * table = tryGetPublished(snapshot.get(), name);
+    const auto table = tryGetPublished(name, context);
     return table ? table->storage : nullptr;
 }
 
 StoragePtr DatabaseShared::getTable(const String & name, ContextPtr context) const
 {
-    const auto snapshot = DatabaseCatalog::instance().getSharedCatalogSnapshot();
-    if (const auto * table = tryGetPublished(snapshot.get(), name))
+    if (const auto table = tryGetPublished(name, context))
     {
         if (!table->storage)
             throw makeUnavailableTableException(*table, getDatabaseName());
@@ -82,21 +98,19 @@ StoragePtr DatabaseShared::getTable(const String & name, ContextPtr context) con
 
 UUID DatabaseShared::tryGetTableUUID(const String & table_name) const
 {
-    const auto snapshot = DatabaseCatalog::instance().getSharedCatalogSnapshot();
-    const auto * table = tryGetPublished(snapshot.get(), table_name);
+    const auto table = tryGetPublished(table_name, /*context=*/ nullptr);
     return table ? table->object->identity.uuid : UUIDHelpers::Nil;
 }
 
 DatabaseTablesIteratorPtr DatabaseShared::getTablesIterator(
-    ContextPtr, const FilterByNameFunction & filter_by_table_name, bool) const
+    ContextPtr context, const FilterByNameFunction & filter_by_table_name, bool) const
 {
     Tables tables;
-    if (const auto snapshot = DatabaseCatalog::instance().getSharedCatalogSnapshot())
-        if (const auto names = snapshot->tables.find(uuid); names != snapshot->tables.end())
-            for (const auto & [name, table_uuid] : names->second)
-                if (!filter_by_table_name || filter_by_table_name(name))
-                    if (const auto * table = snapshot->tryGet(table_uuid); table && table->storage)
-                        tables.emplace(name, table->storage);
+    forEachPublished(context, [&](const String & name, const SharedCatalogPublishedObject & table)
+    {
+        if (table.storage && (!filter_by_table_name || filter_by_table_name(name)))
+            tables.emplace(name, table.storage);
+    });
     return std::make_unique<SharedDatabaseTablesSnapshotIterator>(DatabaseTablesSnapshotIterator(std::move(tables), getDatabaseName()));
 }
 
@@ -110,13 +124,10 @@ std::vector<LightWeightTableDetails> DatabaseShared::getLightweightTablesIterato
     return result;
 }
 
-VectorWithMemoryTracking<String> DatabaseShared::getAllTableNames(ContextPtr) const
+VectorWithMemoryTracking<String> DatabaseShared::getAllTableNames(ContextPtr context) const
 {
     VectorWithMemoryTracking<String> result;
-    if (const auto snapshot = DatabaseCatalog::instance().getSharedCatalogSnapshot())
-        if (const auto names = snapshot->tables.find(uuid); names != snapshot->tables.end())
-            for (const auto & [name, _] : names->second)
-                result.emplace_back(name);
+    forEachPublished(context, [&](const String & name, const SharedCatalogPublishedObject &) { result.emplace_back(name); });
     return result;
 }
 
@@ -125,14 +136,13 @@ bool DatabaseShared::empty() const
     const auto snapshot = DatabaseCatalog::instance().getSharedCatalogSnapshot();
     if (!snapshot)
         return true;
-    const auto names = snapshot->tables.find(uuid);
-    return names == snapshot->tables.end() || names->second.empty();
+    const auto tables = snapshot->names->tables.find(uuid);
+    return tables == snapshot->names->tables.end() || tables->second.empty();
 }
 
 time_t DatabaseShared::getObjectMetadataModificationTime(const String & table_name) const
 {
-    const auto snapshot = DatabaseCatalog::instance().getSharedCatalogSnapshot();
-    const auto * table = tryGetPublished(snapshot.get(), table_name);
+    const auto table = tryGetPublished(table_name, /*context=*/ nullptr);
     return table ? static_cast<time_t>(table->object->record.create_time) : 0;
 }
 
@@ -162,11 +172,16 @@ void DatabaseShared::createTable(ContextPtr context, const String & table_name, 
     object->setStorage(table, getObjectDefinitionFromCreateQuery(query));
 }
 
-void DatabaseShared::alterTable(ContextPtr context, const StorageID & table_id, const StorageInMemoryMetadata &, bool)
+void DatabaseShared::alterTable(ContextPtr context, const StorageID & table_id, const StorageInMemoryMetadata & metadata, bool)
 {
-    if (context->getClientInfo().is_shared_catalog_internal)
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "ALTER of table {} in a Shared database is not implemented yet", table_id.getNameForLogs());
-    LOG_TRACE(log, "The structure of table {} follows the one in Keeper, its definition is in the Shared Catalog", table_id.getNameForLogs());
+    if (const auto ddl = context->getSharedCatalogDDL(); ddl && ddl->is_initial)
+    {
+        if (!ddl->table_alter || ddl->table_alter->getTableUUID() != table_id.uuid)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Table {} is altered outside of a query of the Shared Catalog", table_id.getNameForLogs());
+        ddl->table_alter->commit(metadata, context);
+        return;
+    }
+    LOG_TRACE(log, "Table {} was changed in memory, its definition is in the Shared Catalog", table_id.getNameForLogs());
 }
 
 void DatabaseShared::throwOnlyByCatalog(std::string_view what) const
@@ -226,8 +241,7 @@ String DatabaseShared::getDataPathOfTable(const ASTCreateQuery & query)
 
 String DatabaseShared::getTableDataPath(const String & table_name) const
 {
-    const auto snapshot = DatabaseCatalog::instance().getSharedCatalogSnapshot();
-    const auto * table = tryGetPublished(snapshot.get(), table_name);
+    const auto table = tryGetPublished(table_name, /*context=*/ nullptr);
     if (!table || !isSharedMergeTreeEngine(table->object->record.engine))
         return {};
     return DatabaseCatalog::getStoreDirPath(table->object->identity.uuid) / "";
@@ -292,11 +306,10 @@ ASTPtr DatabaseShared::getCreateDatabaseQueryImpl() const
     return create;
 }
 
-ASTPtr DatabaseShared::getCreateTableQueryImpl(const String & table_name, ContextPtr, bool throw_on_error) const
+ASTPtr DatabaseShared::getCreateTableQueryImpl(const String & table_name, ContextPtr context, bool throw_on_error) const
 {
     /// From the record, so it is there also for a table that is broken on this server.
-    const auto snapshot = DatabaseCatalog::instance().getSharedCatalogSnapshot();
-    const auto * table = tryGetPublished(snapshot.get(), table_name);
+    const auto table = tryGetPublished(table_name, context);
     if (!table)
     {
         if (throw_on_error)

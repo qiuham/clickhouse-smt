@@ -45,6 +45,7 @@ public:
     /// The storage and its definition, which is final only now: the storage may have added something to it.
     void setStorage(StoragePtr storage_, String create_query_);
     StoragePtr getStorage() const;
+    String getCreateQuery() const;
 
     int64_t createRoot(const CatalogStore & store, const SharedMergeTreeInstance & instance, const Coordination::Requests & create_root);
     /// Does nothing if the lock is of the current session. Throws ABORTED if the INTENTION was cleaned up.
@@ -138,6 +139,8 @@ private:
     std::map<UUID, Entry> entries TSA_GUARDED_BY(mutex);
 };
 
+class CatalogTableAlter;
+
 /// In the context of a query that the catalog itself executes, and of the creation of a table by its record (G23 design 3.3).
 struct SharedCatalogDDL
 {
@@ -146,6 +149,8 @@ struct SharedCatalogDDL
     bool is_initial = false;
     /// Initial only. Weak: the storages keep copies of the context, and they must not keep other storages.
     std::weak_ptr<CatalogPendingSet> pending;
+    /// Initial only: ALTER of a table.
+    std::shared_ptr<CatalogTableAlter> table_alter;
     /// Not initial only: what is being created.
     CatalogObjectPtr replayed;
 
@@ -163,6 +168,10 @@ using SharedCatalogDDLPtr = std::shared_ptr<const SharedCatalogDDL>;
 /// The replica name in the arguments of the engine: every server must get its own one from it, and the catalog must know whose it is.
 /// Throws BAD_ARGUMENTS.
 void checkReplicaNameArgumentInSharedDatabase(const String & replica_name);
+/// The query for the inner interpreter. The outer one has normalized it, and where there was nothing it has left empty lists, which mean
+/// something else than no lists: "a table without columns" instead of "the columns are found out by the engine". A Replicated database gets
+/// rid of them because it sends the query as a text.
+ASTPtr cloneNormalizedCreateQuery(const ASTPtr & query);
 /// The only shard of the catalog.
 inline constexpr auto SHARED_CATALOG_SHARD_NAME = "default";
 

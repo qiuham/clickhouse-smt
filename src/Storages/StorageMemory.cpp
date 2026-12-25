@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <Common/CurrentThread.h>
 #include <Common/Exception.h>
 #include <Core/Settings.h>
@@ -435,10 +436,30 @@ void StorageMemory::alter(const DB::AlterCommands & params, DB::ContextPtr conte
     /// Check that the resulting metadata does not exceed max_query_size before mutating any in-memory state.
     checkMetadataDoesNotExceedMaxQuerySize(table_id, new_metadata, context);
 
+#if CLICKHOUSE_CLOUD
+    /// The new definition may be refused, so nothing in memory is changed before it is committed.
+    const bool is_committed_first = is_managed_by_shared_catalog;
+    if (is_committed_first)
+    {
+        /// Also together with a comment: then the settings are applied when the server follows the catalog (alignCatalogTable).
+        const bool changes_settings = std::ranges::any_of(params, [](const auto & command) { return command.isSettingsAlter(); });
+        if (changes_settings && new_metadata.settings_changes)
+        {
+            /// By the definition alone, as a server that makes the table from it.
+            MemorySettings checked_settings;
+            checked_settings.applyChanges(new_metadata.settings_changes->as<const ASTSetQuery &>().changes);
+            checked_settings.sanityCheck();
+        }
+        DatabaseCatalog::instance().getDatabase(table_id.database_name)->alterTable(context, table_id, new_metadata, /*validate_new_create_query=*/true);
+    }
+#else
+    constexpr bool is_committed_first = false;
+#endif
+
     if (params.isSettingsAlter())
     {
         auto & settings_changes = new_metadata.settings_changes->as<ASTSetQuery &>();
-        auto changed_settings = *memory_settings;
+        auto changed_settings = is_committed_first ? MemorySettings() : *memory_settings;
         changed_settings.applyChanges(settings_changes.changes);
         changed_settings.sanityCheck();
 
@@ -478,7 +499,8 @@ void StorageMemory::alter(const DB::AlterCommands & params, DB::ContextPtr conte
         *memory_settings = std::move(changed_settings);
     }
 
-    DatabaseCatalog::instance().getDatabase(table_id.database_name)->alterTable(context, table_id, new_metadata, /*validate_new_create_query=*/true);
+    if (!is_committed_first)
+        DatabaseCatalog::instance().getDatabase(table_id.database_name)->alterTable(context, table_id, new_metadata, /*validate_new_create_query=*/true);
     setInMemoryMetadata(new_metadata);
 }
 

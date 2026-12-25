@@ -67,6 +67,7 @@ namespace DB
 
 class CommittedSteps;
 class DatabaseDDLOperations;
+class ASTCreateQuery;
 class SnapshotCommitMutexGuard;
 class SnapshotMountHolders;
 struct SnapshotMountProvenance;
@@ -321,6 +322,9 @@ public:
     /// the session of the table itself is, the table is partially shut down when this returns, and stays so until the name is restored.
     void onReplicaNameLost();
     void onReplicaNameRestored();
+    /// The definition in the Shared Catalog was changed: takes the settings and the comment from it, and what depends on the settings. The
+    /// structure follows Keeper by itself (applyStructure). Returns false if the lock of ALTER is taken for longer than the timeout.
+    bool tryApplyCatalogDefinition(const ASTCreateQuery & definition, const Poco::Timespan & lock_timeout);
 
     ActionLock getActionLock(StorageActionBlockType action_type) override;
     void onActionLockRemove(StorageActionBlockType action_type) override;
@@ -590,6 +594,26 @@ private:
     void assertWritableForAlter() const;
     /// The background tasks follow a changed setting (`table_readonly`) at once.
     void onSettingsChanged();
+    /// The statistics that `auto_statistics_types` adds to the columns, by the settings in `new_metadata`. For both who change the metadata in
+    /// a Shared database: whoever follows the structure in Keeper, and whoever follows the definition in the catalog (G23 design 3.10).
+    void recalculateImplicitStatistics(StorageInMemoryMetadata & new_metadata, const MergeTreeSettings & settings) const;
+    /// The answer to a request was lost with `code`. After this, whatever getZooKeeperAfterFence() shows is final: the old session, which may
+    /// still seem alive, can do nothing more. Throws if it was not lost but refused.
+    static void fenceLostSession(const zkutil::ZooKeeperPtr & zookeeper, Coordination::Error code);
+    /// ALTER in a Shared database (SharedMergeTreeCatalogAlter.cpp). nullptr for a table of another database.
+    ISharedCatalogAlter * getCatalogAlter(const ContextPtr & query_context) const;
+    /// Not only the settings and the comment of the table: these are not in the nodes of the table.
+    static bool changesSharedStructure(const AlterCommands & commands);
+    /// Writes a definition with the same structure, whose version must not change meanwhile.
+    void commitCatalogDefinition(
+        ISharedCatalogAlter & catalog_alter, const StorageInMemoryMetadata & new_metadata, Int32 metadata_version, const ContextPtr & query_context);
+    /// Of a multi that ends with the requests of the catalog, which begin at `begin`.
+    static bool isCatalogRefused(Coordination::Error code, const Coordination::Responses & responses, size_t begin);
+    static Coordination::Responses getCatalogResponses(const Coordination::Responses & responses, size_t begin);
+    /// The session of the table is gone, and the table gets another one only when it is activated again, so nothing is sent once more here.
+    [[noreturn]] void throwCatalogAlterNotApplied(Coordination::Error code) const;
+    /// Both parts of the multi were applied, or none.
+    static void checkCatalogAgrees(ISharedCatalogAlter & catalog_alter, const zkutil::ZooKeeperPtr & zookeeper, bool is_table_committed);
     /// The storage policy of `new_settings` (complete, see completeSettings) keeps the table on its disk, and the
     /// destinations of the TTL moves exist in it.
     void checkStaysOnSharedDisk(const MergeTreeSettings & new_settings, const TTLDescriptions & move_ttls) const;

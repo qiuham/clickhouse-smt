@@ -95,6 +95,9 @@ public:
     static bool shouldReplicateQueryOfManagedDatabase(const ContextPtr & context, const ASTPtr & query);
     /// Throws NOT_IMPLEMENTED for everything that the catalog cannot do yet, or will never do. tryExecuteDDLQuery begins with it.
     static void checkQueryIsImplemented(const ASTPtr & query, QueryFlags flags);
+    /// Removes ON CLUSTER from a query that the catalog has to execute; returns false if the query has nothing to do with it. Throws if the
+    /// query is only partly about the catalog, or names another cluster.
+    static bool tryRemoveOnCluster(const ASTPtr & query, const ContextPtr & context);
     /// Whether CREATE DATABASE must be executed by the catalog.
     static bool shouldCreateDatabase(const ContextPtr & context, const ASTCreateQuery & query);
 
@@ -183,6 +186,17 @@ private:
     /// SYNC of DROP: waits until nothing of the object is left in the catalog, at most `distributed_ddl_task_timeout`: 0 means not to wait for
     /// the removal in the background either, a negative value to wait without a limit.
     void waitForRemoval(const RecordIdentity & object, const ContextPtr & context) const;
+
+    /// The definition of a table is changed by the engine itself, by the usual interpreter; then all servers follow (SharedCatalogAlter.h).
+    BlockIO alterTable(const ASTPtr & query, const ContextPtr & context, QueryFlags flags);
+    BlockIO alterDatabaseComment(const ASTPtr & query, const ContextPtr & context, QueryFlags flags);
+
+    BlockIO rename(const ASTPtr & query, const ContextPtr & context, QueryFlags flags);
+    struct RenamedTables;
+    /// One element of the query. Returns the version of the commit, nullopt if there was nothing to do.
+    std::optional<Int32> renameTable(const ASTPtr & query, const ContextPtr & context, const RenamedTables & names, std::vector<UUID> & uuids);
+    std::optional<std::pair<UUID, Int32>> renameDatabase(
+        const ASTPtr & query, const ContextPtr & context, const String & old_name, const String & new_name, bool if_exists);
 
     BlockIO attachTable(const ASTPtr & query, const ContextPtr & context, QueryFlags flags);
     /// ATTACH and UNDROP: commits the plan, whose targets become Created, as soon as this server has nothing of the old objects.

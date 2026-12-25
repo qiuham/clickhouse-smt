@@ -4,6 +4,8 @@
 #include <IO/WriteHelpers.h>
 #include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/SharedCatalogPublished.h>
+#include <Parsers/ASTCreateQuery.h>
+#include <Parsers/ASTExpressionList.h>
 #include <Storages/IStorage.h>
 #include <Common/Exception.h>
 
@@ -43,6 +45,12 @@ StoragePtr CatalogPendingObject::getStorage() const
 {
     std::lock_guard lock(local_mutex);
     return storage;
+}
+
+String CatalogPendingObject::getCreateQuery() const
+{
+    std::lock_guard lock(local_mutex);
+    return create_query;
 }
 
 int64_t CatalogPendingObject::createRoot(
@@ -326,6 +334,28 @@ void checkReplicaNameArgumentInSharedDatabase(const String & replica_name)
         throw Exception(ErrorCodes::BAD_ARGUMENTS,
             "The replica name of a table in a Shared database must contain the macro {{replica}}, but it is '{}': "
             "all servers use the same definition, and each needs its own name", replica_name);
+}
+
+ASTPtr cloneNormalizedCreateQuery(const ASTPtr & query)
+{
+    auto result = query->clone();
+    auto & create = result->as<ASTCreateQuery &>();
+    if (!create.columns_list)
+        return result;
+
+    auto & lists = *create.columns_list;
+    auto reset_if_empty = [&](ASTExpressionList *& list)
+    {
+        if (list && list->children.empty())
+            lists.reset(list);
+    };
+    reset_if_empty(lists.columns);
+    reset_if_empty(lists.indices);
+    reset_if_empty(lists.constraints);
+    reset_if_empty(lists.projections);
+    if (lists.children.empty())
+        create.reset(create.columns_list);
+    return result;
 }
 
 }

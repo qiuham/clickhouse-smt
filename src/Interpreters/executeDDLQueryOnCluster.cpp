@@ -230,6 +230,12 @@ BlockIO getDDLOnClusterStatus(const String & node_path, const String & replicas_
 
 bool maybeRemoveOnCluster(const ASTPtr & query_ptr, ContextPtr context)
 {
+#if CLICKHOUSE_CLOUD
+    /// Also for the queries about whole databases and RENAME. Throws if the query cannot be executed either way.
+    if (SharedDatabaseCatalog::tryRemoveOnCluster(query_ptr, context))
+        return true;
+#endif
+
     const auto * query = dynamic_cast<const ASTQueryWithTableAndOutput *>(query_ptr.get());
     if (!query || !query->table)
         return false;

@@ -19,9 +19,6 @@ class TemporaryLockForUUIDDirectory;
 /// objects that are being closed. The last one to go unlocks the UUID (G23 design 4.6).
 using UUIDReservation = std::shared_ptr<TemporaryLockForUUIDDirectory>;
 
-/// Whether an object made from `old_record` is still right for `new_record`, maybe after a change in memory.
-bool canUpdateCatalogObjectInPlace(const CatalogRecord & old_record, const CatalogRecord & new_record);
-
 /// The object of a UUID on this server. There is never more than one that is alive: a new one is made only after the old one is destroyed.
 struct CatalogLocalSlot
 {
@@ -43,6 +40,19 @@ struct CatalogLocalSlot
     /// The object, only if Ready: one of the two.
     DatabasePtr database;
     StoragePtr storage;
+    /// What the object agrees with. If the catalog wants another definition, the object works with the old one until it is aligned.
+    String definition;
+    String alignment_error;
+    size_t alignment_failures = 0;
+    UInt64 align_at_ms = 0;
+
+    void resetAlignment()
+    {
+        alignment_error.clear();
+        alignment_failures = 0;
+        align_at_ms = 0;
+    }
+    bool isAligned() const { return state != State::Ready || !want || want->record.create_query == definition; }
 
     /// Only if Failed.
     String error;
@@ -93,8 +103,13 @@ public:
     /// The catalog does not want the object any more. Returns it if there is one.
     std::optional<CatalogReleasedObject> unwant(const UUID & uuid);
 
-    /// For an object that was created by a query of this server.
-    void adopt(const UUID & uuid, const CatalogObjectPtr & object, UUIDReservation reservation, StoragePtr storage);
+    /// For an object that was created by a query of this server. It may have been altered since: `definition` is the one it was created with.
+    void adopt(const UUID & uuid, const CatalogObjectPtr & object, UUIDReservation reservation, StoragePtr storage, String definition);
+
+    /// The object agrees with the definition that the catalog wants now.
+    void setAligned(const UUID & uuid);
+    /// It has to be tried again. An empty error: it is only not the time for it.
+    void setNotAligned(const UUID & uuid, String error, UInt64 retry_at_ms);
 
     /// The outcome of the creation; the slot is Building.
     void setBuilt(const UUID & uuid, DatabasePtr database, StoragePtr storage);
@@ -105,7 +120,7 @@ public:
 
     /// The failed objects are tried again at once.
     void retryFailedNow();
-    /// When the first of the failed objects must be tried again, nullopt if there are none.
+    /// When the first of the objects that have failed or are not aligned must be tried again, nullopt if there are none.
     std::optional<UInt64> getNextRetryTime() const;
 
     void clear()

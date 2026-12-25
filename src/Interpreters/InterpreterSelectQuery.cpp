@@ -579,7 +579,7 @@ InterpreterSelectQuery::InterpreterSelectQuery(
     PreparedSetsPtr prepared_sets_)
     : InterpreterSelectQuery(
         query_ptr_,
-        Context::createCopy(context_),
+        Context::createCopyForSelect(context_),
         std::move(input_pipe_),
         storage_,
         options_,

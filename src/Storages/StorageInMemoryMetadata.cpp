@@ -169,6 +169,10 @@ ContextMutablePtr StorageInMemoryMetadata::getSQLSecurityOverriddenContext(Conte
     else
         new_context->setClientInfo(context->getClientInfo());
     new_context->makeQueryContext();
+#if CLICKHOUSE_CLOUD
+    /// The body of a view belongs to the same query.
+    new_context->setSharedCatalogQueryNames(context->getSharedCatalogQueryNames());
+#endif
     new_context->setSQLSecurityOverriddenBody(true);
 
     const auto & database = context->getCurrentDatabase();

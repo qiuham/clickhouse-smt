@@ -3,6 +3,7 @@
 #include <Core/QualifiedTableName.h>
 #include <Interpreters/SharedCatalogKeeper.h>
 #include <Interpreters/SharedCatalogLocalSlots.h>
+#include <Interpreters/SharedCatalogNames.h>
 #include <Interpreters/SharedCatalogState.h>
 #include <Interpreters/StorageID.h>
 #include <Parsers/IAST_fwd.h>
@@ -55,17 +56,13 @@ struct SharedCatalogPublishedObject
   */
 struct SharedCatalogSnapshot
 {
-    using NameToUUID = std::map<String, UUID>;
-
     /// Grows with every publication in this process.
     UInt64 generation = 0;
     /// Of the catalog.
     CatalogVersions versions;
     std::unordered_map<UUID, SharedCatalogPublishedObject> objects;
-    /// Only the databases that are Ready.
-    std::unordered_map<String, UUID> databases;
-    /// The tables of a database, in every state.
-    std::unordered_map<UUID, NameToUUID> tables;
+    /// Never nullptr. Apart from the rest, because a query keeps the names longer than the snapshot (SharedCatalogQueryNames).
+    SharedCatalogNamesPtr names = std::make_shared<const SharedCatalogNames>();
 
     const SharedCatalogPublishedObject * tryGet(const UUID & uuid) const;
     const SharedCatalogPublishedObject * tryGetTable(const UUID & database_uuid, const String & table_name) const;

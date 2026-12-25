@@ -119,6 +119,9 @@ private:
     bool publish(const CatalogTargetStatePtr & target);
     /// Never waits. Takes all locks or none; in the latter case returns the name that is locked by somebody else.
     static std::optional<String> tryLock(const SharedCatalogDiff & diff, DDLLocks & locks);
+    /// Makes the objects that are published agree with their definitions after ALTER, each one under its own lock of ALTER. Waits for these
+    /// locks no longer than a second in total. Returns whether something has changed.
+    bool alignObjects(const CatalogTargetState & target);
     void setProgress(const CatalogWantedObjects & wanted);
     /// `is_reached` is called with `progress_mutex`.
     void waitForProgress(const std::function<bool()> & is_reached, const ContextPtr & query_context, std::string_view hint) const;

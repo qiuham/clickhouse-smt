@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Interpreters/Context_fwd.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeInstance.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <base/types.h>
@@ -11,6 +12,8 @@
 
 namespace DB
 {
+
+struct StorageInMemoryMetadata;
 
 /// What a table of a Shared database needs from its catalog (G23 design 2.2, 4.7). The table does not know how the catalog keeps its records,
 /// and a table of another database has none of this.
@@ -37,6 +40,24 @@ public:
     virtual bool isPublished() const = 0;
 };
 using SharedCatalogTablePtr = std::shared_ptr<ISharedCatalogTable>;
+
+/// The change of the definition of one table by the current ALTER, for a table that has requests of its own (G23 design 3.10): both are sent as one
+/// multi, so the definition in the catalog and the structure of the table never contradict each other. The requests are used in this order:
+/// makeRequests, then exactly one of the other three for every attempt.
+class ISharedCatalogAlter
+{
+public:
+    virtual ~ISharedCatalogAlter() = default;
+
+    /// Writes the definition that agrees with `new_metadata`. Must be called for every attempt.
+    virtual Coordination::Requests makeRequests(const StorageInMemoryMetadata & new_metadata, const ContextPtr & context) = 0;
+    /// `responses` are of these requests.
+    virtual void onCommitted(const Coordination::Responses & responses) = 0;
+    /// One of these requests was refused. Returns if the next attempt may succeed, otherwise throws.
+    virtual void onRefused(Coordination::Error code, const Coordination::Responses & responses) = 0;
+    /// The answer was lost, and nothing of that session can be applied any more. Returns whether it was committed.
+    virtual bool findOutcome(const zkutil::ZooKeeperPtr & zookeeper) = 0;
+};
 
 /// What to do with the node of the replica (G23 design 4.7).
 enum class SharedCatalogReplicaAction : UInt8

@@ -5,6 +5,7 @@
 #include <Databases/registerDatabases.h>
 #include <IO/WriteHelpers.h>
 #include <Interpreters/DatabaseCatalog.h>
+#include <Interpreters/SharedCatalogAlter.h>
 #include <Interpreters/SharedCatalogApplier.h>
 #include <Interpreters/SharedCatalogCluster.h>
 #include <Interpreters/SharedCatalogDDL.h>
@@ -15,9 +16,11 @@
 #include <Interpreters/SharedCatalogStateFetcher.h>
 #include <Interpreters/SharedDatabaseCatalog.h>
 #include <Parsers/ASTCreateQuery.h>
+#include <Parsers/ASTExpressionList.h>
 #include <Parsers/ParserCreateQuery.h>
 #include <Parsers/ParserQuery.h>
 #include <Parsers/parseQuery.h>
+#include <Storages/AlterCommands.h>
 #include <Storages/ColumnsDescription.h>
 #include <Storages/ConstraintsDescription.h>
 #include <Storages/MemorySettings.h>
@@ -29,7 +32,12 @@
 #include <Common/Macros.h>
 #include <Common/tests/gtest_global_context.h>
 #include <Common/tests/gtest_global_register.h>
+#include <Common/typeid_cast.h>
+
+#include <boost/smart_ptr/weak_ptr.hpp>
 #include <base/sleep.h>
+
+#include <Poco/Timespan.h>
 
 #include <atomic>
 #include <functional>
@@ -40,6 +48,12 @@
 
 using namespace DB;
 
+namespace DB::MemorySetting
+{
+    extern const MemorySettingsUInt64 max_rows_to_keep;
+    extern const MemorySettingsUInt64 min_rows_to_keep;
+}
+
 namespace DB::ErrorCodes
 {
     extern const int ABORTED;
@@ -47,10 +61,12 @@ namespace DB::ErrorCodes
     extern const int BAD_ARGUMENTS;
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
+    extern const int SETTING_CONSTRAINT_VIOLATION;
     extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_ALREADY_EXISTS;
     extern const int TABLE_UUID_MISMATCH;
     extern const int UNFINISHED;
+    extern const int UNKNOWN_DATABASE;
     extern const int UNKNOWN_TABLE;
 }
 
@@ -194,10 +210,11 @@ TEST(SharedCatalogS2, StatementsAreRefusedAtTheEntrance)
     };
     for (const auto * query : {"CREATE DATABASE d", "CREATE TABLE d.t (x UInt8) ENGINE = Memory", "CREATE VIEW d.v AS SELECT 1",
              "CREATE TABLE d.t EMPTY AS SELECT 1 AS x", "DROP TABLE d.t", "DROP DATABASE d", "DETACH TABLE d.t", "UNDROP TABLE d.t",
-             "ATTACH TABLE d.t", "ATTACH DICTIONARY d.t"})
+             "ATTACH TABLE d.t", "ATTACH DICTIONARY d.t", "RENAME TABLE d.t TO d.t2", "EXCHANGE TABLES d.t AND d.t2",
+             "RENAME DATABASE d TO d2", "ALTER TABLE d.t ADD COLUMN y UInt8, MODIFY COMMENT 'c'", "ALTER DATABASE d MODIFY COMMENT 'c'"})
         EXPECT_EQ(check(query), 0) << query;
-    for (const auto * query : {"DROP DATABASE IF EMPTY d", "DETACH DATABASE d", "TRUNCATE DATABASE d", "RENAME TABLE d.t TO d.t2", "EXCHANGE TABLES d.t AND d.t2", "RENAME DATABASE d TO d2",
-             "ALTER TABLE d.t ADD COLUMN y UInt8", "ALTER DATABASE d MODIFY COMMENT 'c'",
+    for (const auto * query : {"DROP DATABASE IF EMPTY d", "DETACH DATABASE d", "TRUNCATE DATABASE d",
+             "ALTER DATABASE d MODIFY SETTING x = 1",
              "ATTACH TABLE d.t (x UInt8) ENGINE = Memory", "ATTACH TABLE d.t FROM 'p' (x UInt8) ENGINE = Memory",
              "CREATE OR REPLACE TABLE d.t (x UInt8) ENGINE = Memory", "CREATE TABLE d.t ENGINE = Memory AS SELECT 1 AS x",
              "CREATE TABLE d.t CLONE AS d.t2"})
@@ -753,6 +770,173 @@ TEST(SharedCatalogS2, RecoveryIsRepeatedUntilItIsComplete)
     EXPECT_EQ(completed, 1u);
 }
 
+/// A SELECT finds all its tables by the names of one moment.
+TEST(SharedCatalogS2, NamesOfASelect)
+{
+    auto context = Context::createCopy(getContext().context);
+    auto & catalog = DatabaseCatalog::instance();
+    const UUID database_uuid = makeUUID(13, 1);
+    const UUID first = makeUUID(13, 11);
+    const UUID second = makeUUID(13, 12);
+    const UUID third = makeUUID(13, 13);
+    CatalogLocalSlots slots;
+    auto want = [&](const CatalogObjectPtr & object)
+    {
+        const UUID uuid = object->identity.uuid;
+        slots.want(uuid, object, 0, [&] { return reserve(uuid); });
+    };
+    want(makeDatabase(database_uuid, "s2_names"));
+    const auto database = std::make_shared<DatabaseShared>("s2_names", database_uuid);
+    slots.setBuilt(database_uuid, database, nullptr);
+    const auto storage_1 = makeStorage(first, "s2_names", "a");
+    const auto storage_2 = makeStorage(second, "s2_names", "b");
+    want(makeTable(first, "a", database_uuid));
+    slots.setBuilt(first, nullptr, storage_1);
+    want(makeTable(second, "b", database_uuid));
+    slots.setBuilt(second, nullptr, storage_2);
+    publish(slots, 1);
+
+    auto make_query = [&](bool is_select)
+    {
+        auto query = Context::createCopy(context);
+        query->makeQueryContext();
+        if (is_select)
+            query->keepSharedCatalogNames();
+        return query;
+    };
+    auto exchange = [&](bool back, Int32 version)
+    {
+        want(makeTable(first, back ? "a" : "b", database_uuid));
+        want(makeTable(second, back ? "b" : "a", database_uuid));
+        publish(slots, version);
+        storage_1->renameInMemory(StorageID("s2_names", back ? "a" : "b", first));
+        storage_2->renameInMemory(StorageID("s2_names", back ? "b" : "a", second));
+    };
+    const StorageID a("s2_names", "a");
+    const StorageID b("s2_names", "b");
+
+    const auto select = make_query(true);
+    const auto not_started = make_query(true);
+    EXPECT_EQ(catalog.getTable(a, select), storage_1);
+    const boost::weak_ptr<const SharedCatalogSnapshot> old_snapshot = catalog.getSharedCatalogSnapshot();
+    exchange(false, 2);
+    /// Only the names are kept.
+    EXPECT_TRUE(old_snapshot.expired());
+
+    /// Also in a subquery, by the UUID, and whatever the storage is called now.
+    const auto subquery = Context::createCopy(select);
+    subquery->keepSharedCatalogNames();
+    EXPECT_EQ(catalog.getTable(b, subquery), storage_2);
+    EXPECT_EQ(catalog.getTable(a, subquery), storage_1);
+    EXPECT_EQ(subquery->resolveStorageID(b).uuid, second);
+    EXPECT_EQ(subquery->tryResolveStorageID(a).uuid, first);
+    EXPECT_EQ(catalog.getTable(subquery->resolveStorageID(b), subquery), storage_2);
+    EXPECT_EQ(catalog.getTable(storage_1->getStorageID(), subquery), storage_1);
+    EXPECT_EQ(database->tryGetTable("b", subquery), storage_2);
+    /// The others see the new names, and so does a query that has not looked for anything before.
+    EXPECT_EQ(catalog.getTable(a, make_query(false)), storage_2);
+    EXPECT_EQ(catalog.getTable(a, not_started), storage_2);
+    EXPECT_EQ(catalog.getTable(b, not_started), storage_1);
+
+    /// A new table with an old name is not taken instead of the dropped one, and a new name is not there.
+    slots.unwant(second);
+    want(makeTable(third, "a", database_uuid));
+    const auto storage_3 = makeStorage(third, "s2_names", "a");
+    slots.setBuilt(third, nullptr, storage_3);
+    publish(slots, 3);
+    EXPECT_EQ(getErrorCode([&] { catalog.getTable(b, select); }), ErrorCodes::UNKNOWN_TABLE);
+    EXPECT_EQ(getErrorCode([&] { catalog.getTable(StorageID("s2_names", "b", second), select); }), ErrorCodes::UNKNOWN_TABLE);
+    EXPECT_FALSE(database->tryGetTable("b", select));
+    EXPECT_EQ(database->getAllTableNames(select).size(), 1u);
+    EXPECT_EQ(database->getAllTableNames(context).size(), 2u);
+    EXPECT_EQ(catalog.getTable(a, make_query(true)), storage_3);
+
+    /// The same with the databases: a renamed one is there only under its old name, a new one is not there.
+    const UUID other_database_uuid = makeUUID(13, 2);
+    want(makeDatabase(database_uuid, "s2_names_renamed"));
+    want(makeDatabase(other_database_uuid, "s2_names_other"));
+    slots.setBuilt(other_database_uuid, std::make_shared<DatabaseShared>("s2_names_other", other_database_uuid), nullptr);
+    publish(slots, 4);
+    database->renameInMemory("s2_names_renamed");
+    EXPECT_EQ(catalog.getTable(a, select), storage_1);
+    for (const auto * name : {"s2_names_renamed", "s2_names_other"})
+    {
+        const StorageID id(name, "a");
+        EXPECT_EQ(getErrorCode([&] { catalog.getTable(id, select); }), ErrorCodes::UNKNOWN_DATABASE) << name;
+        EXPECT_FALSE(catalog.tryGetTable(id, select)) << name;
+        EXPECT_FALSE(select->tryResolveStorageID(id).hasUUID()) << name;
+    }
+    EXPECT_EQ(catalog.getTable(StorageID("s2_names_renamed", "a"), make_query(true)), storage_3);
+
+    for (const auto & uuid : {first, third, database_uuid, other_database_uuid})
+        slots.unwant(uuid);
+    publish(slots, 5);
+}
+
+/// Every SELECT finds both tables, while they are exchanged all the time.
+TEST(SharedCatalogS2, SelectsDuringExchanges)
+{
+    auto context = Context::createCopy(getContext().context);
+    auto & catalog = DatabaseCatalog::instance();
+    const UUID database_uuid = makeUUID(14, 1);
+    const UUID first = makeUUID(14, 11);
+    const UUID second = makeUUID(14, 12);
+    CatalogLocalSlots slots;
+    auto want = [&](const CatalogObjectPtr & object)
+    {
+        const UUID uuid = object->identity.uuid;
+        slots.want(uuid, object, 0, [&] { return reserve(uuid); });
+    };
+    want(makeDatabase(database_uuid, "s2_exchanges"));
+    slots.setBuilt(database_uuid, std::make_shared<DatabaseShared>("s2_exchanges", database_uuid), nullptr);
+    const auto storage_1 = makeStorage(first, "s2_exchanges", "a");
+    const auto storage_2 = makeStorage(second, "s2_exchanges", "b");
+    want(makeTable(first, "a", database_uuid));
+    slots.setBuilt(first, nullptr, storage_1);
+    want(makeTable(second, "b", database_uuid));
+    slots.setBuilt(second, nullptr, storage_2);
+    publish(slots, 1);
+
+    std::atomic<bool> stop = false;
+    std::atomic<size_t> wrong = 0;
+    std::vector<std::thread> readers;
+    for (size_t i = 0; i < 4; ++i)
+    {
+        readers.emplace_back([&]
+        {
+            while (!stop)
+            {
+                auto query = Context::createCopy(context);
+                query->makeQueryContext();
+                query->keepSharedCatalogNames();
+                auto get = [&](const String & name)
+                {
+                    return catalog.tryGetTable(query->tryResolveStorageID(StorageID("s2_exchanges", name)), query);
+                };
+                const auto a = get("a");
+                const auto b = get("b");
+                wrong += !a || !b || a == b || a != get("a");
+            }
+        });
+    }
+    for (Int32 version = 2; version < 500; ++version)
+    {
+        const bool back = version % 2;
+        want(makeTable(first, back ? "a" : "b", database_uuid));
+        want(makeTable(second, back ? "b" : "a", database_uuid));
+        publish(slots, version);
+        storage_1->renameInMemory(StorageID("s2_exchanges", back ? "a" : "b", first));
+        storage_2->renameInMemory(StorageID("s2_exchanges", back ? "b" : "a", second));
+    }
+    stop = true;
+    for (auto & reader : readers)
+        reader.join();
+    EXPECT_EQ(wrong, 0u);
+    for (const auto & uuid : {first, second, database_uuid})
+        slots.unwant(uuid);
+    publish(slots, 500);
+}
+
 /// For the thread sanitizer: readers take the snapshot while it is replaced, and the last of them destroys it.
 TEST(SharedCatalogS2, ReadersDuringPublications)
 {
@@ -1070,6 +1254,136 @@ TEST_F(SharedCatalogApplierTest, NothingIsToldBeforeEverythingIsLoaded)
     /// The first version is written by the thread, not while the server is still loading.
     EXPECT_TRUE(waitFor([&] { return zookeeper->get(path) == toString(applier->getProgress().version); }));
     EXPECT_EQ(applier->writeProgress(), CatalogProgressWriteResult::Written);
+}
+
+/// ALTER does not make the table again: Memory would lose its data, and the queries would not find the table meanwhile.
+TEST_F(SharedCatalogApplierTest, AlteredTableStaysTheSameObject)
+{
+    const UUID uuid = makeUUID(8, 81);
+    applier->waitForVersion(createElsewhere(makeTable(uuid, "altered", database_uuid)), uuid, context);
+    const auto storage = tryGetTable("altered");
+    ASSERT_TRUE(storage);
+    auto set_comment = [&](const String & comment)
+    {
+        CatalogPlan::Target target;
+        target.uuid = uuid;
+        target.before = connection->store->tryReadObject(connection->session->get(), uuid);
+        target.after = target.before->record;
+        target.after->create_query = makeTable(uuid, "altered", database_uuid)->record.create_query + " COMMENT '" + comment + "'";
+        return commit(std::move(target));
+    };
+    auto get_comment = [&] { return storage->getInMemoryMetadataPtr(context, true)->comment; };
+
+    applier->waitForVersion(set_comment("first"), uuid, context);
+    EXPECT_EQ(tryGetTable("altered"), storage);
+    EXPECT_EQ(get_comment(), "first");
+
+    /// While somebody else holds the lock of ALTER, the table works with the old definition, and the others are not held up.
+    {
+        const auto alter_lock = storage->lockForAlter(Poco::Timespan(0, 0));
+        const auto version = set_comment("second");
+        applier->waitForVersion(version, std::nullopt, context);
+        EXPECT_TRUE(applier->getProgress().pending.contains(uuid));
+        EXPECT_EQ(tryGetTable("altered"), storage);
+        EXPECT_EQ(get_comment(), "first");
+        /// Only the last definition matters.
+        applier->waitForVersion(set_comment("third"), std::nullopt, context);
+    }
+    EXPECT_TRUE(waitFor([&] { return applier->getProgress().pending.empty(); }));
+    EXPECT_EQ(get_comment(), "third");
+    EXPECT_EQ(tryGetTable("altered"), storage);
+}
+
+/// The outer interpreter leaves empty lists in the query: the engine must still find out the columns by itself.
+TEST(SharedCatalogS2, NormalizedQueryForTheInnerInterpreter)
+{
+    auto normalize = [](const String & query)
+    {
+        /// As the end of InterpreterCreateQuery::getTablePropertiesAndNormalizeCreateQuery.
+        auto ast = parseCreate(query);
+        auto & create = ast->as<ASTCreateQuery &>();
+        if (!create.columns_list)
+            create.set(create.columns_list, make_intrusive<ASTColumns>());
+        auto & lists = *create.columns_list;
+        for (auto * list : {&lists.columns, &lists.indices, &lists.constraints, &lists.projections})
+            if (!*list)
+                lists.set(*list, make_intrusive<ASTExpressionList>());
+        return ast;
+    };
+    for (const auto * query : {"CREATE TABLE d.a ENGINE = Alias(d, t)", "CREATE TABLE d.f AS numbers(10)"})
+    {
+        const auto normalized = normalize(query);
+        const auto inner = cloneNormalizedCreateQuery(normalized);
+        EXPECT_FALSE(inner->as<const ASTCreateQuery &>().columns_list) << query;
+        EXPECT_EQ(inner->formatWithSecretsOneLine(), parseCreate(query)->formatWithSecretsOneLine());
+        /// The query itself is not changed.
+        EXPECT_TRUE(normalized->as<const ASTCreateQuery &>().columns_list) << query;
+    }
+
+    const auto with_columns = cloneNormalizedCreateQuery(normalize("CREATE TABLE d.t (x UInt8, CONSTRAINT c CHECK x > 0) ENGINE = Memory"));
+    const auto * lists = with_columns->as<const ASTCreateQuery &>().columns_list;
+    ASSERT_TRUE(lists);
+    ASSERT_TRUE(lists->columns);
+    EXPECT_EQ(lists->columns->children.size(), 1u);
+    ASSERT_TRUE(lists->constraints);
+    EXPECT_EQ(lists->constraints->children.size(), 1u);
+    EXPECT_FALSE(lists->indices);
+    EXPECT_FALSE(lists->projections);
+}
+
+/// Both definitions are valid, but not the new maximum with the old minimum.
+TEST_F(SharedCatalogApplierTest, MemorySettingsFollowTheDefinition)
+{
+    const UUID uuid = makeUUID(8, 83);
+    auto object = *makeTable(uuid, "resized", database_uuid);
+    const String definition = object.record.create_query;
+    object.record.create_query = definition + " SETTINGS min_rows_to_keep = 5, max_rows_to_keep = 10";
+    applier->waitForVersion(createElsewhere(std::make_shared<const CatalogObject>(object)), uuid, context);
+    const auto storage = tryGetTable("resized");
+    ASSERT_TRUE(storage);
+
+    CatalogPlan::Target target;
+    target.uuid = uuid;
+    target.before = connection->store->tryReadObject(connection->session->get(), uuid);
+    target.after = target.before->record;
+    target.after->create_query = definition + " SETTINGS max_rows_to_keep = 3";
+    applier->waitForVersion(commit(std::move(target)), uuid, context);
+
+    EXPECT_FALSE(applier->getProgress().failed.contains(uuid));
+    EXPECT_EQ(tryGetTable("resized"), storage);
+    const auto & settings = typeid_cast<const StorageMemory &>(*storage).getMemorySettingsRef();
+    EXPECT_EQ(settings[MemorySetting::min_rows_to_keep].value, 0u);
+    EXPECT_EQ(settings[MemorySetting::max_rows_to_keep].value, 3u);
+}
+
+/// Wrong settings must be refused before they are in the catalog, also if the query changes something else as well.
+TEST_F(SharedCatalogApplierTest, MemorySettingsAreCheckedBeforeTheCommit)
+{
+    const UUID uuid = makeUUID(8, 82);
+    applier->waitForVersion(createElsewhere(makeTable(uuid, "limited", database_uuid)), uuid, context);
+    const auto storage = tryGetTable("limited");
+    ASSERT_TRUE(storage);
+
+    AlterCommand settings;
+    settings.type = AlterCommand::MODIFY_SETTING;
+    settings.settings_changes.emplace_back("min_rows_to_keep", 100);
+    settings.settings_changes.emplace_back("max_rows_to_keep", 10);
+    AlterCommand comment;
+    comment.type = AlterCommand::COMMENT_TABLE;
+    comment.comment = "c";
+    for (const auto & list : {std::vector<AlterCommand>{settings}, std::vector<AlterCommand>{settings, comment}})
+    {
+        AlterCommands commands;
+        for (const auto & command : list)
+            commands.push_back(command);
+        const auto metadata = storage->getInMemoryMetadataPtr(context, true);
+        commands.prepare(*metadata);
+        auto replay_context = Context::createCopy(context);
+        replay_context->setSharedCatalogDDL(std::make_shared<SharedCatalogDDL>());
+        auto lock = storage->lockForAlter(Poco::Timespan(1, 0));
+        EXPECT_EQ(getErrorCode([&] { storage->alter(commands, replay_context, lock); }), ErrorCodes::SETTING_CONSTRAINT_VIOLATION);
+        EXPECT_EQ(storage->getInMemoryMetadataPtr(context, true)->comment, "");
+    }
 }
 
 /// The answer to the multi that has created the root was lost, and the query still has the record as it was before it.

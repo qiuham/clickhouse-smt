@@ -87,6 +87,7 @@
 #include <Interpreters/Cache/ReverseLookupCache.h>
 #include <Interpreters/ContextTimeSeriesTagsCollector.h>
 #include <Interpreters/SessionTracker.h>
+#include <Interpreters/SharedCatalogNames.h>
 #include <Interpreters/WasmModuleManager.h>
 #include <Core/ProtocolDefines.h>
 #include <Core/ServerSettings.h>
@@ -1532,6 +1533,7 @@ ContextData::ContextData(const ContextData &o) :
     metadata_transaction(o.metadata_transaction),
 #if CLICKHOUSE_CLOUD
     shared_catalog_ddl(o.shared_catalog_ddl),
+    shared_catalog_query_names(o.shared_catalog_query_names),
 #endif
     merge_tree_transaction(o.merge_tree_transaction),
     merge_tree_transaction_holder(o.merge_tree_transaction_holder),
@@ -1597,6 +1599,15 @@ ContextMutablePtr Context::createCopy(const ContextWeakPtr & other)
     if (!ptr)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Can't copy an expired context");
     return createCopy(ptr);
+}
+
+ContextMutablePtr Context::createCopyForSelect(const ContextPtr & other)
+{
+    auto copy = createCopy(other);
+#if CLICKHOUSE_CLOUD
+    copy->keepSharedCatalogNames();
+#endif
+    return copy;
 }
 
 ContextMutablePtr Context::createCopy(const ContextMutablePtr & other)
@@ -8532,6 +8543,14 @@ StorageID Context::resolveStorageID(StorageID storage_id, StorageNamespace where
     }
     if (exc)
         throw Exception(*exc);
+#if CLICKHOUSE_CLOUD
+    if (!resolved.hasUUID() && resolved.database_name != DatabaseCatalog::TEMPORARY_DATABASE)
+        if (const auto uuid = DatabaseCatalog::instance().tryGetUUIDByNamesOfQuery(resolved, shared_from_this()))
+        {
+            resolved.uuid = *uuid;
+            return resolved;
+        }
+#endif
     if (!resolved.hasUUID() && resolved.database_name != DatabaseCatalog::TEMPORARY_DATABASE)
         resolved.uuid = DatabaseCatalog::instance().getDatabase(resolved.database_name)->tryGetTableUUID(resolved.table_name);
     return resolved;
@@ -8547,6 +8566,14 @@ StorageID Context::tryResolveStorageID(StorageID storage_id, StorageNamespace wh
         SharedLockGuard lock(mutex);
         resolved = resolveStorageIDImpl(std::move(storage_id), where, nullptr);
     }
+#if CLICKHOUSE_CLOUD
+    if (resolved && !resolved.hasUUID() && resolved.database_name != DatabaseCatalog::TEMPORARY_DATABASE)
+        if (const auto uuid = DatabaseCatalog::instance().tryGetUUIDByNamesOfQuery(resolved, shared_from_this()))
+        {
+            resolved.uuid = *uuid;
+            return resolved;
+        }
+#endif
     if (resolved && !resolved.hasUUID() && resolved.database_name != DatabaseCatalog::TEMPORARY_DATABASE)
     {
         auto db = DatabaseCatalog::instance().tryGetDatabase(resolved.database_name);
@@ -9485,6 +9512,12 @@ Poco::Timespan HTTPContext::getSendTimeout() const
 void Context::setSnapshotMountProvenanceToPersist(std::shared_ptr<const SnapshotMountProvenance> provenance)
 {
     snapshot_mount_provenance_to_persist = std::move(provenance);
+}
+
+void Context::keepSharedCatalogNames()
+{
+    if (!shared_catalog_query_names)
+        shared_catalog_query_names = std::make_shared<SharedCatalogQueryNames>();
 }
 
 /// The Context members that Context.h declares under CLICKHOUSE_CLOUD. The features behind them (ALTER in the Shared Catalog, stateless

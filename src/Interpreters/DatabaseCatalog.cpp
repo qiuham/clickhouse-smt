@@ -433,7 +433,7 @@ DatabaseAndTable DatabaseCatalog::getTableImpl(
     if (table_id.hasUUID())
     {
 #if CLICKHOUSE_CLOUD
-        if (const auto published = tryGetPublishedTable(table_id, /*check_name=*/ analyzer, exception))
+        if (const auto published = tryGetPublishedTable(table_id, context_, /*check_name=*/ analyzer, exception))
             return *published;
 #endif
         /// Shortcut for tables which have persistent UUID
@@ -516,7 +516,7 @@ DatabaseAndTable DatabaseCatalog::getTableImpl(
         }
 
 #if CLICKHOUSE_CLOUD
-        published = tryGetPublishedTable(table_id, /*check_name=*/ false, exception);
+        published = tryGetPublishedTable(table_id, context_, /*check_name=*/ false, exception);
         if (published)
             database = published->first;
         else
@@ -527,7 +527,7 @@ DatabaseAndTable DatabaseCatalog::getTableImpl(
         constexpr size_t max_retries = 3;
         for (size_t retry = 0; !published && isPublishedDatabase(database) && retry < max_retries; ++retry)
         {
-            published = tryGetPublishedTable(table_id, /*check_name=*/ false, exception);
+            published = tryGetPublishedTable(table_id, context_, /*check_name=*/ false, exception);
             database = published ? published->first : tryGetDatabase(table_id.getDatabaseName());
         }
 #endif
@@ -600,6 +600,24 @@ boost::shared_ptr<const SharedCatalogSnapshot> DatabaseCatalog::getSharedCatalog
     return shared_catalog_snapshot.load();
 }
 
+std::pair<boost::shared_ptr<const SharedCatalogSnapshot>, std::shared_ptr<const SharedCatalogNames>>
+DatabaseCatalog::getSharedCatalogSnapshotAndNames(const ContextPtr & context_) const
+{
+    auto snapshot = getSharedCatalogSnapshot();
+    if (!snapshot)
+        return {};
+    const auto query_names = context_ ? context_->getSharedCatalogQueryNames() : nullptr;
+    if (!query_names)
+        return {snapshot, snapshot->names};
+    auto names = query_names->get(snapshot->names);
+    /// Another thread of the query may have taken newer names since the snapshot was read. Then a new table would look like a dropped one.
+    if (names != snapshot->names)
+        snapshot = getSharedCatalogSnapshot();
+    if (!snapshot)
+        return {};
+    return {std::move(snapshot), std::move(names)};
+}
+
 bool DatabaseCatalog::isPublishedDatabase(const DatabasePtr & database) const
 {
     const auto snapshot = getSharedCatalogSnapshot();
@@ -609,11 +627,26 @@ bool DatabaseCatalog::isPublishedDatabase(const DatabasePtr & database) const
     return object && object->object->record.isDatabase() && object->database == database;
 }
 
-std::optional<DatabaseAndTable> DatabaseCatalog::tryGetPublishedTable(
-    const StorageID & table_id, bool check_name, std::optional<Exception> * exception) const
+std::optional<UUID> DatabaseCatalog::tryGetUUIDByNamesOfQuery(const StorageID & table_id, const ContextPtr & context_) const
 {
-    /// One snapshot for everything: a query never sees the database of one state and the table of another.
-    const auto snapshot = getSharedCatalogSnapshot();
+    if (!context_->getSharedCatalogQueryNames())
+        return std::nullopt;
+    const auto [snapshot, names] = getSharedCatalogSnapshotAndNames(context_);
+    if (!snapshot)
+        return std::nullopt;
+    if (const auto database = names->databases.find(table_id.database_name); database != names->databases.end())
+        return names->tryGetTable(database->second, table_id.table_name).value_or(UUIDHelpers::Nil);
+    /// The database has appeared since: nothing of it is there for the query.
+    if (snapshot->names->databases.contains(table_id.database_name))
+        return UUIDHelpers::Nil;
+    return std::nullopt;
+}
+
+std::optional<DatabaseAndTable> DatabaseCatalog::tryGetPublishedTable(
+    const StorageID & table_id, const ContextPtr & context_, bool check_name, std::optional<Exception> * exception) const
+{
+    /// One snapshot for everything: nobody sees the database of one state and the table of another. The names may be older.
+    const auto [snapshot, names] = getSharedCatalogSnapshotAndNames(context_);
     if (!snapshot)
         return std::nullopt;
 
@@ -626,17 +659,30 @@ std::optional<DatabaseAndTable> DatabaseCatalog::tryGetPublishedTable(
     }
     else
     {
-        const auto it = snapshot->databases.find(table_id.database_name);
-        if (it == snapshot->databases.end())
+        const auto it = names->databases.find(table_id.database_name);
+        if (it == names->databases.end())
+        {
+            /// Under this name the database has appeared since, and for the query it is not there, see tryGetUUIDByNamesOfQuery.
+            if (snapshot->names->databases.contains(table_id.database_name))
+                return DatabaseAndTable{};
             return std::nullopt;
-        table = snapshot->tryGetTable(it->second, table_id.table_name);
+        }
+        const auto uuid = names->tryGetTable(it->second, table_id.table_name);
+        table = uuid ? snapshot->tryGet(*uuid) : nullptr;
         if (!table)
-            return DatabaseAndTable{snapshot->tryGet(it->second)->database, nullptr};
+        {
+            if (uuid && exception)
+                exception->emplace(Exception(ErrorCodes::UNKNOWN_TABLE, "Table {} ({}) was dropped while the query was being prepared",
+                    table_id.getNameForLogs(), *uuid));
+            const auto * database = snapshot->tryGet(it->second);
+            return DatabaseAndTable{database ? database->database : nullptr, nullptr};
+        }
     }
 
     /// Not by the storage: it gets its new name a moment after the snapshot.
     const auto name = snapshot->getTableName(table->object->record);
-    if (check_name && (name.database != table_id.database_name || name.table != table_id.table_name))
+    /// A query that keeps its names has the UUID from them, and the name may be another one by now.
+    if (check_name && !context_->getSharedCatalogQueryNames() && (name.database != table_id.database_name || name.table != table_id.table_name))
     {
         if (exception)
             exception->emplace(Exception(ErrorCodes::TABLE_UUID_MISMATCH, "Table {} does not match {}",
@@ -1456,6 +1502,20 @@ bool DatabaseCatalog::isDictionaryExist(const StorageID & table_id) const
     return storage_is_dictionary;
 }
 
+DatabaseAndTable DatabaseCatalog::getTableOfQuery(
+    const StorageID & table_id, const ContextPtr & context_, std::optional<Exception> * exception) const
+{
+#if CLICKHOUSE_CLOUD
+    /// The names of such a query are fixed already. The cache would not be right: it takes the name from the storage, which may have been
+    /// renamed a moment before, and then the table is found under a name that belongs to another one for this query.
+    if (context_->getSharedCatalogQueryNames())
+        if (auto published = tryGetPublishedTable(table_id, context_, /*check_name=*/ false, exception))
+            return published->second ? *published : getTableImpl(table_id, context_, exception);
+#endif
+    auto get_table = [&] { return getTableImpl(table_id, context_, exception); };
+    return context_->hasQueryContext() ? context_->getQueryContext()->getOrCacheStorage(table_id, get_table) : get_table();
+}
+
 StoragePtr DatabaseCatalog::getTable(const StorageID & table_id, ContextPtr local_context) const
 {
 #if CLICKHOUSE_CLOUD
@@ -1466,9 +1526,7 @@ StoragePtr DatabaseCatalog::getTable(const StorageID & table_id, ContextPtr loca
     }
 #endif
     std::optional<Exception> exc;
-    auto table = local_context->hasQueryContext() ?
-        local_context->getQueryContext()->getOrCacheStorage(table_id, [&](){ return getTableImpl(table_id, local_context, &exc); }).second :
-        getTableImpl(table_id, local_context, &exc).second;
+    auto table = getTableOfQuery(table_id, local_context, &exc).second;
     if (!table)
         throw Exception(*exc);
     return table;
@@ -1492,9 +1550,7 @@ StoragePtr DatabaseCatalog::tryGetTable(const StorageID & table_id, ContextPtr l
     if (auto res = tryGetTableFromIntentions(table_id, local_context); res.second)
         return res.second;
 #endif
-    return local_context->hasQueryContext() ?
-        local_context->getQueryContext()->getOrCacheStorage(table_id, [&](){ return getTableImpl(table_id, local_context, nullptr); }).second :
-        getTableImpl(table_id, local_context, nullptr).second;
+    return getTableOfQuery(table_id, local_context, nullptr).second;
 }
 
 DatabaseAndTable DatabaseCatalog::getDatabaseAndTable(const StorageID & table_id, ContextPtr local_context) const
@@ -1504,9 +1560,7 @@ DatabaseAndTable DatabaseCatalog::getDatabaseAndTable(const StorageID & table_id
         return res;
 #endif
     std::optional<Exception> exc;
-    auto res = local_context->hasQueryContext() ?
-        local_context->getQueryContext()->getOrCacheStorage(table_id, [&](){ return getTableImpl(table_id, local_context, &exc); }) :
-        getTableImpl(table_id, local_context, &exc);
+    auto res = getTableOfQuery(table_id, local_context, &exc);
     if (!res.second)
         throw Exception(*exc);
     return res;
@@ -1518,9 +1572,7 @@ DatabaseAndTable DatabaseCatalog::tryGetDatabaseAndTable(const StorageID & table
     if (auto res = tryGetTableFromIntentions(table_id, local_context); res.second)
         return res;
 #endif
-    return local_context->hasQueryContext() ?
-        local_context->getQueryContext()->getOrCacheStorage(table_id, [&](){ return getTableImpl(table_id, local_context, nullptr); }) :
-        getTableImpl(table_id, local_context, nullptr);
+    return getTableOfQuery(table_id, local_context, nullptr);
 }
 
 void DatabaseCatalog::loadMarkedAsDroppedTables()

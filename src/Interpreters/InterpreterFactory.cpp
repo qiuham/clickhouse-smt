@@ -142,6 +142,13 @@ InterpreterFactory::InterpreterPtr InterpreterFactory::get(ASTPtr & query, Conte
 
     String interpreter_name;
 
+#if CLICKHOUSE_CLOUD
+    /// Here it is the context of the query itself, and not only a copy (createCopyForSelect): table functions and parameterized views are
+    /// executed with it.
+    if (query->as<ASTSelectQuery>() || query->as<ASTSelectWithUnionQuery>() || query->as<ASTSelectIntersectExceptQuery>())
+        context->keepSharedCatalogNames();
+#endif
+
     if (query->as<ASTSelectQuery>())
     {
         if (context->getSettingsRef()[Setting::allow_experimental_analyzer])

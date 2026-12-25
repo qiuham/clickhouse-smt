@@ -3,7 +3,7 @@
 #include <Databases/IDatabase.h>
 #include <IO/WriteHelpers.h>
 #include <Interpreters/DatabaseCatalog.h>
-#include <Interpreters/SharedCatalogEngines.h>
+#include <Interpreters/SharedCatalogAlter.h>
 #include <Storages/IStorage.h>
 #include <Common/Exception.h>
 
@@ -17,13 +17,6 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int LOGICAL_ERROR;
-}
-
-bool canUpdateCatalogObjectInPlace(const CatalogRecord & old_record, const CatalogRecord & new_record)
-{
-    /// A database has only a name and a comment. The structure of a SharedMergeTree table follows Keeper by itself.
-    return old_record.kind == new_record.kind && old_record.engine == new_record.engine
-        && (old_record.isDatabase() || isSharedMergeTreeEngine(old_record.engine) || old_record.create_query == new_record.create_query);
 }
 
 const CatalogLocalSlot * CatalogLocalSlots::tryGet(const UUID & uuid) const
@@ -63,9 +56,23 @@ std::optional<CatalogReleasedObject> CatalogLocalSlots::wantExisting(
         case CatalogLocalSlot::State::Releasing:
             return std::nullopt;
         case CatalogLocalSlot::State::Ready:
-            if (previous && canUpdateCatalogObjectInPlace(previous->record, object->record))
+        {
+            if (object->record.create_query == slot.definition)
+            {
+                /// Also if the definition was taken back because it could not be applied.
+                slot.resetAlignment();
                 return std::nullopt;
-            return release(slot, uuid);
+            }
+            if (previous && previous->record.create_query == object->record.create_query)
+                return std::nullopt;   /// Not aligned yet.
+            /// With what the object is, not with what it should have become since.
+            CatalogRecord current = previous ? previous->record : object->record;
+            current.create_query = slot.definition;
+            if (!canUpdateCatalogObjectInPlace(current, object->record))
+                return release(slot, uuid);
+            slot.resetAlignment();
+            return std::nullopt;
+        }
         case CatalogLocalSlot::State::Failed:
             /// Another definition may be a good one.
             if (now_ms >= slot.retry_at_ms || !previous || previous->record.create_query != object->record.create_query)
@@ -94,7 +101,7 @@ std::optional<CatalogReleasedObject> CatalogLocalSlots::unwant(const UUID & uuid
     }
 }
 
-void CatalogLocalSlots::adopt(const UUID & uuid, const CatalogObjectPtr & object, UUIDReservation reservation, StoragePtr storage)
+void CatalogLocalSlots::adopt(const UUID & uuid, const CatalogObjectPtr & object, UUIDReservation reservation, StoragePtr storage, String definition)
 {
     const auto [it, inserted] = slots.emplace(uuid, CatalogLocalSlot{});
     if (!inserted)
@@ -104,6 +111,7 @@ void CatalogLocalSlots::adopt(const UUID & uuid, const CatalogObjectPtr & object
     slot.reservation = std::move(reservation);
     slot.want = object;
     setBuilt(uuid, nullptr, std::move(storage));
+    slot.definition = std::move(definition);
 }
 
 void CatalogLocalSlots::setBuilt(const UUID & uuid, DatabasePtr database, StoragePtr storage)
@@ -117,6 +125,23 @@ void CatalogLocalSlots::setBuilt(const UUID & uuid, DatabasePtr database, Storag
     slot.storage = std::move(storage);
     slot.error.clear();
     slot.failures = 0;
+    slot.definition = slot.want ? slot.want->record.create_query : String();
+    slot.resetAlignment();
+}
+
+void CatalogLocalSlots::setAligned(const UUID & uuid)
+{
+    auto & slot = slots.at(uuid);
+    slot.definition = slot.want->record.create_query;
+    slot.resetAlignment();
+}
+
+void CatalogLocalSlots::setNotAligned(const UUID & uuid, String error, UInt64 retry_at_ms)
+{
+    auto & slot = slots.at(uuid);
+    slot.alignment_error = std::move(error);
+    ++slot.alignment_failures;
+    slot.align_at_ms = retry_at_ms;
 }
 
 void CatalogLocalSlots::setFailed(const UUID & uuid, String error, UInt64 now_ms)
@@ -153,8 +178,12 @@ std::optional<UInt64> CatalogLocalSlots::getNextRetryTime() const
 {
     std::optional<UInt64> result;
     for (const auto & [_, slot] : slots)
+    {
         if (slot.state == CatalogLocalSlot::State::Failed)
             result = std::min(result.value_or(slot.retry_at_ms), slot.retry_at_ms);
+        else if (!slot.isAligned())
+            result = std::min(result.value_or(slot.align_at_ms), slot.align_at_ms);
+    }
     return result;
 }
 

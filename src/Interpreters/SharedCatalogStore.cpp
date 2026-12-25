@@ -369,14 +369,22 @@ void CatalogStore::detachLocks(const CatalogPlan & plan)
             target.lock->detach();
 }
 
-CatalogCommitResult CatalogStore::getFailedResult(const CatalogPlan & plan, const CatalogCommit & commit, const SendResult & sent)
+bool CatalogStore::isReferenceRefused(const CatalogCommit & commit, size_t failed_request)
 {
-    if (sent.status == SendResult::Status::LostNotApplied)
-        throw Exception(ErrorCodes::ABORTED,
-            "The connection to Keeper was lost twice during a commit to the Shared Catalog ({}). It was not applied. You can retry this error",
-            sent.code);
+    const auto kind = commit.ops.at(failed_request).kind;
+    return kind == CatalogCommit::OpKind::Parent || kind == CatalogCommit::OpKind::Blocker;
+}
 
-    const auto & op = commit.ops.at(sent.failed_request);
+Int32 CatalogStore::getCommittedVersion(const CatalogCommit & commit, const Coordination::Responses & responses)
+{
+    return dynamic_cast<const Coordination::SetResponse &>(*responses.at(commit.version_request)).stat.version;
+}
+
+CatalogCommitResult CatalogStore::getRefusedResult(
+    const CatalogPlan & plan, const CatalogCommit & commit, Coordination::Error code, size_t failed_request,
+    const Coordination::Responses & responses)
+{
+    const auto & op = commit.ops.at(failed_request);
     switch (op.kind)
     {
         case CatalogCommit::OpKind::Parent:
@@ -387,32 +395,47 @@ CatalogCommitResult CatalogStore::getFailedResult(const CatalogPlan & plan, cons
         case CatalogCommit::OpKind::Lock:
             throw Exception(ErrorCodes::ABORTED,
                 "The state of the lock of object {} in the Shared Catalog is not as expected ({}): its session was lost, "
-                "or another server works with the object", plan.targets[op.index].uuid, sent.code);
+                "or another server works with the object", plan.targets[op.index].uuid, code);
 
         case CatalogCommit::OpKind::Target:
             throw Exception(ErrorCodes::ABORTED,
                 "Object {} of the Shared Catalog was changed by a concurrent DDL query ({}). You can retry this error",
-                plan.targets[op.index].uuid, sent.code);
+                plan.targets[op.index].uuid, code);
 
         case CatalogCommit::OpKind::Name:
-            if (sent.code == Coordination::Error::ZNODEEXISTS)
+            if (code == Coordination::Error::ZNODEEXISTS)
                 return {.status = CatalogCommitResult::Status::NameExists, .version = 0, .operation_id = commit.operation_id, .target = op.index};
-            if (sent.code == Coordination::Error::ZNOTEMPTY)
+            if (code == Coordination::Error::ZNOTEMPTY)
                 throw Exception(ErrorCodes::ABORTED, "Database {} of the Shared Catalog still has tables", plan.targets[op.index].uuid);
             throw Exception(ErrorCodes::CORRUPTED_DATA,
                 "The node of the name of object {} in the Shared Catalog is not as its record says ({}). "
-                "Run `clickhouse shared-catalog-util check`", plan.targets[op.index].uuid, sent.code);
+                "Run `clickhouse shared-catalog-util check`", plan.targets[op.index].uuid, code);
 
         case CatalogCommit::OpKind::Extra:
             if (plan.on_extra_failed)
-                plan.on_extra_failed(op.index, sent.code);
+                plan.on_extra_failed(op.index, code);
             break;
 
         case CatalogCommit::OpKind::Version:
         case CatalogCommit::OpKind::History:
             break;
     }
-    throw zkutil::KeeperMultiException(sent.code, commit.requests, sent.responses);
+    throw zkutil::KeeperMultiException(code, commit.requests, responses);
+}
+
+void CatalogStore::handleRefusal(
+    CatalogPlan & plan, const CatalogCommit & commit, Coordination::Error code, const Coordination::Responses & responses,
+    size_t retries) const
+{
+    const size_t failed_request = zkutil::getFailedOpIndex(code, responses);
+    if (isReferenceRefused(commit, failed_request) && retries < MAX_RETRIES)
+    {
+        LOG_DEBUG(log, "Something the commit depends on was changed ({}), trying again", code);
+        refreshReferences(plan);
+        return;
+    }
+    getRefusedResult(plan, commit, code, failed_request, responses);
+    throw Exception(ErrorCodes::LOGICAL_ERROR, "A commit to the Shared Catalog was refused without a reason");
 }
 
 CatalogCommitResult CatalogStore::commit(CatalogPlan plan) const
@@ -434,19 +457,22 @@ CatalogCommitResult CatalogStore::commit(CatalogPlan plan) const
             detachLocks(plan);
             return {
                 .status = CatalogCommitResult::Status::Committed,
-                .version = found_version ? *found_version
-                    : dynamic_cast<const Coordination::SetResponse &>(*sent.responses.at(commit.version_request)).stat.version,
+                .version = found_version ? *found_version : getCommittedVersion(commit, sent.responses),
                 .operation_id = commit.operation_id,
                 .target = 0};
         }
 
-        const bool is_reference_changed = sent.status == SendResult::Status::Refused
-            && (commit.ops.at(sent.failed_request).kind == CatalogCommit::OpKind::Parent
-                || commit.ops.at(sent.failed_request).kind == CatalogCommit::OpKind::Blocker);
-        if (!is_reference_changed || retry >= MAX_RETRIES)
-            return getFailedResult(plan, commit, sent);
-        LOG_DEBUG(log, "Something the commit depends on was changed ({}), trying again", sent.code);
-        refreshReferences(plan);
+        if (sent.status == SendResult::Status::LostNotApplied)
+            throw Exception(ErrorCodes::ABORTED,
+                "The connection to Keeper was lost twice during a commit to the Shared Catalog ({}). It was not applied. You can retry this error",
+                sent.code);
+        if (isReferenceRefused(commit, sent.failed_request) && retry < MAX_RETRIES)
+        {
+            LOG_DEBUG(log, "Something the commit depends on was changed ({}), trying again", sent.code);
+            refreshReferences(plan);
+            continue;
+        }
+        return getRefusedResult(plan, commit, sent.code, sent.failed_request, sent.responses);
     }
 }
 
@@ -467,7 +493,7 @@ CatalogLockedCommitResult CatalogStore::commitUnderLock(
         case SendResult::Status::Refused:
             break;
     }
-    if (getFailedResult(plan, commit, sent).status == CatalogCommitResult::Status::NameExists)
+    if (getRefusedResult(plan, commit, sent.code, sent.failed_request, sent.responses).status == CatalogCommitResult::Status::NameExists)
         throw Exception(ErrorCodes::TABLE_ALREADY_EXISTS, "Object {} of the Shared Catalog cannot get its name, it is taken", plan.targets.back().uuid);
     throw Exception(ErrorCodes::LOGICAL_ERROR, "A commit to the Shared Catalog was refused without a reason");
 }

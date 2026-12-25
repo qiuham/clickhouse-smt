@@ -10,6 +10,7 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/DDLGuard.h>
 #include <Interpreters/DatabaseCatalog.h>
+#include <Interpreters/SharedCatalogAlter.h>
 #include <Interpreters/SharedCatalogEngines.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Storages/IStorage.h>
@@ -28,6 +29,8 @@
 
 #include <algorithm>
 #include <chrono>
+
+#include <Poco/Timespan.h>
 
 #include <fmt/ranges.h>
 
@@ -69,11 +72,13 @@ constexpr UInt64 IDLE_PERIOD_MS = 10 * 1000;
 /// After something that has nothing to do with a particular object has failed.
 constexpr UInt64 ERROR_RETRY_MS = 1000;
 constexpr UInt64 BLOCKED_WARNING_PERIOD_MS = 60 * 1000;
+constexpr UInt64 ALTER_LOCK_TIMEOUT_MS = 1000;
 constexpr size_t MAX_STARTUP_ATTEMPTS = 10;
 constexpr auto WAIT_CHECK_PERIOD = std::chrono::milliseconds(100);
 
 /// For the other servers, in `pending` (G23 design 4.5).
 constexpr auto PENDING_LOCAL_RELEASE = "local_release: the previous table with this UUID is still in use";
+constexpr auto PENDING_SETTINGS = "settings: the new definition is not applied yet, another ALTER of the table is running";
 constexpr auto PENDING_LOCAL_CREATION = "local_creation: a creation with this UUID that has failed here is not cleaned up yet";
 
 UInt64 getNowMs()
@@ -308,8 +313,11 @@ UInt64 SharedCatalogApplier::applyOnce()
     {
         if (!publish(target))
             return getPublicationRetryDelay(blocked_publications++);
+        alignObjects(*target);
         setProgress(wanted);
     }
+    else if (alignObjects(*target))
+        setProgress(wanted);
     if (!is_progress_written && !is_starting)
     {
         try
@@ -382,8 +390,9 @@ void SharedCatalogApplier::updateSlots(const CatalogTargetStatePtr & target, con
                     return;
                 }
                 /// It was committed, also if its query does not know that or is gone.
+                auto definition = (*creation)->getCreateQuery();
                 auto created = (*creation)->release();
-                slots.adopt(uuid, object, std::move(created.reservation), std::move(created.storage));
+                slots.adopt(uuid, object, std::move(created.reservation), std::move(created.storage), std::move(definition));
                 is_changed = true;
                 return;
             }
@@ -697,6 +706,68 @@ bool SharedCatalogApplier::publish(const CatalogTargetStatePtr & target)
     return true;
 }
 
+bool SharedCatalogApplier::alignObjects(const CatalogTargetState & target)
+{
+    std::vector<UUID> uuids;
+    const UInt64 now_ms = getNowMs();
+    for (const auto & [uuid, slot] : slots.getAll())
+        if (!slot.isAligned() && slot.align_at_ms <= now_ms)
+            uuids.push_back(uuid);
+
+    /// The slots always have the newest definition, and there is one thread, so an older one never replaces a newer one.
+    const UInt64 lock_deadline_ms = now_ms + ALTER_LOCK_TIMEOUT_MS;
+    bool has_changes = false;
+    for (const auto & uuid : uuids)
+    {
+        const auto & slot = *slots.tryGet(uuid);
+        const auto & record = slot.want->record;
+        const String old_error = slot.alignment_error;
+        const bool is_first_attempt = slot.alignment_failures == 0;
+        String error;
+        bool is_aligned = false;
+        try
+        {
+            if (record.isDatabase())
+            {
+                slot.database->setDatabaseComment(getCatalogComment(record));
+                is_aligned = true;
+            }
+            else
+            {
+                const UInt64 current_ms = getNowMs();
+                const Poco::Timespan lock_timeout(
+                    static_cast<Poco::Timespan::TimeDiff>(lock_deadline_ms > current_ms ? lock_deadline_ms - current_ms : 0) * 1000);
+                is_aligned = alignCatalogTable(
+                    slot.storage, record, slot.definition, target.tryGetParent(record)->record.name, makeReplayContext(slot.want), lock_timeout);
+            }
+        }
+        catch (...)
+        {
+            error = getErrorText();
+        }
+
+        if (is_aligned)
+        {
+            slots.setAligned(uuid);
+            has_changes = true;
+            continue;
+        }
+        if (!error.empty() && error != old_error)
+        {
+            LOG_ERROR(log, "Cannot change `{}` ({}) by its new definition in the Shared Catalog, it works with the old one: {}",
+                record.name, uuid, error);
+            ProfileEvents::increment(ProfileEvents::SharedDatabaseCatalogFailedToApplyState);
+        }
+        has_changes |= is_first_attempt || error != old_error;
+        /// Another ALTER of the table is running, or it is something that does not become better so soon.
+        const UInt64 delay_ms = error.empty()
+            ? ALTER_LOCK_TIMEOUT_MS
+            : std::min(CatalogLocalSlots::MAX_RETRY_DELAY_MS, ALTER_LOCK_TIMEOUT_MS << std::min<size_t>(slot.alignment_failures, 6));
+        slots.setNotAligned(uuid, std::move(error), getNowMs() + delay_ms);
+    }
+    return has_changes;
+}
+
 void SharedCatalogApplier::setProgress(const CatalogWantedObjects & wanted)
 {
     CatalogReplicaProgress new_progress;
@@ -717,6 +788,10 @@ void SharedCatalogApplier::setProgress(const CatalogWantedObjects & wanted)
             new_progress.failed.emplace(uuid, slot.error);
         else if (slot.state != CatalogLocalSlot::State::Ready)
             new_progress.pending.emplace(uuid, PENDING_LOCAL_RELEASE);
+        else if (!slot.alignment_error.empty())
+            new_progress.failed.emplace(uuid, slot.alignment_error);
+        else if (!slot.isAligned())
+            new_progress.pending.emplace(uuid, PENDING_SETTINGS);
     }
     {
         std::lock_guard lock(progress_mutex);

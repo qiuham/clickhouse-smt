@@ -40,6 +40,7 @@ class ColumnsDescription;
 struct ConstraintsDescription;
 class IDisk;
 #if CLICKHOUSE_CLOUD
+struct SharedCatalogNames;
 struct SharedCatalogSnapshot;
 struct SharedCatalogDiff;
 #endif
@@ -150,11 +151,18 @@ public:
     /// The databases and tables of the Shared Catalog. They are found only there; `databases` has the databases as well, for those who list
     /// them, and `uuid_map` has the UUIDs of the tables without the tables. nullptr if there is no catalog.
     boost::shared_ptr<const SharedCatalogSnapshot> getSharedCatalogSnapshot() const;
+    /// With the names for whoever works with this context, which may be nullptr: a SELECT keeps the ones that it has seen first
+    /// (SharedCatalogQueryNames), for the others they are the ones of the snapshot. The snapshot is never older than the names.
+    std::pair<boost::shared_ptr<const SharedCatalogSnapshot>, std::shared_ptr<const SharedCatalogNames>> getSharedCatalogSnapshotAndNames(
+        const ContextPtr & context_) const;
     /// Replaces the snapshot, and changes everything else that must agree with it, at one moment. Only memory is changed: nothing is shut
     /// down, dropped or renamed here. If there is a database of this server with a name from `diff`, changes nothing and returns the name.
     std::optional<String> publishSharedCatalog(const SharedCatalogDiff & diff, std::unique_ptr<const SharedCatalogSnapshot> snapshot);
     /// Whether it is this very database that belongs to the catalog, and not another one with the same engine or name.
     bool isPublishedDatabase(const DatabasePtr & database) const;
+    /// For a query that keeps its names (SharedCatalogQueryNames): the UUID that the name of the table means for it, Nil if there is no such
+    /// table in the database. nullopt: the query does not keep them, or the database is not in the Shared Catalog.
+    std::optional<UUID> tryGetUUIDByNamesOfQuery(const StorageID & table_id, const ContextPtr & context_) const;
 #endif
 
     /// We need special synchronization between DROP/DETACH DATABASE and SYSTEM RESTART REPLICA
@@ -324,8 +332,10 @@ private:
     /// database is there. If there is no such table in the database, or it is not available, the table is nullptr, and in the latter case
     /// `exception` says why.
     std::optional<DatabaseAndTable> tryGetPublishedTable(
-        const StorageID & table_id, bool check_name, std::optional<Exception> * exception) const;
+        const StorageID & table_id, const ContextPtr & context_, bool check_name, std::optional<Exception> * exception) const;
 #endif
+    /// getTableImpl through the cache of the query.
+    DatabaseAndTable getTableOfQuery(const StorageID & table_id, const ContextPtr & context_, std::optional<Exception> * exception) const;
 
     explicit DatabaseCatalog(ContextMutablePtr global_context_);
     void assertDatabaseDoesntExistUnlocked(const String & database_name) const TSA_REQUIRES(databases_mutex);

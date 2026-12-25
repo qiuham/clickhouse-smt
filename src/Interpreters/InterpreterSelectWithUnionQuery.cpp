@@ -48,7 +48,7 @@ namespace ErrorCodes
 
 InterpreterSelectWithUnionQuery::InterpreterSelectWithUnionQuery(
     const ASTPtr & query_ptr_, ContextPtr context_, const SelectQueryOptions & options_, const Names & required_result_column_names)
-    : InterpreterSelectWithUnionQuery(query_ptr_, Context::createCopy(context_), options_, required_result_column_names)
+    : InterpreterSelectWithUnionQuery(query_ptr_, Context::createCopyForSelect(context_), options_, required_result_column_names)
 {
 }
 

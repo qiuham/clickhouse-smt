@@ -4,12 +4,13 @@
 #include <Common/AsyncLoader.h>
 #include <Common/Logger_fwd.h>
 
+#include <optional>
+
 
 namespace DB
 {
 
 class DatabaseFactory;
-struct SharedCatalogSnapshot;
 struct SharedCatalogPublishedObject;
 
 /** The `Shared` database engine. The database and its tables are in the Shared Catalog, nothing of them is on the disks of this server
@@ -46,7 +47,8 @@ public:
 
     /// Only inside of a query that the catalog executes: gives the table to it.
     void createTable(ContextPtr context, const String & table_name, const StoragePtr & table, const ASTPtr & query) override;
-    /// Nothing: the definition is changed only by the catalog. Called when a SharedMergeTree table follows its structure in Keeper.
+    /// Inside of ALTER that the catalog executes: commits the new definition. The table changes its memory only after that. Nothing if the table
+    /// only follows a definition or a structure that is committed already.
     void alterTable(ContextPtr context, const StorageID & table_id, const StorageInMemoryMetadata & metadata, bool validate_new_create_query) override;
 
     /// These must never be called.
@@ -82,8 +84,11 @@ protected:
     ASTPtr getCreateTableQueryImpl(const String & table_name, ContextPtr context, bool throw_on_error) const override;
 
 private:
-    /// The table in `snapshot`, nullptr if there is none.
-    const SharedCatalogPublishedObject * tryGetPublished(const SharedCatalogSnapshot * snapshot, const String & table_name) const;
+    /// By the name that the table has for `context`, which may be nullptr (DatabaseCatalog::getSharedCatalogSnapshotAndNames).
+    std::optional<SharedCatalogPublishedObject> tryGetPublished(const String & table_name, const ContextPtr & context) const;
+    /// All tables, in every state.
+    template <typename Function>
+    void forEachPublished(const ContextPtr & context, Function && function) const;
     [[noreturn]] void throwOnlyByCatalog(std::string_view what) const;
 
     const UUID uuid;

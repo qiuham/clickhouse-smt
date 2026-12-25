@@ -129,7 +129,8 @@ BlockIO InterpreterUpdateQuery::execute()
     if (updates_columns)
         required_access.emplace_back(AccessType::ALTER_UPDATE, update_query.getDatabase(), update_query.getTable());
 
-    if (!update_query.cluster.empty())
+    /// The patch part of a table that is shared by all servers must be written only once.
+    if (!update_query.cluster.empty() && !maybeRemoveOnCluster(query_ptr, getContext()))
     {
         /// Substitute the database into table functions that use the current database implicitly, e.g.
         /// `merge('tables_regexp')`, before `executeDDLQueryOnCluster` replaces `currentDatabase()` with the

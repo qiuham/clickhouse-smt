@@ -4,6 +4,7 @@
 #include <Core/ServerUUID.h>
 #include <Core/Settings.h>
 #include <Databases/DDLDependencyVisitor.h>
+#include <Databases/DDLLoadingDependencyVisitor.h>
 #include <Databases/DatabaseOnDisk.h>
 #include <Databases/DatabaseReplicated.h>
 #include <Databases/DatabaseShared.h>
@@ -14,12 +15,15 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/DDLGuard.h>
 #include <Interpreters/DatabaseCatalog.h>
+#include <Interpreters/InterpreterAlterQuery.h>
 #include <Interpreters/InterpreterCreateQuery.h>
+#include <Interpreters/SharedCatalogAlter.h>
 #include <Interpreters/SharedCatalogApplier.h>
 #include <Interpreters/SharedCatalogCleaner.h>
 #include <Interpreters/SharedCatalogCluster.h>
 #include <Interpreters/SharedCatalogEngines.h>
 #include <Interpreters/SharedCatalogGroups.h>
+#include <Interpreters/SharedCatalogOnCluster.h>
 #include <Interpreters/SharedCatalogPublished.h>
 #include <Interpreters/SharedCatalogQueryStatus.h>
 #include <Interpreters/SharedCatalogRemoval.h>
@@ -29,6 +33,8 @@
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTDropQuery.h>
 #include <Parsers/ASTFunction.h>
+#include <Parsers/ASTLiteral.h>
+#include <Parsers/ASTQueryWithOnCluster.h>
 #include <Parsers/ASTRenameQuery.h>
 #include <Parsers/ASTUndropQuery.h>
 #include <QueryPipeline/BlockIO.h>
@@ -46,6 +52,7 @@
 #include <Common/threadPoolCallbackRunner.h>
 #include <Common/typeid_cast.h>
 #include <base/sleep.h>
+#include <base/sort.h>
 
 #include <algorithm>
 #include <ctime>
@@ -207,15 +214,20 @@ void SharedDatabaseCatalog::checkQueryIsImplemented(const ASTPtr & query, QueryF
         return;
     }
 
-    String what;
     if (const auto * rename = query->as<ASTRenameQuery>())
-        what = rename->database ? "RENAME DATABASE" : (rename->exchange ? "EXCHANGE" : "RENAME");
-    else if (const auto * alter = query->as<ASTAlterQuery>())
-        what = alter->alter_object == ASTAlterQuery::AlterObjectType::DATABASE
-            ? "ALTER DATABASE" : "ALTER of the structure, the settings or the comment of a table";
-    else
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected query for the Shared Catalog: {}", sanitizeQueryForHistory(query));
-    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "{} is not implemented yet for a Shared database. Nothing was changed", what);
+    {
+        if (rename->rename_if_cannot_exchange)
+            throw Exception(ErrorCodes::NOT_IMPLEMENTED, "CREATE OR REPLACE and REPLACE are not implemented yet in a Shared database");
+        return;
+    }
+    if (const auto * alter = query->as<ASTAlterQuery>())
+    {
+        checkCatalogAlterIsSupported(*alter);
+        return;
+    }
+    if (query->as<ASTUndropQuery>())
+        return;
+    throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected query for the Shared Catalog: {}", sanitizeQueryForHistory(query));
 }
 
 std::unique_ptr<SharedDatabaseCatalog> SharedDatabaseCatalog::catalog;
@@ -510,10 +522,10 @@ void SharedDatabaseCatalog::bindPlan(CatalogPlan & plan, const Published & publi
 void SharedDatabaseCatalog::addDependencies(CatalogPlan & plan, const Published & published) const
 {
     const auto & snapshot = *published.snapshot;
-    const auto & [database_identity, database_record] = plan.parents.front();
     for (const auto & target : plan.targets)
     {
-        const QualifiedTableName table{database_record.name, target.after->name};
+        const UUID database_uuid = target.after->parent_uuid;
+        const QualifiedTableName table{getDatabase(published, database_uuid, toString(database_uuid))->record.name, target.after->name};
         const auto found = getDependenciesFromCreateQuery(
             global_context, table, parseCatalogDefinition(*target.after, table.database), table.database);
         auto dependencies = found.dependencies;
@@ -521,14 +533,14 @@ void SharedDatabaseCatalog::addDependencies(CatalogPlan & plan, const Published 
             dependencies.insert(found.mv_from_dependency->getQualifiedName());
         for (const auto & dependency : dependencies)
         {
-            const auto it = snapshot.databases.find(dependency.database);
-            if (it == snapshot.databases.end())
+            const auto it = snapshot.names->databases.find(dependency.database);
+            if (it == snapshot.names->databases.end())
                 continue;   /// It is in a database of this server, or nowhere.
             const auto * dependency_object = snapshot.tryGetTable(it->second, dependency.table);
             if (!dependency_object)
                 continue;
             plan.blockers.push_back(*dependency_object->object);
-            if (it->second != database_identity.uuid)
+            if (it->second != database_uuid)
                 plan.blockers.push_back(*snapshot.tryGet(it->second)->object);
         }
     }
@@ -563,6 +575,11 @@ BlockIO SharedDatabaseCatalog::tryExecuteDDLQuery(const ASTPtr & query, ContextP
         return drop->table ? dropOrDetachTable(query, context, flags) : dropDatabase(query, context, flags);
     if (const auto * undrop = query->as<ASTUndropQuery>())
         throw Exception(ErrorCodes::LOGICAL_ERROR, "UNDROP of {} is not executed by undropTable", backQuote(undrop->getTable()));
+    if (query->as<ASTRenameQuery>())
+        return rename(query, context, flags);
+    if (const auto * alter = query->as<ASTAlterQuery>())
+        return alter->alter_object == ASTAlterQuery::AlterObjectType::DATABASE
+            ? alterDatabaseComment(query, context, flags) : alterTable(query, context, flags);
     const auto & create = query->as<const ASTCreateQuery &>();
     if (!create.table)
         return createDatabase(create, context, flags);
@@ -669,8 +686,8 @@ BlockIO SharedDatabaseCatalog::createTable(const ASTPtr & query, const ContextPt
     const auto pending = std::make_shared<CatalogPendingSet>();
     {
         const auto snapshot = getPublishedSnapshot();
-        const auto it = snapshot->databases.find(create.getDatabase());
-        if (it == snapshot->databases.end())
+        const auto it = snapshot->names->databases.find(create.getDatabase());
+        if (it == snapshot->names->databases.end())
             throw Exception(ErrorCodes::UNKNOWN_DATABASE, "Database {} does not exist", backQuote(create.getDatabase()));
         pending->database = *snapshot->tryGet(it->second)->object;
     }
@@ -687,7 +704,7 @@ BlockIO SharedDatabaseCatalog::createTable(const ASTPtr & query, const ContextPt
         create_context->setDDLOrOnClusterInternal(true);
         create_context->setSharedCatalogDDL(std::move(ddl));
 
-        InterpreterCreateQuery interpreter(query->clone(), create_context);
+        InterpreterCreateQuery interpreter(cloneNormalizedCreateQuery(query), create_context);
         interpreter.setInternal(flags.internal);
         interpreter.execute();
     }
@@ -947,8 +964,8 @@ BlockIO SharedDatabaseCatalog::dropOrDetachTable(const ASTPtr & query, const Con
     /// The table that the interpreter has seen, if it says which one: another one may have got its name meanwhile.
     auto find_table = [&](const SharedCatalogSnapshot & snapshot) -> const SharedCatalogPublishedObject *
     {
-        const auto database = snapshot.databases.find(database_name);
-        const auto * table = database == snapshot.databases.end() ? nullptr : snapshot.tryGetTable(database->second, table_name);
+        const auto database = snapshot.names->databases.find(database_name);
+        const auto * table = database == snapshot.names->databases.end() ? nullptr : snapshot.tryGetTable(database->second, table_name);
         return table && (drop.uuid == UUIDHelpers::Nil || table->object->identity.uuid == drop.uuid) ? table : nullptr;
     };
 
@@ -1030,8 +1047,8 @@ BlockIO SharedDatabaseCatalog::dropDatabase(const ASTPtr & query, const ContextP
         UUID database_uuid{};
         {
             const auto snapshot = getPublishedSnapshot();
-            const auto database = snapshot->databases.find(database_name);
-            if (database == snapshot->databases.end())
+            const auto database = snapshot->names->databases.find(database_name);
+            if (database == snapshot->names->databases.end())
             {
                 if (drop.if_exists)
                     return {};
@@ -1039,7 +1056,7 @@ BlockIO SharedDatabaseCatalog::dropDatabase(const ASTPtr & query, const ContextP
             }
             database_uuid = database->second;
             /// As for a table. The dictionaries are always dropped with their database.
-            for (const auto & [_, uuid] : snapshot->tables.at(database_uuid))
+            for (const auto & [_, uuid] : snapshot->names->tables.at(database_uuid))
             {
                 throwIfCatalogQueryIsCancelled(context, /*hint=*/ {});
                 if (const auto * table = snapshot->tryGet(uuid); table && table->storage && !table->storage->isDictionary())
@@ -1145,6 +1162,349 @@ void SharedDatabaseCatalog::waitForRemoval(const RecordIdentity & object, const 
         "distributed_ddl_task_timeout", CATALOG_QUERY_IS_COMMITTED, object.uuid, watch.elapsedSeconds());
 }
 
+bool SharedDatabaseCatalog::tryRemoveOnCluster(const ASTPtr & query, const ContextPtr & context)
+{
+    auto * query_on_cluster = dynamic_cast<ASTQueryWithOnCluster *>(query.get());
+    if (!initialized() || context->getClientInfo().is_shared_catalog_internal || !query_on_cluster || query_on_cluster->cluster.empty())
+        return false;
+
+    const auto & catalog_instance = instance();
+    const String & catalog_cluster = catalog_instance.getClusterName();
+    const String cluster_name = context->getMacros()->expand(query_on_cluster->cluster);
+    const auto * create = query->as<ASTCreateQuery>();
+
+    auto find_databases = [&]
+    {
+        std::vector<CatalogNamedDatabase> databases;
+        if (create && !create->table)
+        {
+            /// It does not exist yet.
+            const bool is_managed = !create->attach && shouldCreateDatabase(context, *create);
+            databases.push_back({create->getDatabase(), is_managed ? CatalogDatabaseOwner::Catalog : CatalogDatabaseOwner::Other});
+            return databases;
+        }
+        const auto & database_catalog = DatabaseCatalog::instance();
+        for (const auto & name : getDatabasesOfOnClusterQuery(query, context->getCurrentDatabase()))
+        {
+            const auto database = database_catalog.tryGetDatabase(name);
+            databases.push_back({name, !database ? CatalogDatabaseOwner::Missing
+                : (database_catalog.isPublishedDatabase(database) ? CatalogDatabaseOwner::Catalog : CatalogDatabaseOwner::Other)});
+        }
+        return databases;
+    };
+    auto find_missing = [](const std::vector<CatalogNamedDatabase> & databases)
+    {
+        return std::ranges::find(databases, CatalogDatabaseOwner::Missing, &CatalogNamedDatabase::owner);
+    };
+
+    auto databases = find_databases();
+    if (isClusterOfCatalog(cluster_name, catalog_cluster) && find_missing(databases) != databases.end())
+    {
+        /// Maybe another server has just created it.
+        catalog_instance.catchUp(context);
+        databases = find_databases();
+        if (const auto missing = find_missing(databases); create && missing != databases.end())
+            throw Exception(ErrorCodes::UNKNOWN_DATABASE, "Database {} does not exist", backQuote(missing->name));
+    }
+    if (!shouldRemoveOnCluster(cluster_name, catalog_cluster, databases))
+        return false;
+    query_on_cluster->cluster.clear();
+    return true;
+}
+
+BlockIO SharedDatabaseCatalog::alterTable(const ASTPtr & query, const ContextPtr & context, QueryFlags flags)
+{
+    static constexpr auto nothing_changed = "Nothing was changed by this query";
+    const auto & alter = query->as<const ASTAlterQuery &>();
+    const String database_name = getDatabaseNameOfQuery(context, query);
+    const String table_name = alter.getTable();
+    catchUp(context);
+
+    auto find_table = [&]
+    {
+        const auto snapshot = getPublishedSnapshot();
+        const auto database = snapshot->names->databases.find(database_name);
+        const auto * table = database == snapshot->names->databases.end() ? nullptr : snapshot->tryGetTable(database->second, table_name);
+        if (!table)
+            throw Exception(ErrorCodes::UNKNOWN_TABLE, "Could not find table: {}", table_name);
+        if (!table->storage)
+            throw makeUnavailableTableException(*table, database_name);
+        return table->object;
+    };
+    auto table = find_table();
+    if (table->record.engine == "Alias")
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+            "ALTER through alias is not supported in a Shared database. Execute the ALTER directly on the target table of {}.{}",
+            backQuote(database_name), backQuote(table_name));
+    /// The new definition is made from the metadata in memory, so the last one must be applied already. Whoever changes the table after that
+    /// changes the version of its record, and the commit fails.
+    applier->waitForVersion(/*version=*/ 0, table->identity.uuid, context, nothing_changed);
+    table = find_table();
+
+    auto make_plan = [&](CatalogRecord new_record)
+    {
+        auto plan = makePlan(query, context);
+        const auto published = lockPublished();
+        const QualifiedTableName name{database_name, table_name};
+        const auto definition = parseCatalogDefinition(new_record, database_name);
+        DatabaseCatalog::instance().checkTableCanBeAddedWithNoCyclicDependencies(name,
+            getDependenciesFromCreateQuery(global_context, name, definition, database_name).dependencies,
+            getLoadingDependenciesFromCreateQuery(global_context, name, definition));
+
+        CatalogPlan::Target target;
+        target.uuid = table->identity.uuid;
+        target.before = *table;
+        target.after = std::move(new_record);
+        plan.targets.push_back(std::move(target));
+        bindPlan(plan, published, getDatabase(published, table->record.parent_uuid, database_name));
+        addDependencies(plan, published);
+        return plan;
+    };
+    const auto table_alter = std::make_shared<CatalogTableAlter>(
+        connection->store, connection->session->getPaths().uuids(), *table, database_name, make_plan);
+    {
+        auto ddl = std::make_shared<SharedCatalogDDL>();
+        ddl->connection = connection;
+        ddl->is_initial = true;
+        ddl->table_alter = table_alter;
+        /// As createTable: as the user, with all checks of a query of a user.
+        auto alter_context = Context::createCopy(context);
+        alter_context->getClientInfo().is_shared_catalog_internal = true;
+        alter_context->setDDLOrOnClusterInternal(true);
+        alter_context->setSharedCatalogDDL(std::move(ddl));
+        try
+        {
+            /// Waits for the structure and the data by `alter_sync` and `mutations_sync`, which is not what finishQuery waits for: an ALTER with a
+            /// long mutation must not hold the other queries of the catalog.
+            InterpreterAlterQuery(query->clone(), alter_context).execute();
+        }
+        catch (Exception & e)
+        {
+            if (table_alter->getCommittedVersion())
+            {
+                fetcher->wake();
+                e.addMessage(String(CATALOG_QUERY_IS_COMMITTED));
+            }
+            throw;
+        }
+    }
+    const auto version = table_alter->getCommittedVersion();
+    if (!version)
+        return {};
+    return finishQuery(*version, {table->identity.uuid}, context, flags);
+}
+
+BlockIO SharedDatabaseCatalog::alterDatabaseComment(const ASTPtr & query, const ContextPtr & context, QueryFlags flags)
+{
+    const auto & alter = query->as<const ASTAlterQuery &>();
+    const String database_name = alter.getDatabase();
+    catchUp(context);
+
+    auto plan = makePlan(query, context);
+    UUID uuid;
+    {
+        const auto published = lockPublished();
+        const auto it = published.snapshot->names->databases.find(database_name);
+        uuid = it == published.snapshot->names->databases.end() ? UUIDHelpers::Nil : it->second;
+        const auto database = getDatabase(published, uuid, database_name);
+
+        const auto definition = parseCatalogDefinition(database->record, database_name);
+        auto & create = definition->as<ASTCreateQuery &>();
+        /// They are only about the comment, see checkCatalogAlterIsSupported. The last one stays.
+        for (const auto & child : alter.command_list->children)
+            create.set(create.comment, make_intrusive<ASTLiteral>(AlterCommand::parse(child->as<ASTAlterCommand>())->comment.value()));
+
+        CatalogPlan::Target target;
+        target.uuid = uuid;
+        target.before = *database;
+        target.after = database->record;
+        target.after->create_query = makeDatabaseDefinition(create, uuid);
+        plan.targets.push_back(std::move(target));
+        plan.history_seq = std::min(plan.history_seq, published.state->versions.last_seq);
+    }
+    const auto version = connection->store->commit(std::move(plan)).version;
+    return finishQuery(version, {uuid}, context, flags);
+}
+
+struct SharedDatabaseCatalog::RenamedTables
+{
+    StorageID from;
+    StorageID to;
+    bool is_exchange = false;
+    bool is_dictionary = false;
+    bool if_exists = false;
+};
+
+BlockIO SharedDatabaseCatalog::rename(const ASTPtr & query, const ContextPtr & context, QueryFlags flags)
+{
+    const auto & rename_query = query->as<const ASTRenameQuery &>();
+    const String current_database = context->getCurrentDatabase();
+    std::optional<Int32> version;
+    std::vector<UUID> uuids;
+    /// One after another, as in the other databases: if one fails, the ones before it are renamed already.
+    for (const auto & element : rename_query.getElements())
+    {
+        if (rename_query.database)
+        {
+            if (const auto renamed = renameDatabase(query, context, element.from.getDatabase(), element.to.getDatabase(), element.if_exists))
+            {
+                uuids.push_back(renamed->first);
+                version = renamed->second;
+            }
+            continue;
+        }
+        auto get_id = [&](const ASTRenameQuery::Table & table)
+        {
+            const String database_name = table.getDatabase();
+            return StorageID{database_name.empty() ? current_database : database_name, table.getTable()};
+        };
+        const RenamedTables names{
+            .from = get_id(element.from), .to = get_id(element.to), .is_exchange = rename_query.exchange,
+            .is_dictionary = rename_query.dictionary, .if_exists = element.if_exists};
+        if (const auto renamed = renameTable(query, context, names, uuids))
+            version = renamed;
+    }
+    if (!version)
+        return {};
+    /// The same table may be renamed several times by one query.
+    ::sort(uuids.begin(), uuids.end());
+    uuids.erase(std::unique(uuids.begin(), uuids.end()), uuids.end());
+    return finishQuery(*version, uuids, context, flags);
+}
+
+std::optional<Int32> SharedDatabaseCatalog::renameTable(
+    const ASTPtr & query, const ContextPtr & context, const RenamedTables & names, std::vector<UUID> & uuids)
+{
+    const auto & [from, to, is_exchange, is_dictionary, if_exists] = names;
+    const auto & settings = context->getSettingsRef();
+    const std::string_view what = is_exchange ? "exchange" : "rename";
+    catchUp(context);
+
+    auto plan = makePlan(query, context);
+    {
+        const auto published = lockPublished();
+        const auto & snapshot = *published.snapshot;
+        auto find_database = [&](const String & name)
+        {
+            const auto it = snapshot.names->databases.find(name);
+            if (it == snapshot.names->databases.end() && DatabaseCatalog::instance().tryGetDatabase(name))
+                throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+                    "Moving tables between databases of different engines is not supported: database {} is not in the Shared Catalog", backQuote(name));
+            return getDatabase(published, it == snapshot.names->databases.end() ? UUIDHelpers::Nil : it->second, name);
+        };
+        const auto from_database = find_database(from.database_name);
+        const auto to_database = find_database(to.database_name);
+
+        const auto * table = snapshot.tryGetTable(from_database->identity.uuid, from.table_name);
+        const auto * other = snapshot.tryGetTable(to_database->identity.uuid, to.table_name);
+        if (!table && if_exists)
+            return std::nullopt;
+        if (!table || (is_exchange && !other))
+            throw Exception(ErrorCodes::UNKNOWN_TABLE, "Table {} does not exist", (table ? to : from).getNameForLogs());
+        if (is_exchange && table == other)
+            return std::nullopt;
+        if (!is_exchange && other)
+            throw Exception(ErrorCodes::TABLE_ALREADY_EXISTS, "Table {} already exists", to.getNameForLogs());
+
+        auto check = [&](const SharedCatalogPublishedObject & object, const StorageID & new_name)
+        {
+            const auto & record = object.object->record;
+            const auto * main_object = snapshot.tryGet(record.main_uuid);
+            checkIsNotCatalogInnerTable(*object.object, main_object ? main_object->object : nullptr, what);
+            /// As DatabaseAtomic::renameTable.
+            if (is_dictionary && record.engine != "Dictionary")
+                throw Exception(ErrorCodes::INCORRECT_QUERY,
+                    "Use RENAME/EXCHANGE TABLE (instead of RENAME/EXCHANGE DICTIONARY) for tables");
+            if (object.storage)
+                object.storage->checkTableCanBeRenamed(StorageID{new_name.database_name, new_name.table_name, object.object->identity.uuid});
+        };
+        check(*table, to);
+        if (is_exchange)
+            check(*other, from);
+
+        /// As InterpreterRenameQuery::executeToTables.
+        auto & database_catalog = DatabaseCatalog::instance();
+        if (is_exchange)
+            database_catalog.checkTablesCanBeExchangedWithNoCyclicDependencies(from, to);
+        else
+        {
+            database_catalog.checkTableCanBeRenamedWithNoCyclicDependencies(from, to);
+            const bool check_referential = settings[Setting::check_referential_table_dependencies];
+            database_catalog.checkTableCanBeRemovedOrRenamed(
+                from, check_referential, !check_referential && settings[Setting::check_table_dependencies]);
+        }
+
+        const UUID table_uuid = table->object->identity.uuid;
+        plan.targets = is_exchange
+            ? makeCatalogExchangeTargets(*published.state, table_uuid, other->object->identity.uuid)
+            : makeCatalogRenameTargets(*published.state, table_uuid, to_database->identity.uuid, to.table_name);
+        bindPlan(plan, published, to_database);
+        if (from_database->identity.uuid != to_database->identity.uuid)
+        {
+            bindPlan(plan, published, from_database);
+            /// What was in the same database with the table may be in another one now, and DROP DATABASE must see that.
+            addDependencies(plan, published);
+        }
+    }
+
+    for (const auto & target : plan.targets)
+        uuids.push_back(target.uuid);
+    const auto result = connection->store->commit(std::move(plan));
+    if (result.status == CatalogCommitResult::Status::NameExists)
+        throw Exception(ErrorCodes::TABLE_ALREADY_EXISTS, "Table {} or one of its inner tables already exists", to.getNameForLogs());
+    /// The query itself must find the tables by their new names (InterpreterRenameQuery).
+    if (context->hasQueryContext())
+        for (const auto & id : {from, to})
+            context->getQueryContext()->dropStorageCacheEntry(id);
+    return result.version;
+}
+
+std::optional<std::pair<UUID, Int32>> SharedDatabaseCatalog::renameDatabase(
+    const ASTPtr & query, const ContextPtr & context, const String & old_name, const String & new_name, bool if_exists)
+{
+    const auto & settings = context->getSettingsRef();
+    catchUp(context);
+
+    auto plan = makePlan(query, context);
+    UUID uuid;
+    {
+        const auto published = lockPublished();
+        const auto & snapshot = *published.snapshot;
+        const auto it = snapshot.names->databases.find(old_name);
+        if (it == snapshot.names->databases.end() && if_exists)
+            return std::nullopt;
+        uuid = it == snapshot.names->databases.end() ? UUIDHelpers::Nil : it->second;
+        const auto database = getDatabase(published, uuid, old_name);
+        /// Also a database that only this server has. Another server that has one shows the catalog's as broken.
+        if (DatabaseCatalog::instance().isDatabaseExist(new_name))
+            throw Exception(ErrorCodes::DATABASE_ALREADY_EXISTS, "Database {} already exists", backQuote(new_name));
+
+        /// As DatabaseAtomic::renameDatabase.
+        const bool check_referential = settings[Setting::check_referential_table_dependencies];
+        for (const auto & [table_name, table_uuid] : snapshot.names->tables.at(uuid))
+        {
+            DatabaseCatalog::instance().checkTableCanBeRemovedOrRenamed(
+                StorageID{old_name, table_name, table_uuid}, check_referential,
+                !check_referential && settings[Setting::check_table_dependencies]);
+            if (const auto * table = snapshot.tryGet(table_uuid); table && table->storage)
+                table->storage->checkTableCanBeRenamed(StorageID{new_name, table_name, table_uuid});
+        }
+
+        /// The tables know their database by its UUID.
+        CatalogPlan::Target target;
+        target.uuid = uuid;
+        target.before = *database;
+        target.after = database->record;
+        target.after->name = new_name;
+        plan.targets.push_back(std::move(target));
+        plan.history_seq = std::min(plan.history_seq, published.state->versions.last_seq);
+    }
+    const auto result = connection->store->commit(std::move(plan));
+    if (result.status == CatalogCommitResult::Status::NameExists)
+        throw Exception(ErrorCodes::DATABASE_ALREADY_EXISTS, "Database {} already exists", backQuote(new_name));
+    return std::pair{uuid, result.version};
+}
+
 BlockIO SharedDatabaseCatalog::attachTable(const ASTPtr & query, const ContextPtr & context, QueryFlags flags)
 {
     const auto & create = query->as<const ASTCreateQuery &>();
@@ -1155,8 +1515,8 @@ BlockIO SharedDatabaseCatalog::attachTable(const ASTPtr & query, const ContextPt
     auto plan = makePlan(query, context);
     {
         const auto published = lockPublished();
-        const auto it = published.snapshot->databases.find(database_name);
-        const auto database = getDatabase(published, it == published.snapshot->databases.end() ? UUIDHelpers::Nil : it->second, database_name);
+        const auto it = published.snapshot->names->databases.find(database_name);
+        const auto database = getDatabase(published, it == published.snapshot->names->databases.end() ? UUIDHelpers::Nil : it->second, database_name);
         const UUID database_uuid = database->identity.uuid;
         if (published.snapshot->tryGetTable(database_uuid, table_name))
         {
@@ -1276,8 +1636,8 @@ std::optional<SharedDatabaseCatalog::UnavailableTable> SharedDatabaseCatalog::tr
     const auto snapshot = DatabaseCatalog::instance().getSharedCatalogSnapshot();
     if (!snapshot)
         return std::nullopt;
-    const auto database = snapshot->databases.find(table_id.database_name);
-    const auto * table = database == snapshot->databases.end() ? nullptr : snapshot->tryGetTable(database->second, table_id.table_name);
+    const auto database = snapshot->names->databases.find(table_id.database_name);
+    const auto * table = database == snapshot->names->databases.end() ? nullptr : snapshot->tryGetTable(database->second, table_id.table_name);
     if (!table || table->storage)
         return std::nullopt;
     const auto & engine = table->object->record.engine;

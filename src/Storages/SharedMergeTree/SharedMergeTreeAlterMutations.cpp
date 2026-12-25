@@ -1,6 +1,7 @@
 #include <Storages/StorageSharedMergeTree.h>
 
 #include <Storages/SharedMergeTree/DatabaseDDLOperations.h>
+#include <Storages/SharedMergeTree/SharedCatalogTable.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMutations.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
 #include <Storages/AlterCommands.h>
@@ -214,19 +215,34 @@ void StorageSharedMergeTree::assertWritableForAlter() const
         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Table {} is in readonly mode", getStorageID().getNameForLogs());
 }
 
+void StorageSharedMergeTree::fenceLostSession(const zkutil::ZooKeeperPtr & zookeeper, Coordination::Error code)
+{
+    /// These two are answers of Keeper (CatalogStore::send): it has refused the request, and will refuse it again.
+    if (code == Coordination::Error::ZNOAUTH || code == Coordination::Error::ZOUTOFMEMORY)
+        throw Coordination::Exception::fromMessage(code, "Keeper has refused the request, nothing was applied");
+    if (!zookeeper->expired())
+        zookeeper->finalize("The outcome of a request is not known");
+}
+
+void StorageSharedMergeTree::recalculateImplicitStatistics(StorageInMemoryMetadata & new_metadata, const MergeTreeSettings & settings) const
+{
+    removeImplicitStatistics(new_metadata.columns);
+    const auto [auto_statistics_types, _] = getNewImplicitStatisticsTypes(new_metadata, settings);
+    addImplicitStatistics(new_metadata.columns, auto_statistics_types);
+}
+
 void StorageSharedMergeTree::setTableStructure(const StorageID & table_id, const ContextPtr & local_context,
     ColumnsDescription new_columns, const ReplicatedMergeTreeTableMetadata::Diff & metadata_diff, int32_t new_metadata_version)
 {
     /// As StorageReplicatedMergeTree::setTableStructure.
-    auto metadata_snapshot = getInMemoryMetadataPtr(local_context, false);
+    /// Under the lock of ALTER: not what the query has read before it.
+    auto metadata_snapshot = getInMemoryMetadataPtr(local_context, /*bypass_metadata_cache=*/ true);
     const StorageInMemoryMetadata & old_metadata = *metadata_snapshot;
 
     StorageInMemoryMetadata new_metadata = metadata_diff.getNewMetadata(new_columns, old_metadata.virtuals, local_context, old_metadata);
     new_metadata.setMetadataVersion(new_metadata_version);
 
-    auto settings = getSettings();
-    auto [auto_stats_types, _] = getNewImplicitStatisticsTypes(new_metadata, *settings);
-    addImplicitStatistics(new_metadata.columns, auto_stats_types);
+    recalculateImplicitStatistics(new_metadata, *getSettings());
 
     checkTTLExpressions(new_metadata, old_metadata);
     setProperties(new_metadata, old_metadata);
@@ -580,6 +596,7 @@ void StorageSharedMergeTree::mutateImpl(
         }
         if (!database_ddl && Coordination::isHardwareError(rc))
         {
+            fenceLostSession(zookeeper, rc);
             auto outcome = decideEntryCreated(entry.operation_id, mutations_version, max_sequence);
             if (outcome.created)
             {
@@ -652,7 +669,8 @@ void StorageSharedMergeTree::alterImpl(
     auto table_id = getStorageID();
     const auto & query_settings = query_context->getSettingsRef();
 
-    auto metadata_snapshot = getInMemoryMetadataPtr(query_context, false);
+    /// Not from the cache of the query, which may be older than the lock of ALTER: a column that another ALTER has added since would be lost.
+    auto metadata_snapshot = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
     StorageInMemoryMetadata future_metadata = *metadata_snapshot;
     KeyDescription old_sorting_key = future_metadata.sorting_key;
 
@@ -664,9 +682,18 @@ void StorageSharedMergeTree::alterImpl(
 
     checkMetadataDoesNotExceedMaxQuerySize(table_id, future_metadata, query_context);
 
+    /// In a Shared database everything is committed at once together with the definition, and nothing is changed in memory here.
+    ISharedCatalogAlter * const catalog_alter = getCatalogAlter(query_context);
+    if (catalog_alter && !changesSharedStructure(commands))
+    {
+        commitCatalogDefinition(*catalog_alter, future_metadata, metadata_snapshot->getMetadataVersion(), query_context);
+        table_lock_holder.unlock();
+        return;
+    }
+
     /// Settings and comments are local (design 5.7: table settings by the DDL of a Replicated database), as the three branches
     /// of R:6891-6950.
-    if (commands.isSettingsAlter())
+    if (!catalog_alter && commands.isSettingsAlter())
     {
         changeSettings(future_metadata.settings_changes, table_lock_holder);
         onSettingsChanged();
@@ -675,13 +702,13 @@ void StorageSharedMergeTree::alterImpl(
         DatabaseCatalog::instance().getDatabase(table_id.database_name)->alterTable(query_context, table_id, future_metadata, /*validate_new_create_query=*/true);
         return;
     }
-    if (commands.isCommentAlter())
+    if (!catalog_alter && commands.isCommentAlter())
     {
         setInMemoryMetadata(future_metadata);
         DatabaseCatalog::instance().getDatabase(table_id.database_name)->alterTable(query_context, table_id, future_metadata, /*validate_new_create_query=*/true);
         return;
     }
-    if (commands.areNonReplicatedAlterCommands())
+    if (!catalog_alter && commands.areNonReplicatedAlterCommands())
     {
         changeSettings(future_metadata.settings_changes, table_lock_holder);
         onSettingsChanged();
@@ -729,6 +756,11 @@ void StorageSharedMergeTree::alterImpl(
         /// Not from the query cache: a round after a wait or a failed multi must see the structure, settings and comment the
         /// table has now (the cache keeps the first snapshot of the query).
         auto current_metadata = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
+        /// `future_metadata` was made from the structure at the beginning, and nothing else may be replaced by it.
+        if (current_metadata->getMetadataVersion() != entry_metadata_version)
+            throw Exception(ErrorCodes::CANNOT_ASSIGN_ALTER,
+                "The structure of table {} was changed by a concurrent ALTER (version {}, this ALTER began with {}). You can retry this error",
+                table_id.getNameForLogs(), current_metadata->getMetadataVersion(), entry_metadata_version);
         ReplicatedMergeTreeTableMetadata future_metadata_in_zk(*this, current_metadata);
         if (astToString(future_metadata.sorting_key.definition_ast) != astToString(current_metadata->sorting_key.definition_ast))
             future_metadata_in_zk.sorting_key = astToString(extractKeyExpressionList(future_metadata.sorting_key.definition_ast));
@@ -805,7 +837,7 @@ void StorageSharedMergeTree::alterImpl(
         auto ast_to_str = [](ASTPtr query) -> String { return query ? query->formatIgnoringRedundantParentheses() : ""; };
         const bool settings_are_changed = ast_to_str(current_metadata->settings_changes) != ast_to_str(future_metadata.settings_changes);
         const bool comment_is_changed = current_metadata->comment != future_metadata.comment;
-        if (settings_are_changed || comment_is_changed)
+        if (!catalog_alter && (settings_are_changed || comment_is_changed))
         {
             StorageInMemoryMetadata metadata_copy = *current_metadata;
             if (settings_are_changed)
@@ -861,6 +893,9 @@ void StorageSharedMergeTree::alterImpl(
             applyMetadataChangesToCreateQuery(ast, future_metadata, query_context);
             definition.emplace_back(zkutil::makeSetRequest(metadata_zk_path, getObjectDefinitionFromCreateQuery(ast), -1));
         }
+        const size_t catalog_begin = ops.size();
+        if (catalog_alter)
+            definition = catalog_alter->makeRequests(future_metadata, query_context);
 
         Coordination::Responses results;
         Coordination::Error rc;
@@ -889,7 +924,14 @@ void StorageSharedMergeTree::alterImpl(
         {
             if (have_mutation && !results.empty())
                 mutation_znode = createdEntryName(results[mutation_path_idx]);
+            if (catalog_alter)
+                catalog_alter->onCommitted(getCatalogResponses(results, catalog_begin));
             break;
+        }
+        if (catalog_alter && isCatalogRefused(rc, results, catalog_begin))
+        {
+            catalog_alter->onRefused(rc, getCatalogResponses(results, catalog_begin));
+            continue;
         }
         if (rc == Coordination::Error::ZBADVERSION)
         {
@@ -905,23 +947,43 @@ void StorageSharedMergeTree::alterImpl(
             /// The outcome is unknown (design 5.7): with a mutation, its operation id decides; a pure structure change is
             /// committed if `metadata` is now at the next version with exactly what was written, not committed if the version
             /// did not move; anything else is unknown, and nothing is sent again.
+            fenceLostSession(zookeeper, rc);
             if (have_mutation)
             {
                 auto outcome = decideEntryCreated(entry.operation_id, mutations_version, max_sequence);
+                if (catalog_alter)
+                    checkCatalogAgrees(*catalog_alter, getZooKeeperAfterFence(), outcome.created);
                 if (outcome.created)
                 {
                     mutation_znode = outcome.znode_name;
                     break;
                 }
                 /// Not created: the multi was not applied (the metadata Set is in the same multi).
+                if (catalog_alter)
+                    throwCatalogAlterNotApplied(rc);
                 continue;
             }
             auto fenced = getZooKeeperAfterFence();
             auto values = fenced->get(Strings{fs::path(zookeeper_path) / "metadata", fs::path(zookeeper_path) / "columns"});
-            if (values[0].stat.version == new_metadata_version && values[0].data == new_metadata_str && values[1].data == new_columns_str)
+            const bool is_structure_committed
+                = values[0].stat.version == new_metadata_version && values[0].data == new_metadata_str && values[1].data == new_columns_str;
+            const bool is_structure_unchanged = values[0].stat.version == current_metadata->getMetadataVersion();
+            if (catalog_alter && is_structure_unchanged)
+                checkCatalogAgrees(*catalog_alter, fenced, /*is_table_committed=*/ false);
+            /// The structure alone does not say who has written it: another server may have executed the same ALTER. The operation in the
+            /// history of the catalog does, also if the structure was changed once more since.
+            const bool is_committed
+                = catalog_alter && !is_structure_unchanged ? catalog_alter->findOutcome(fenced) : is_structure_committed;
+            if (is_committed)
                 break;
-            if (values[0].stat.version == current_metadata->getMetadataVersion())
+            if (is_structure_unchanged && catalog_alter)
+                throwCatalogAlterNotApplied(rc);
+            if (is_structure_unchanged)
                 continue;
+            if (catalog_alter)
+                throw Exception(ErrorCodes::CANNOT_ASSIGN_ALTER,
+                    "The structure of table {} was changed by a concurrent ALTER, this one was not applied. You can retry this error",
+                    table_id.getNameForLogs());
             throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION, "The outcome of ALTER is unknown: the structure changed meanwhile");
         }
         throw Coordination::Exception::fromMessage(rc, "Alter cannot be assigned because of Zookeeper error");

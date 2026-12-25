@@ -124,7 +124,7 @@ ASTPtr normalizeAndValidateQuery(const ASTPtr & query, const Names & column_name
 
 ContextMutablePtr buildContext(const ContextPtr & context, const SelectQueryOptions & select_query_options)
 {
-    auto result_context = Context::createCopy(context);
+    auto result_context = Context::createCopyForSelect(context);
 
     if (select_query_options.shard_num)
         result_context->addSpecialScalar(
@@ -167,6 +167,16 @@ ContextMutablePtr buildContext(const ContextPtr & context, const SelectQueryOpti
         && select_query_options.to_stage != QueryProcessingStage::Complete)
         result_context->setSetting("inject_random_order_for_select_without_order_by", false);
 
+    return result_context;
+}
+
+/// A copy of `original_context` for the other plan of the same query, which must find the same tables.
+ContextMutablePtr copyContextForOtherPlan(const ContextPtr & original_context, [[maybe_unused]] const ContextPtr & context)
+{
+    auto result_context = Context::createCopy(original_context);
+#if CLICKHOUSE_CLOUD
+    result_context->setSharedCatalogQueryNames(context->getSharedCatalogQueryNames());
+#endif
     return result_context;
 }
 
@@ -356,7 +366,7 @@ InterpreterSelectQueryAnalyzer::InterpreterSelectQueryAnalyzer(
     , planner(query_tree, select_query_options, post_filter_)
     , query_plan_with_parallel_replicas_builder(
           // Copy over the original `context_` since we need the original value of  `enable_parallel_replicas` that might be changed in `buildContext`.
-          [ast = query_->clone(), ctx = Context::createCopy(context_), select_options = select_query_options_, column_names]()
+          [ast = query_->clone(), ctx = copyContextForOtherPlan(context_, context), select_options = select_query_options_, column_names]()
           { return buildQueryPlanForAutomaticParallelReplicas(ast, ctx, select_options, column_names); })
 {
     tweakSettingsForStreamingQuery(context, query_tree);
@@ -376,7 +386,7 @@ InterpreterSelectQueryAnalyzer::InterpreterSelectQueryAnalyzer(
     , query_plan_with_parallel_replicas_builder(
           // Copy over the original `context_` since we need the original value of  `enable_parallel_replicas` that might be changed in `buildContext`.
           [ast = query_->clone(),
-           ctx = Context::createCopy(context_),
+           ctx = copyContextForOtherPlan(context_, context),
            storage = storage_,
            select_options = select_query_options_,
            column_names]() { return buildQueryPlanForAutomaticParallelReplicas(ast, ctx, select_options, storage, column_names); })
@@ -393,7 +403,7 @@ InterpreterSelectQueryAnalyzer::InterpreterSelectQueryAnalyzer(
     , planner(query_tree_, select_query_options)
     , query_plan_with_parallel_replicas_builder(
           // Copy over the original `context_` since we need the original value of  `enable_parallel_replicas` that might be changed in `buildContext`.
-          [tree = query_tree_->clone(), ctx = Context::createCopy(context_), select_options = select_query_options_]()
+          [tree = query_tree_->clone(), ctx = copyContextForOtherPlan(context_, context), select_options = select_query_options_]()
           { return buildQueryPlanForAutomaticParallelReplicas(tree->toAST(), ctx, select_options); })
 {
     tweakSettingsForStreamingQuery(context, query_tree);

@@ -46,6 +46,12 @@ std::optional<UUID> chooseCatalogUndropCandidate(
 std::vector<CatalogPlan::Target> makeCatalogUndropTargets(
     const CatalogTargetState & state, const UUID & database_uuid, const String & table_name, const UUID & uuid);
 
+/// RENAME of a table. To another database it goes together with its inner tables, whose names depend only on its UUID.
+std::vector<CatalogPlan::Target> makeCatalogRenameTargets(
+    const CatalogTargetState & state, const UUID & uuid, const UUID & new_database_uuid, const String & new_name);
+/// EXCHANGE of two tables: the names, and the databases with the inner tables if they are different.
+std::vector<CatalogPlan::Target> makeCatalogExchangeTargets(const CatalogTargetState & state, const UUID & first, const UUID & second);
+
 /// Somebody has verified by hand that the shared entity of the object is removed, or belongs to somebody else: its record may be removed (5.3).
 /// Also for an object whose removal has stopped before the write barrier (DROP_SCHEDULED, or a table of a database that is being removed): it
 /// goes on without the barrier, and cannot be brought back any more. Throws BAD_ARGUMENTS if it is not being removed.

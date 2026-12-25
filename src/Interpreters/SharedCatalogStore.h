@@ -146,6 +146,15 @@ public:
     CatalogLockedCommitResult commitUnderLock(
         const zkutil::ZooKeeperPtr & lock_session, const CatalogPlan & plan, const FindApplied & find_applied) const;
 
+    /// For the requests of buildCommit that somebody else sends as a part of an own multi. `responses` are of these requests.
+    /// The version of the commit.
+    static Int32 getCommittedVersion(const CatalogCommit & commit, const Coordination::Responses & responses);
+    /// One of the requests was refused. If it is about something that the targets depend on, reads that again and changes the operation, as
+    /// commit() does; `retries` is how many times it was done already. Otherwise throws the same as commit().
+    void handleRefusal(
+        CatalogPlan & plan, const CatalogCommit & commit, Coordination::Error code, const Coordination::Responses & responses,
+        size_t retries) const;
+
     /// Creates the record of a table as an INTENTION together with its lock. `parent` is its database. `extra`: additional checks.
     CatalogIntention beginObject(
         const UUID & uuid, CatalogRecord record, CatalogObject parent, const Coordination::Requests & extra = {}) const;
@@ -197,8 +206,12 @@ private:
     SendResult send(
         zkutil::ZooKeeperPtr zookeeper, const Coordination::Requests & requests, const FindApplied & find_applied, bool resend) const;
 
-    /// The outcome of a commit that was not applied: the name is taken, or an exception.
-    static CatalogCommitResult getFailedResult(const CatalogPlan & plan, const CatalogCommit & commit, const SendResult & sent);
+    /// Something that the targets depend on was changed.
+    static bool isReferenceRefused(const CatalogCommit & commit, size_t failed_request);
+    /// The outcome of a commit that Keeper has refused: the name is taken, or an exception.
+    static CatalogCommitResult getRefusedResult(
+        const CatalogPlan & plan, const CatalogCommit & commit, Coordination::Error code, size_t failed_request,
+        const Coordination::Responses & responses);
     static void detachLocks(const CatalogPlan & plan);
 
     /// Reads `plan.parents` and `plan.blockers` again; throws if one of them is not the same object or is not Created any more.

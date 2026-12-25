@@ -46,11 +46,8 @@ const SharedCatalogPublishedObject * SharedCatalogSnapshot::tryGet(const UUID & 
 
 const SharedCatalogPublishedObject * SharedCatalogSnapshot::tryGetTable(const UUID & database_uuid, const String & table_name) const
 {
-    const auto names = tables.find(database_uuid);
-    if (names == tables.end())
-        return nullptr;
-    const auto it = names->second.find(table_name);
-    return it == names->second.end() ? nullptr : tryGet(it->second);
+    const auto uuid = names->tryGetTable(database_uuid, table_name);
+    return uuid ? tryGet(*uuid) : nullptr;
 }
 
 QualifiedTableName SharedCatalogSnapshot::getTableName(const CatalogRecord & record) const
@@ -88,6 +85,7 @@ std::unique_ptr<SharedCatalogSnapshot> makeSharedCatalogSnapshot(
     auto snapshot = std::make_unique<SharedCatalogSnapshot>();
     snapshot->generation = generation;
     snapshot->versions = versions;
+    auto names = std::make_shared<SharedCatalogNames>();
 
     for (const auto & [uuid, slot] : slots.getAll())
     {
@@ -104,8 +102,8 @@ std::unique_ptr<SharedCatalogSnapshot> makeSharedCatalogSnapshot(
             object.database = slot.database;
             if (object.state == PublishedState::Ready)
             {
-                snapshot->databases.emplace(record.name, uuid);
-                snapshot->tables.try_emplace(uuid);
+                names->databases.emplace(record.name, uuid);
+                names->tables.try_emplace(uuid);
             }
         }
         else
@@ -119,10 +117,11 @@ std::unique_ptr<SharedCatalogSnapshot> makeSharedCatalogSnapshot(
                 object.storage.reset();
                 object.error = "its database is not available on this server";
             }
-            snapshot->tables[record.parent_uuid].emplace(record.name, uuid);
+            names->tables[record.parent_uuid].emplace(record.name, uuid);
         }
         snapshot->objects.emplace(uuid, std::move(object));
     }
+    snapshot->names = std::move(names);
     return snapshot;
 }
 
@@ -175,11 +174,11 @@ SharedCatalogDiff makeSharedCatalogDiff(
                 .storage = new_object->storage, .old_id = StorageID(old_name.database, old_name.table, uuid),
                 .new_id = StorageID(new_name.database, new_name.table, uuid)});
 
-            const auto old_name_now = new_snapshot.databases.find(old_name.database);
-            const auto new_name_before = before.databases.find(new_name.database);
+            const auto old_name_now = new_snapshot.names->databases.find(old_name.database);
+            const auto new_name_before = before.names->databases.find(new_name.database);
             const bool is_exchange
-                = (old_name_now != new_snapshot.databases.end() && new_snapshot.tryGetTable(old_name_now->second, old_name.table))
-                && (new_name_before != before.databases.end() && before.tryGetTable(new_name_before->second, new_name.table));
+                = (old_name_now != new_snapshot.names->databases.end() && new_snapshot.tryGetTable(old_name_now->second, old_name.table))
+                && (new_name_before != before.names->databases.end() && before.tryGetTable(new_name_before->second, new_name.table));
             if (!is_exchange)
                 diff.renamed_sources.emplace_back(old_name, new_name);
         }
