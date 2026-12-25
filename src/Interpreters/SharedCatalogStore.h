@@ -94,6 +94,17 @@ struct CatalogCommitResult
     size_t target = 0;
 };
 
+/// Of a commit that is protected by a lock of its session. If Keeper has refused it, or if it is not known whether it was applied, there is an
+/// exception instead.
+enum class CatalogLockedCommitResult : UInt8
+{
+    Committed,
+    /// It was applied, but the answer was lost. The lock has gone with its session: it has to be taken again before anything else is done.
+    CommittedWithoutLock,
+    /// It was not applied and never will be, and the lock is lost as well.
+    Lost,
+};
+
 /// A table that is being created.
 struct CatalogIntention
 {
@@ -124,6 +135,16 @@ public:
     ///  - a parent or a dependency was changed: tries again up to 3 times with the same targets, unless it is gone;
     ///  - UNKNOWN_STATUS_OF_TRANSACTION: the answer was lost, and it is not possible to find out what happened.
     CatalogCommitResult commit(CatalogPlan plan) const;
+
+    /// Tells whether a multi was applied. Called with a new session, when a request that is still on its way cannot be applied any more.
+    /// If it cannot tell, it throws.
+    using FindApplied = std::function<bool(const zkutil::ZooKeeperPtr & zookeeper)>;
+
+    /// For a plan that checks an ephemeral lock of `lock_session`. It is sent by this very session and never again: another session has not
+    /// got the lock, although its node may be there for a while. Nothing of the plan is read again either. If the answer is lost,
+    /// `find_applied` decides (not the history, a part of which may be removed while the lock is held for a long time).
+    CatalogLockedCommitResult commitUnderLock(
+        const zkutil::ZooKeeperPtr & lock_session, const CatalogPlan & plan, const FindApplied & find_applied) const;
 
     /// Creates the record of a table as an INTENTION together with its lock. `parent` is its database. `extra`: additional checks.
     CatalogIntention beginObject(
@@ -171,13 +192,14 @@ private:
         size_t failed_request = 0;
     };
 
-    /// Tells whether the multi was applied. Called when a request that is still on its way cannot be applied any more.
-    using FindApplied = std::function<bool(const zkutil::ZooKeeperPtr & zookeeper)>;
-
     /// Sends a multi with `check_session_valid`. If the answer is lost, finds out what happened, and with `resend` sends it once more.
     /// The multi must not be able to be applied twice.
     SendResult send(
         zkutil::ZooKeeperPtr zookeeper, const Coordination::Requests & requests, const FindApplied & find_applied, bool resend) const;
+
+    /// The outcome of a commit that was not applied: the name is taken, or an exception.
+    static CatalogCommitResult getFailedResult(const CatalogPlan & plan, const CatalogCommit & commit, const SendResult & sent);
+    static void detachLocks(const CatalogPlan & plan);
 
     /// Reads `plan.parents` and `plan.blockers` again; throws if one of them is not the same object or is not Created any more.
     void refreshReferences(CatalogPlan & plan) const;

@@ -362,6 +362,59 @@ void CatalogStore::refreshReferences(CatalogPlan & plan) const
         plan.on_refreshed(plan);
 }
 
+void CatalogStore::detachLocks(const CatalogPlan & plan)
+{
+    for (const auto & target : plan.targets)
+        if (target.lock)
+            target.lock->detach();
+}
+
+CatalogCommitResult CatalogStore::getFailedResult(const CatalogPlan & plan, const CatalogCommit & commit, const SendResult & sent)
+{
+    if (sent.status == SendResult::Status::LostNotApplied)
+        throw Exception(ErrorCodes::ABORTED,
+            "The connection to Keeper was lost twice during a commit to the Shared Catalog ({}). It was not applied. You can retry this error",
+            sent.code);
+
+    const auto & op = commit.ops.at(sent.failed_request);
+    switch (op.kind)
+    {
+        case CatalogCommit::OpKind::Parent:
+        case CatalogCommit::OpKind::Blocker:
+            throw Exception(ErrorCodes::ABORTED,
+                "The objects the query depends on are being changed all the time by concurrent DDL queries. You can retry this error");
+
+        case CatalogCommit::OpKind::Lock:
+            throw Exception(ErrorCodes::ABORTED,
+                "The state of the lock of object {} in the Shared Catalog is not as expected ({}): its session was lost, "
+                "or another server works with the object", plan.targets[op.index].uuid, sent.code);
+
+        case CatalogCommit::OpKind::Target:
+            throw Exception(ErrorCodes::ABORTED,
+                "Object {} of the Shared Catalog was changed by a concurrent DDL query ({}). You can retry this error",
+                plan.targets[op.index].uuid, sent.code);
+
+        case CatalogCommit::OpKind::Name:
+            if (sent.code == Coordination::Error::ZNODEEXISTS)
+                return {.status = CatalogCommitResult::Status::NameExists, .version = 0, .operation_id = commit.operation_id, .target = op.index};
+            if (sent.code == Coordination::Error::ZNOTEMPTY)
+                throw Exception(ErrorCodes::ABORTED, "Database {} of the Shared Catalog still has tables", plan.targets[op.index].uuid);
+            throw Exception(ErrorCodes::CORRUPTED_DATA,
+                "The node of the name of object {} in the Shared Catalog is not as its record says ({}). "
+                "Run `clickhouse shared-catalog-util check`", plan.targets[op.index].uuid, sent.code);
+
+        case CatalogCommit::OpKind::Extra:
+            if (plan.on_extra_failed)
+                plan.on_extra_failed(op.index, sent.code);
+            break;
+
+        case CatalogCommit::OpKind::Version:
+        case CatalogCommit::OpKind::History:
+            break;
+    }
+    throw zkutil::KeeperMultiException(sent.code, commit.requests, sent.responses);
+}
+
 CatalogCommitResult CatalogStore::commit(CatalogPlan plan) const
 {
     auto component_guard = Coordination::setCurrentComponent("SharedCatalogStore::commit");
@@ -376,15 +429,9 @@ CatalogCommitResult CatalogStore::commit(CatalogPlan plan) const
         };
         const auto sent = send(session->get(), commit.requests, find_applied, /*resend=*/ true);
 
-        if (sent.status == SendResult::Status::LostNotApplied)
-            throw Exception(ErrorCodes::ABORTED,
-                "The connection to Keeper was lost twice during a commit to the Shared Catalog ({}). It was not applied. You can retry this error",
-                sent.code);
         if (sent.status == SendResult::Status::Applied)
         {
-            for (const auto & target : plan.targets)
-                if (target.lock)
-                    target.lock->detach();
+            detachLocks(plan);
             return {
                 .status = CatalogCommitResult::Status::Committed,
                 .version = found_version ? *found_version
@@ -393,48 +440,36 @@ CatalogCommitResult CatalogStore::commit(CatalogPlan plan) const
                 .target = 0};
         }
 
-        const auto & op = commit.ops.at(sent.failed_request);
-        switch (op.kind)
-        {
-            case CatalogCommit::OpKind::Parent:
-            case CatalogCommit::OpKind::Blocker:
-                if (retry >= MAX_RETRIES)
-                    throw Exception(ErrorCodes::ABORTED,
-                        "The objects the query depends on are being changed all the time by concurrent DDL queries. You can retry this error");
-                LOG_DEBUG(log, "Something the commit depends on was changed ({}), trying again", sent.code);
-                refreshReferences(plan);
-                continue;
-
-            case CatalogCommit::OpKind::Lock:
-                throw Exception(ErrorCodes::ABORTED,
-                    "The state of the lock of object {} in the Shared Catalog is not as expected ({}): its session was lost, "
-                    "or another server works with the object", plan.targets[op.index].uuid, sent.code);
-
-            case CatalogCommit::OpKind::Target:
-                throw Exception(ErrorCodes::ABORTED,
-                    "Object {} of the Shared Catalog was changed by a concurrent DDL query ({}). You can retry this error",
-                    plan.targets[op.index].uuid, sent.code);
-
-            case CatalogCommit::OpKind::Name:
-                if (sent.code == Coordination::Error::ZNODEEXISTS)
-                    return {.status = CatalogCommitResult::Status::NameExists, .version = 0, .operation_id = commit.operation_id, .target = op.index};
-                if (sent.code == Coordination::Error::ZNOTEMPTY)
-                    throw Exception(ErrorCodes::ABORTED, "Database {} of the Shared Catalog still has tables", plan.targets[op.index].uuid);
-                throw Exception(ErrorCodes::CORRUPTED_DATA,
-                    "The node of the name of object {} in the Shared Catalog is not as its record says ({}). "
-                    "Run `clickhouse shared-catalog-util check`", plan.targets[op.index].uuid, sent.code);
-
-            case CatalogCommit::OpKind::Extra:
-                if (plan.on_extra_failed)
-                    plan.on_extra_failed(op.index, sent.code);
-                break;
-
-            case CatalogCommit::OpKind::Version:
-            case CatalogCommit::OpKind::History:
-                break;
-        }
-        throw zkutil::KeeperMultiException(sent.code, commit.requests, sent.responses);
+        const bool is_reference_changed = sent.status == SendResult::Status::Refused
+            && (commit.ops.at(sent.failed_request).kind == CatalogCommit::OpKind::Parent
+                || commit.ops.at(sent.failed_request).kind == CatalogCommit::OpKind::Blocker);
+        if (!is_reference_changed || retry >= MAX_RETRIES)
+            return getFailedResult(plan, commit, sent);
+        LOG_DEBUG(log, "Something the commit depends on was changed ({}), trying again", sent.code);
+        refreshReferences(plan);
     }
+}
+
+CatalogLockedCommitResult CatalogStore::commitUnderLock(
+    const zkutil::ZooKeeperPtr & lock_session, const CatalogPlan & plan, const FindApplied & find_applied) const
+{
+    auto component_guard = Coordination::setCurrentComponent("SharedCatalogStore::commitUnderLock");
+    const auto commit = buildCommit(plan);
+    const auto sent = send(lock_session, commit.requests, find_applied, /*resend=*/ false);
+    switch (sent.status)
+    {
+        case SendResult::Status::Applied:
+            detachLocks(plan);
+            /// `send` closes the session as soon as an answer is lost, and goes on with another one.
+            return sent.zookeeper == lock_session ? CatalogLockedCommitResult::Committed : CatalogLockedCommitResult::CommittedWithoutLock;
+        case SendResult::Status::LostNotApplied:
+            return CatalogLockedCommitResult::Lost;
+        case SendResult::Status::Refused:
+            break;
+    }
+    if (getFailedResult(plan, commit, sent).status == CatalogCommitResult::Status::NameExists)
+        throw Exception(ErrorCodes::TABLE_ALREADY_EXISTS, "Object {} of the Shared Catalog cannot get its name, it is taken", plan.targets.back().uuid);
+    throw Exception(ErrorCodes::LOGICAL_ERROR, "A commit to the Shared Catalog was refused without a reason");
 }
 
 std::optional<CatalogObject> CatalogStore::tryReadObject(const zkutil::ZooKeeperPtr & zookeeper, const UUID & uuid) const

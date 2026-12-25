@@ -1158,7 +1158,15 @@ bool StorageSharedMergeTree::prepareCatalogReplica(const zkutil::ZooKeeperPtr & 
     Coordination::Stat creator_stat;
     std::optional<String> creator_info;
     if (zookeeper->exists(path, &replica_stat))
-        creator_info = zookeeper->get(path / "creator_info", &creator_stat);
+    {
+        creator_info.emplace();
+        /// It is created together with the replica. Without it nobody knows whose replica it is.
+        if (!zookeeper->tryGet(path / "creator_info", *creator_info, &creator_stat))
+        {
+            LOG_ERROR(log, "Replica {} has no node `creator_info`: table will stay in readonly mode", replica_path);
+            return false;
+        }
+    }
 
     switch (decideOnSharedCatalogReplica(
         owns_replica_name, creator_info, zookeeper->exists(path / "is_active"), toString(getStorageID().uuid), toString(ServerUUID::get())))

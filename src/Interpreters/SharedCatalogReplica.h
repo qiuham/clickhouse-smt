@@ -9,6 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 
 namespace DB
@@ -53,6 +54,19 @@ enum class CatalogProgressWriteResult : UInt8
     NotActive,
 };
 
+/// What a server has reached, as the others see it. All of it is of one moment.
+struct CatalogReplicaStatus
+{
+    bool is_active = false;
+    Int32 version = 0;
+    /// About the objects that were asked for: why the first of them is broken there, and whether one of them is not there yet.
+    std::optional<String> error;
+    bool is_pending = false;
+};
+/// Of all registered servers.
+std::map<String, CatalogReplicaStatus> readCatalogReplicaStatuses(
+    const zkutil::ZooKeeperPtr & zookeeper, const CatalogPaths & paths, const std::vector<UUID> & uuids);
+
 /// What to do if `active` exists (design 2.6).
 enum class CatalogActiveNodeDecision : UInt8
 {
@@ -87,6 +101,9 @@ public:
 
     /// Fails a multi unless this server is still the registered one in the same session.
     Coordination::RequestPtr makeActiveCheck() const;
+
+    /// The clock of Keeper, in milliseconds: writes `active` again to look at it. Throws if this server is not registered any more.
+    int64_t getKeeperTimeMs() const;
 
     /// The writes are serialized, and `progress` never goes back, also after a new registration. Keeper errors are thrown.
     CatalogProgressWriteResult writeProgress(const CatalogReplicaProgress & progress);

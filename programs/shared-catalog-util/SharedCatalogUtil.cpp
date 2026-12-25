@@ -13,7 +13,9 @@
 #include <IO/WriteHelpers.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/SharedCatalogDependencies.h>
+#include <Interpreters/SharedCatalogGroups.h>
 #include <Interpreters/SharedCatalogInspection.h>
+#include <Interpreters/SharedCatalogRemoval.h>
 #include <Interpreters/SharedCatalogSettings.h>
 #include <Interpreters/SharedCatalogStateFetcher.h>
 #include <Interpreters/SharedCatalogStore.h>
@@ -23,7 +25,6 @@
 #include <Common/SensitiveDataMasker.h>
 #include <Common/Logger.h>
 #include <Common/ThreadPool.h>
-#include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/scope_guard_safe.h>
@@ -398,19 +399,12 @@ private:
     /// As DROP TABLE does: the snapshots of the tables must be unlocked before.
     static void checkNoSnapshotLocks(const zkutil::ZooKeeperPtr & zookeeper, const CatalogPlan & plan)
     {
-        auto check_table = [&](const UUID & uuid)
-        {
-            Strings parts;
-            const String path = String(SNAPSHOT_ROOT_PATH) + "/" + toString(uuid);
-            const auto code = zookeeper->tryGetChildren(path, parts);
-            if (code != Coordination::Error::ZOK && code != Coordination::Error::ZNONODE)
-                throw zkutil::KeeperException::fromPath(code, path);
-            if (!parts.empty())
-                throw Exception(ErrorCodes::PART_IS_TEMPORARILY_LOCKED,
-                    "Table {} has parts locked by snapshots, run SYSTEM UNLOCK SNAPSHOT before", uuid);
-        };
+        std::vector<UUID> uuids;
         for (const auto & target : plan.targets)
-            check_table(target.uuid);
+            uuids.push_back(target.uuid);
+        if (const auto locked = findCatalogSnapshotLock(zookeeper, uuids))
+            throw Exception(ErrorCodes::PART_IS_TEMPORARILY_LOCKED,
+                "Table {} has parts locked by snapshots, run SYSTEM UNLOCK SNAPSHOT before", *locked);
     }
 
     int drop()
@@ -440,7 +434,7 @@ private:
         String done;
         if (options.data_verified)
         {
-            plan.targets.push_back(makeDataVerifiedTarget(zookeeper, *object));
+            plan.targets.push_back(makeDataVerifiedTarget(zookeeper, *state, *object, now));
             /// Nobody may be removing it now.
             addNoDropLockChecks(plan.extra, *paths, *object);
             plan.on_extra_failed = [&](size_t, Coordination::Error)
@@ -471,25 +465,16 @@ private:
         return 0;
     }
 
-    /// For the objects whose removal has stopped because it is not possible to prove that their data is removed (5.3).
-    CatalogPlan::Target makeDataVerifiedTarget(const zkutil::ZooKeeperPtr & zookeeper, const CatalogObject & object) const
+    /// For the objects whose data cannot be proved to be removed (5.3). Final, and without the write barrier: only after a check by hand.
+    CatalogPlan::Target makeDataVerifiedTarget(
+        const zkutil::ZooKeeperPtr & zookeeper, const CatalogTargetState & state, const CatalogObject & object, UInt64 now) const
     {
-        const auto & record = object.record;
-        if (record.stage != CatalogObjectStage::DropInProgress || !record.instance || record.cleanup == CatalogCleanup::Done)
-            throw Exception(ErrorCodes::BAD_ARGUMENTS,
-                "`--data-verified` is only for an object that is being removed and has data; object {} is {}, its cleanup is `{}`",
-                object.identity.uuid, toText(record.stage), toText(record.cleanup));
+        auto target = makeCatalogDataVerifiedTarget(state, object, now);
         const auto problem = findCatalogInstanceProblem(zookeeper, readCatalogUUID(zookeeper, *paths), object);
         if (!problem)
             throw Exception(ErrorCodes::BAD_ARGUMENTS,
                 "The data of object {} is still there and is its own: a server will remove it, there is nothing to verify", object.identity.uuid);
-        std::cerr << "The removal has stopped because of " << *problem << '\n';
-
-        CatalogPlan::Target target;
-        target.uuid = object.identity.uuid;
-        target.before = object;
-        target.after = record;
-        target.after->cleanup = CatalogCleanup::Done;
+        std::cerr << "The removal cannot be done because of " << *problem << '\n';
         return target;
     }
 
@@ -596,7 +581,8 @@ int mainEntryClickHouseSharedCatalogUtil(int argc, char ** argv)
             ("config-file,C", po::value<std::string>(&options.config_file)->default_value("/etc/clickhouse-server/config.xml"),
                 "the configuration of the server: Keeper, <shared_database_catalog>, and the disks for `find-unfinished-drops --remove`")
             ("data-verified", po::bool_switch(&options.data_verified),
-                "for `drop`: you have found out where the data of the object is, and nothing has to be removed any more")
+                "for `drop`: you have verified by hand that the directory of the object has no data any more. The record is removed without the "
+                "write barrier and without looking at the data. This is final: UNDROP is not possible after it")
             ("drop-delay-seconds", po::value<UInt64>(&options.drop_delay_seconds)->default_value(options.drop_delay_seconds),
                 "for `drop`: how long UNDROP is possible")
             ("tables-path", po::value<std::string>(&options.tables_path)->default_value("/clickhouse/tables"),
@@ -630,7 +616,8 @@ int mainEntryClickHouseSharedCatalogUtil(int argc, char ** argv)
                          "Commands that write:\n"
                          "  drop <uuid>               drop a table with its inner tables, or an empty database, if nothing depends on it,\n"
                          "                            or cancel an abandoned creation\n"
-                         "  drop <uuid> --data-verified   let the removal of an object finish although its data cannot be found\n"
+                         "  drop <uuid> --data-verified   let the removal of an object finish although its data cannot be found, also if it\n"
+                         "                            has not begun yet. Irreversible, only after you have checked the data by hand\n"
                          "  remove-replica <name>     forget a server that is gone\n"
                          "  find-unfinished-drops --remove   finish the interrupted removals\n\n"
                       << description << std::endl;

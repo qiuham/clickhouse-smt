@@ -80,7 +80,11 @@ public:
         auto it = slots.find(uuid);
         if (it == slots.end())
         {
-            UUIDReservation reservation = reserve();
+            /// The UUID may be still locked by our own former reservation: a query that has the old snapshot holds it for a moment.
+            const auto former = former_reservations.find(uuid);
+            UUIDReservation reservation = former == former_reservations.end() ? nullptr : former->second.lock();
+            if (!reservation)
+                reservation = reserve();
             it = slots.emplace(uuid, CatalogLocalSlot{}).first;
             it->second.reservation = std::move(reservation);
         }
@@ -104,15 +108,22 @@ public:
     /// When the first of the failed objects must be tried again, nullopt if there are none.
     std::optional<UInt64> getNextRetryTime() const;
 
-    void clear() { slots.clear(); }
+    void clear()
+    {
+        slots.clear();
+        former_reservations.clear();
+    }
 
 private:
     std::optional<CatalogReleasedObject> wantExisting(
         CatalogLocalSlot & slot, const UUID & uuid, const CatalogObjectPtr & object, UInt64 now_ms);
     static CatalogReleasedObject release(CatalogLocalSlot & slot, const UUID & uuid);
+    void erase(std::map<UUID, CatalogLocalSlot>::iterator it);
 
     /// Ordered, so that everything is done in the same order every time.
     std::map<UUID, CatalogLocalSlot> slots;
+    /// Of the slots that are gone.
+    std::map<UUID, std::weak_ptr<TemporaryLockForUUIDDirectory>> former_reservations;
     UInt64 last_object_generation = 0;
 };
 

@@ -1,5 +1,6 @@
 #include <Interpreters/SharedDatabaseCatalog.h>
 
+#include <Core/ServerSettings.h>
 #include <Core/ServerUUID.h>
 #include <Core/Settings.h>
 #include <Databases/DDLDependencyVisitor.h>
@@ -15,9 +16,13 @@
 #include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/InterpreterCreateQuery.h>
 #include <Interpreters/SharedCatalogApplier.h>
+#include <Interpreters/SharedCatalogCleaner.h>
 #include <Interpreters/SharedCatalogCluster.h>
 #include <Interpreters/SharedCatalogEngines.h>
+#include <Interpreters/SharedCatalogGroups.h>
 #include <Interpreters/SharedCatalogPublished.h>
+#include <Interpreters/SharedCatalogQueryStatus.h>
+#include <Interpreters/SharedCatalogRemoval.h>
 #include <Interpreters/SharedCatalogStartup.h>
 #include <Interpreters/SharedCatalogStateFetcher.h>
 #include <Parsers/ASTAlterQuery.h>
@@ -33,12 +38,14 @@
 #include <Common/FailPoint.h>
 #include <Common/Macros.h>
 #include <Common/Stopwatch.h>
+#include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
 #include <Common/quoteString.h>
 #include <Common/setThreadName.h>
 #include <Common/threadPoolCallbackRunner.h>
 #include <Common/typeid_cast.h>
+#include <base/sleep.h>
 
 #include <algorithm>
 #include <ctime>
@@ -61,8 +68,18 @@ namespace FailPoints
 
 namespace Setting
 {
+    extern const SettingsBool check_referential_table_dependencies;
+    extern const SettingsBool check_table_dependencies;
     extern const SettingsBool cloud_mode;
+    extern const SettingsBool database_atomic_wait_for_drop_and_detach_synchronously;
+    extern const SettingsDistributedDDLOutputMode distributed_ddl_output_mode;
+    extern const SettingsInt64 distributed_ddl_task_timeout;
     extern const SettingsBool throw_on_unsupported_query_inside_transaction;
+}
+
+namespace ServerSetting
+{
+    extern const ServerSettingsUInt64 database_atomic_delay_before_drop_table_sec;
 }
 
 namespace ErrorCodes
@@ -70,14 +87,18 @@ namespace ErrorCodes
     extern const int ABORTED;
     extern const int DATABASE_ALREADY_EXISTS;
     extern const int FAULT_INJECTED;
+    extern const int INCORRECT_QUERY;
     extern const int INVALID_CONFIG_PARAMETER;
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
+    extern const int PART_IS_TEMPORARILY_LOCKED;
     extern const int QUERY_IS_PROHIBITED;
     extern const int TABLE_ALREADY_EXISTS;
     extern const int TABLE_IS_DROPPED;
+    extern const int TIMEOUT_EXCEEDED;
     extern const int UNKNOWN_DATABASE;
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
+    extern const int UNKNOWN_TABLE;
 }
 
 namespace
@@ -85,6 +106,7 @@ namespace
 
 constexpr UInt64 MAINTENANCE_PERIOD_MS = 1000;
 constexpr UInt64 TRIM_PERIOD_SECONDS = 60;
+constexpr UInt64 REMOVAL_POLL_MS = 100;
 
 /// In parallel, because a table may be waiting for an answer of Keeper. Returns when all are done.
 template <typename Action>
@@ -148,8 +170,8 @@ void checkCreateTableIsImplemented(const ASTCreateQuery & create, QueryFlags fla
     if (create.attach)
     {
         if (!create.has_attach_from_path && !create.attach_as_replicated.has_value()
-            && (create.attach_short_syntax || (!create.storage && !create.columns_list)))
-            throw Exception(ErrorCodes::NOT_IMPLEMENTED, "ATTACH in a Shared database is not implemented yet");
+            && (create.attach_short_syntax || ((!create.storage || !create.storage->engine) && !create.columns_list)))
+            return;
         throw Exception(ErrorCodes::NOT_IMPLEMENTED,
             "ATTACH with a full definition, FROM a path or AS REPLICATED is not supported in a Shared database: there is no local data to "
             "attach. "
@@ -175,22 +197,22 @@ void SharedDatabaseCatalog::checkQueryIsImplemented(const ASTPtr & query, QueryF
         return;
     }
 
-    String what;
     if (const auto * drop = query->as<ASTDropQuery>())
     {
-        const bool is_drop = drop->kind == ASTDropQuery::Kind::Drop;
-        if (!drop->table && !is_drop)
+        if (!drop->table && drop->kind != ASTDropQuery::Kind::Drop)
             throw Exception(ErrorCodes::NOT_IMPLEMENTED, "{} DATABASE is not supported for a Shared database",
                 drop->kind == ASTDropQuery::Kind::Detach ? "DETACH" : "TRUNCATE");
-        what = is_drop ? (drop->table ? "DROP of a table" : "DROP DATABASE") : "DETACH";
+        if (!drop->table && drop->if_empty)
+            throw Exception(ErrorCodes::NOT_IMPLEMENTED, "DROP IF EMPTY is not implemented for databases");
+        return;
     }
-    else if (const auto * rename = query->as<ASTRenameQuery>())
+
+    String what;
+    if (const auto * rename = query->as<ASTRenameQuery>())
         what = rename->database ? "RENAME DATABASE" : (rename->exchange ? "EXCHANGE" : "RENAME");
     else if (const auto * alter = query->as<ASTAlterQuery>())
         what = alter->alter_object == ASTAlterQuery::AlterObjectType::DATABASE
             ? "ALTER DATABASE" : "ALTER of the structure, the settings or the comment of a table";
-    else if (query->as<ASTUndropQuery>())
-        what = "UNDROP";
     else
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected query for the Shared Catalog: {}", sanitizeQueryForHistory(query));
     throw Exception(ErrorCodes::NOT_IMPLEMENTED, "{} is not implemented yet for a Shared database. Nothing was changed", what);
@@ -261,6 +283,7 @@ String SharedDatabaseCatalog::start(const String & default_database_name)
     fetcher = std::make_unique<CatalogStateFetcher>(
         connection->session, settings.read_limits, [this](const CatalogTargetStatePtr &) { applier->wake(); });
     applier = std::make_unique<SharedCatalogApplier>(global_context, connection, *fetcher, creations);
+    cleaner = std::make_unique<SharedCatalogCleaner>(global_context, connection, *fetcher);
     cluster = std::make_unique<SharedCatalogCluster>(global_context, connection);
 
     /// Step 2: only the names and the UUIDs.
@@ -309,6 +332,7 @@ void SharedDatabaseCatalog::loadTables()
         recoverSession();
     fetcher->startup();
     applier->startup();
+    cleaner->startup();
     maintenance_thread = std::make_unique<ThreadFromGlobalPool>([this] { runMaintenance(); });
 }
 
@@ -319,6 +343,8 @@ void SharedDatabaseCatalog::stop()
     /// First, because the maintenance may be waiting for it.
     if (fetcher)
         fetcher->shutdown();
+    if (cleaner)
+        cleaner->shutdown();
     if (maintenance_thread && maintenance_thread->joinable())
         maintenance_thread->join();
     maintenance_thread.reset();
@@ -358,6 +384,7 @@ void SharedDatabaseCatalog::destroy()
     /// The object itself stays until the end of the process: somebody may have seen it just before. It keeps neither the context nor a
     /// session with Keeper.
     catalog->cluster.reset();
+    catalog->cleaner.reset();
     catalog->applier.reset();
     catalog->fetcher.reset();
     catalog->connection.reset();
@@ -446,7 +473,79 @@ void SharedDatabaseCatalog::catchUp(const ContextPtr & context) const
     zookeeper->sync(connection->session->getPaths().uuids());
     const auto versions = readCatalogVersions(zookeeper, connection->session->getPaths());
     fetcher->wake();
-    applier->waitForVersion(versions.version, std::nullopt, context);
+    applier->waitForVersion(versions.version, std::nullopt, context, /*hint=*/ "Nothing was changed by this query");
+}
+
+struct SharedDatabaseCatalog::Published
+{
+    std::shared_lock<SharedMutex> lock;
+    SharedCatalogSnapshotPtr snapshot;
+    /// All objects of the catalog at the same version, also the ones that are not visible.
+    CatalogTargetStatePtr state;
+};
+
+SharedDatabaseCatalog::Published SharedDatabaseCatalog::lockPublished() const
+{
+    Published published;
+    published.lock = std::shared_lock(applier->getPublishMutex());
+    published.snapshot = getPublishedSnapshot();
+    published.state = applier->getPublishedTarget();
+    return published;
+}
+
+CatalogObjectPtr SharedDatabaseCatalog::getDatabase(const Published & published, const UUID & uuid, const String & name)
+{
+    auto database = published.state->tryGet(uuid);
+    if (!database || !database->record.isDatabase() || database->record.stage != CatalogObjectStage::Created)
+        throw Exception(ErrorCodes::UNKNOWN_DATABASE, "Database {} does not exist", backQuote(name));
+    return database;
+}
+
+void SharedDatabaseCatalog::bindPlan(CatalogPlan & plan, const Published & published, const CatalogObjectPtr & database)
+{
+    plan.history_seq = std::min(plan.history_seq, published.state->versions.last_seq);
+    plan.parents.push_back(*database);
+}
+
+void SharedDatabaseCatalog::addDependencies(CatalogPlan & plan, const Published & published) const
+{
+    const auto & snapshot = *published.snapshot;
+    const auto & [database_identity, database_record] = plan.parents.front();
+    for (const auto & target : plan.targets)
+    {
+        const QualifiedTableName table{database_record.name, target.after->name};
+        const auto found = getDependenciesFromCreateQuery(
+            global_context, table, parseCatalogDefinition(*target.after, table.database), table.database);
+        auto dependencies = found.dependencies;
+        if (found.mv_from_dependency)
+            dependencies.insert(found.mv_from_dependency->getQualifiedName());
+        for (const auto & dependency : dependencies)
+        {
+            const auto it = snapshot.databases.find(dependency.database);
+            if (it == snapshot.databases.end())
+                continue;   /// It is in a database of this server, or nowhere.
+            const auto * dependency_object = snapshot.tryGetTable(it->second, dependency.table);
+            if (!dependency_object)
+                continue;
+            plan.blockers.push_back(*dependency_object->object);
+            if (it->second != database_identity.uuid)
+                plan.blockers.push_back(*snapshot.tryGet(it->second)->object);
+        }
+    }
+}
+
+BlockIO SharedDatabaseCatalog::finishQuery(
+    Int32 version, const std::vector<UUID> & uuids, const ContextPtr & context, QueryFlags flags) const
+{
+    fetcher->wake();
+    if (uuids.empty())
+        applier->waitForVersion(version, std::nullopt, context);
+    for (const auto & uuid : uuids)
+        applier->waitForVersion(version, uuid, context);
+    /// A step of another query or of a refresh needs only this server.
+    if (flags.internal && !flags.user_initiated)
+        return {};
+    return getSharedCatalogQueryStatus(connection, version, uuids, context);
 }
 
 BlockIO SharedDatabaseCatalog::tryExecuteDDLQuery(const ASTPtr & query, ContextPtr context, QueryFlags flags)
@@ -460,8 +559,14 @@ BlockIO SharedDatabaseCatalog::tryExecuteDDLQuery(const ASTPtr & query, ContextP
     /// Before anything else, so that the answer does not depend on the state of the catalog.
     checkQueryIsImplemented(query, flags);
     checkCanExecuteDDLQueries(context);
+    if (const auto * drop = query->as<ASTDropQuery>())
+        return drop->table ? dropOrDetachTable(query, context, flags) : dropDatabase(query, context, flags);
+    if (const auto * undrop = query->as<ASTUndropQuery>())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "UNDROP of {} is not executed by undropTable", backQuote(undrop->getTable()));
     const auto & create = query->as<const ASTCreateQuery &>();
-    return create.table ? createTable(query, context, flags) : createDatabase(create, context);
+    if (!create.table)
+        return createDatabase(create, context, flags);
+    return create.attach ? attachTable(query, context, flags) : createTable(query, context, flags);
 }
 
 CatalogPlan SharedDatabaseCatalog::makePlan(const ASTPtr & query, const ContextPtr & context) const
@@ -501,7 +606,7 @@ std::optional<std::pair<UUID, Int32>> SharedDatabaseCatalog::commitDatabase(cons
     return std::pair{object.identity.uuid, result.version};
 }
 
-BlockIO SharedDatabaseCatalog::createDatabase(const ASTCreateQuery & query, const ContextPtr & context)
+BlockIO SharedDatabaseCatalog::createDatabase(const ASTCreateQuery & query, const ContextPtr & context, QueryFlags flags)
 {
     const auto committed = commitDatabase(query, makePlan(query.clone(), context));
     if (!committed)
@@ -511,9 +616,7 @@ BlockIO SharedDatabaseCatalog::createDatabase(const ASTCreateQuery & query, cons
         catchUp(context);
         return {};
     }
-    fetcher->wake();
-    applier->waitForVersion(committed->second, committed->first, context);
-    return {};
+    return finishQuery(committed->second, {committed->first}, context, flags);
 }
 
 void SharedDatabaseCatalog::beginObject(
@@ -639,9 +742,7 @@ BlockIO SharedDatabaseCatalog::createTable(const ASTPtr & query, const ContextPt
         return {};
     }
 
-    for (const auto & uuid : uuids)
-        applier->waitForVersion(*version, uuid, context);
-    return {};
+    return finishQuery(*version, uuids, context, flags);
 }
 
 std::optional<Int32> SharedDatabaseCatalog::commitCreation(
@@ -655,37 +756,9 @@ std::optional<Int32> SharedDatabaseCatalog::commitCreation(
         plan.targets.push_back(object->makePromotion(*connection, std::exchange(inner_uuids, {})));
 
     {
-        /// The versions are of one published state.
-        std::shared_lock publish_lock(applier->getPublishMutex());
-        const auto snapshot = getPublishedSnapshot();
-        plan.history_seq = std::min(plan.history_seq, snapshot->versions.last_seq);
-
-        const auto * database = snapshot->tryGet(pending.database.identity.uuid);
-        plan.parents.push_back(database ? *database->object : pending.database);
-
-        /// What the new objects depend on must not disappear at the same moment: it gets a new version. If it is in another database, that
-        /// database as well.
-        for (const auto & target : plan.targets)
-        {
-            const QualifiedTableName table{plan.parents.front().record.name, target.after->name};
-            const auto found = getDependenciesFromCreateQuery(
-                global_context, table, parseCatalogDefinition(*target.after, table.database), table.database);
-            auto dependencies = found.dependencies;
-            if (found.mv_from_dependency)
-                dependencies.insert(found.mv_from_dependency->getQualifiedName());
-            for (const auto & dependency : dependencies)
-            {
-                const auto it = snapshot->databases.find(dependency.database);
-                if (it == snapshot->databases.end())
-                    continue;   /// It is in a database of this server, or nowhere.
-                const auto * dependency_object = snapshot->tryGetTable(it->second, dependency.table);
-                if (!dependency_object)
-                    continue;
-                plan.blockers.push_back(*dependency_object->object);
-                if (it->second != pending.database.identity.uuid)
-                    plan.blockers.push_back(*snapshot->tryGet(it->second)->object);
-            }
-        }
+        const auto published = lockPublished();
+        bindPlan(plan, published, getDatabase(published, pending.database.identity.uuid, pending.database.record.name));
+        addDependencies(plan, published);
     }
 
     for (const auto & target : plan.targets)
@@ -862,9 +935,361 @@ void SharedDatabaseCatalog::runMaintenance()
     }
 }
 
-void SharedDatabaseCatalog::undropTable(const UUID &, const String &)
+BlockIO SharedDatabaseCatalog::dropOrDetachTable(const ASTPtr & query, const ContextPtr & context, QueryFlags flags)
 {
-    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "UNDROP is not implemented yet in a Shared database");
+    const auto & drop = query->as<const ASTDropQuery &>();
+    const bool is_drop = drop.kind == ASTDropQuery::Kind::Drop;
+    const String database_name = getDatabaseNameOfQuery(context, query);
+    const String table_name = drop.getTable();
+    const auto & settings = context->getSettingsRef();
+    catchUp(context);
+
+    /// The table that the interpreter has seen, if it says which one: another one may have got its name meanwhile.
+    auto find_table = [&](const SharedCatalogSnapshot & snapshot) -> const SharedCatalogPublishedObject *
+    {
+        const auto database = snapshot.databases.find(database_name);
+        const auto * table = database == snapshot.databases.end() ? nullptr : snapshot.tryGetTable(database->second, table_name);
+        return table && (drop.uuid == UUIDHelpers::Nil || table->object->identity.uuid == drop.uuid) ? table : nullptr;
+    };
+
+    std::optional<UUID> checked_uuid;
+    {
+        /// Not with the lock, because it reads from Keeper. Only here, not on the other servers.
+        const auto snapshot = getPublishedSnapshot();
+        if (const auto * table = find_table(*snapshot))
+        {
+            checked_uuid = table->object->identity.uuid;
+            const auto * main_table = snapshot->tryGet(table->object->record.main_uuid);
+            checkIsNotCatalogInnerTable(*table->object, main_table ? main_table->object : nullptr, is_drop ? "drop" : "detach");
+            /// As InterpreterDropQuery: DROP DICTIONARY and DETACH DICTIONARY are always right for a dictionary.
+            if (table->storage && !(table->storage->isDictionary() && drop.is_dictionary))
+            {
+                if (is_drop)
+                    table->storage->checkTableCanBeDropped(context);
+                else
+                    table->storage->checkTableCanBeDetached();
+            }
+            /// The inner tables have the data of the group, and the limits are about them as well.
+            if (is_drop)
+                for (const auto & [_, inner] : snapshot->objects)
+                    if (inner.storage && inner.object->record.main_uuid == *checked_uuid)
+                        inner.storage->checkTableCanBeDropped(context);
+        }
+    }
+
+    auto plan = makePlan(query, context);
+    {
+        const auto published = lockPublished();
+        const auto * table = find_table(*published.snapshot);
+        if (!table || table->object->identity.uuid != checked_uuid)
+        {
+            if (drop.if_exists)
+                return {};
+            throw Exception(ErrorCodes::UNKNOWN_TABLE, "Table {}.{} does not exist", backQuote(database_name), backQuote(table_name));
+        }
+
+        /// DETACH as well: it is always permanent here.
+        const bool check_referential = settings[Setting::check_referential_table_dependencies];
+        DatabaseCatalog::instance().checkTableCanBeRemovedOrRenamed(
+            StorageID{database_name, table_name, *checked_uuid}, check_referential,
+            !check_referential && settings[Setting::check_table_dependencies]);
+
+        const auto now = static_cast<UInt64>(std::time(nullptr));
+        const UInt64 delay_seconds = drop.sync
+            ? 0 : global_context->getServerSettings()[ServerSetting::database_atomic_delay_before_drop_table_sec].value;
+        plan.targets = is_drop ? makeCatalogDropTargets(*published.state, *checked_uuid, delay_seconds, now)
+                               : makeCatalogDetachTargets(*published.state, *checked_uuid, now);
+        bindPlan(plan, published, getDatabase(published, table->object->record.parent_uuid, database_name));
+    }
+
+    std::vector<UUID> uuids;
+    for (const auto & target : plan.targets)
+        uuids.push_back(target.uuid);
+    if (is_drop)
+        checkNoSnapshotLocks(uuids);
+    const auto identity = plan.targets.front().before->identity;
+    const auto version = connection->store->commit(std::move(plan)).version;
+
+    if (drop.sync)
+        waitForRelease(version, uuids, context);
+    if (drop.sync && is_drop)
+        waitForRemoval(identity, context);
+    return finishQuery(version, /*uuids=*/ {}, context, flags);
+}
+
+BlockIO SharedDatabaseCatalog::dropDatabase(const ASTPtr & query, const ContextPtr & context, QueryFlags flags)
+{
+    const auto & drop = query->as<const ASTDropQuery &>();
+    const String database_name = drop.getDatabase();
+    const auto & settings = context->getSettingsRef();
+
+    for (size_t attempt = 0;; ++attempt)
+    {
+        catchUp(context);
+
+        UUID database_uuid{};
+        {
+            const auto snapshot = getPublishedSnapshot();
+            const auto database = snapshot->databases.find(database_name);
+            if (database == snapshot->databases.end())
+            {
+                if (drop.if_exists)
+                    return {};
+                throw Exception(ErrorCodes::UNKNOWN_DATABASE, "Database {} does not exist", backQuote(database_name));
+            }
+            database_uuid = database->second;
+            /// As for a table. The dictionaries are always dropped with their database.
+            for (const auto & [_, uuid] : snapshot->tables.at(database_uuid))
+            {
+                throwIfCatalogQueryIsCancelled(context, /*hint=*/ {});
+                if (const auto * table = snapshot->tryGet(uuid); table && table->storage && !table->storage->isDictionary())
+                    table->storage->checkTableCanBeDropped(context);
+            }
+        }
+
+        auto plan = makePlan(query, context);
+        std::vector<UUID> uuids;
+        {
+            const auto published = lockPublished();
+            /// It may have been dropped by another query since the checks.
+            const auto current = published.state->tryGet(database_uuid);
+            if (drop.if_exists && (!current || !isCatalogObjectVisible(current->record, nullptr)))
+                return {};
+            (void)getDatabase(published, database_uuid, database_name);
+            const bool check_referential = settings[Setting::check_referential_table_dependencies];
+            for (const auto & [uuid, object] : published.state->objects)
+            {
+                const auto & record = object->record;
+                if (record.isDatabase() || record.parent_uuid != database_uuid || record.isDropped())
+                    continue;
+                uuids.push_back(uuid);
+                if (record.stage == CatalogObjectStage::Created)
+                    DatabaseCatalog::instance().checkTableCanBeRemovedOrRenamed(
+                        StorageID{database_name, record.name, uuid}, check_referential,
+                        !check_referential && settings[Setting::check_table_dependencies], /*is_drop_database=*/ true);
+            }
+            const UInt64 delay_seconds = drop.sync
+                ? 0 : global_context->getServerSettings()[ServerSetting::database_atomic_delay_before_drop_table_sec].value;
+            plan.targets = makeCatalogDropTargets(*published.state, database_uuid, delay_seconds, static_cast<UInt64>(std::time(nullptr)));
+            plan.history_seq = std::min(plan.history_seq, published.state->versions.last_seq);
+        }
+        checkNoSnapshotLocks(uuids);
+
+        /// The records of the tables are changed when the time of the database is over (G23 design 5.8).
+        const auto identity = plan.targets.front().before->identity;
+        Int32 version = 0;
+        try
+        {
+            version = connection->store->commit(std::move(plan)).version;
+        }
+        catch (const Exception & e)
+        {
+            /// DROP DATABASE IF EXISTS may race with another server dropping the same database.
+            if (drop.if_exists && e.code() == ErrorCodes::ABORTED && attempt < 3)
+                continue;
+            throw;
+        }
+        if (drop.sync)
+        {
+            /// Only of the tables: the interpreter still holds the database, and nobody needs its UUID.
+            waitForRelease(version, uuids, context);
+            waitForRemoval(identity, context);
+        }
+        return finishQuery(version, /*uuids=*/ {}, context, flags);
+    }
+}
+
+void SharedDatabaseCatalog::checkNoSnapshotLocks(const std::vector<UUID> & uuids) const
+{
+    if (const auto locked = findCatalogSnapshotLock(connection->session->get(), uuids))
+        throw Exception(ErrorCodes::PART_IS_TEMPORARILY_LOCKED, "Table {} has live snapshot locks; unlock the snapshots before DROP", *locked);
+}
+
+void SharedDatabaseCatalog::waitForRelease(Int32 version, const std::vector<UUID> & uuids, const ContextPtr & context) const
+{
+    fetcher->wake();
+    applier->waitForVersion(version, std::nullopt, context);
+    applier->waitForRelease(uuids, context, CATALOG_QUERY_IS_COMMITTED);
+}
+
+void SharedDatabaseCatalog::waitForRemoval(const RecordIdentity & object, const ContextPtr & context) const
+{
+    const auto & settings = context->getSettingsRef();
+    const Int64 timeout_seconds = settings[Setting::distributed_ddl_task_timeout];
+    const Stopwatch watch;
+    cleaner->wake();
+    while (true)
+    {
+        const auto current = fetcher->getSnapshot().target->tryGet(object.uuid);
+        if (!current || current->identity.czxid != object.czxid)
+            return;
+        if (is_stopping)
+            throw Exception(ErrorCodes::ABORTED, "The server is shutting down. {}", CATALOG_QUERY_IS_COMMITTED);
+        throwIfCatalogQueryIsCancelled(context, CATALOG_QUERY_IS_COMMITTED);
+        if (timeout_seconds >= 0 && watch.elapsedSeconds() >= static_cast<double>(timeout_seconds))
+            break;
+        sleepForMilliseconds(REMOVAL_POLL_MS);
+    }
+
+    const auto output_mode = settings[Setting::distributed_ddl_output_mode].value;
+    if (timeout_seconds == 0 || output_mode == DistributedDDLOutputMode::NEVER_THROW
+        || output_mode == DistributedDDLOutputMode::NULL_STATUS_ON_TIMEOUT
+        || output_mode == DistributedDDLOutputMode::NULL_STATUS_ON_TIMEOUT_ONLY_ACTIVE)
+    {
+        LOG_INFO(log, "Not waiting any longer for the removal of object {} (waited for {:.3f} seconds, distributed_ddl_task_timeout is {}), "
+            "it goes on in the background", object.uuid, watch.elapsedSeconds(), timeout_seconds);
+        return;
+    }
+    throw Exception(ErrorCodes::TIMEOUT_EXCEEDED,
+        "{}. The data of object {} is not removed yet, it goes on in the background. Was waiting for {:.3f} seconds, which is longer than "
+        "distributed_ddl_task_timeout", CATALOG_QUERY_IS_COMMITTED, object.uuid, watch.elapsedSeconds());
+}
+
+BlockIO SharedDatabaseCatalog::attachTable(const ASTPtr & query, const ContextPtr & context, QueryFlags flags)
+{
+    const auto & create = query->as<const ASTCreateQuery &>();
+    const String database_name = getDatabaseNameOfQuery(context, query);
+    const String table_name = create.getTable();
+    catchUp(context);
+
+    auto plan = makePlan(query, context);
+    {
+        const auto published = lockPublished();
+        const auto it = published.snapshot->databases.find(database_name);
+        const auto database = getDatabase(published, it == published.snapshot->databases.end() ? UUIDHelpers::Nil : it->second, database_name);
+        const UUID database_uuid = database->identity.uuid;
+        if (published.snapshot->tryGetTable(database_uuid, table_name))
+        {
+            if (create.if_not_exists)
+                return {};
+            throw Exception(ErrorCodes::TABLE_ALREADY_EXISTS, "Table {}.{} already exists", backQuote(database_name), backQuote(table_name));
+        }
+        const auto table = findDetachedCatalogTable(*published.state, database_uuid, table_name);
+        if (!table)
+            throw Exception(ErrorCodes::UNKNOWN_TABLE, "There is no detached table {}.{}", backQuote(database_name), backQuote(table_name));
+
+        /// As InterpreterCreateQuery::createTable.
+        const bool is_dictionary = table->record.engine == "Dictionary";
+        if (is_dictionary != create.is_dictionary)
+            throw Exception(ErrorCodes::INCORRECT_QUERY, "Cannot ATTACH {} {}.{}, it is a {}",
+                create.is_dictionary ? "DICTIONARY" : "TABLE", backQuote(database_name), backQuote(table_name),
+                is_dictionary ? "Dictionary" : "Table");
+
+        plan.targets = makeCatalogAttachTargets(*published.state, table->identity.uuid);
+        bindPlan(plan, published, database);
+        addDependencies(plan, published);
+    }
+    return restoreTables(std::move(plan), context, flags);
+}
+
+BlockIO SharedDatabaseCatalog::undropTable(
+    const UUID & database_uuid, const String & table_name, const UUID & table_uuid, ContextPtr context)
+{
+    auto component_guard = Coordination::setCurrentComponent("SharedDatabaseCatalog::undropTable");
+#if defined(DEBUG_OR_SANITIZER_BUILD)
+    chassert(DDLGuard::getNumberHeldByThisThread() == 0);
+#endif
+    checkCanExecuteDDLQueries(context);
+    catchUp(context);
+
+    auto check_name_is_free = [&](const Published & published, const String & database_name)
+    {
+        if (published.snapshot->tryGetTable(database_uuid, table_name))
+            throw Exception(ErrorCodes::TABLE_ALREADY_EXISTS,
+                "Cannot undrop table, {}.{} already exists", backQuote(database_name), backQuote(table_name));
+    };
+
+    std::vector<CatalogObjectPtr> candidates;
+    {
+        const auto published = lockPublished();
+        check_name_is_free(published, getDatabase(published, database_uuid, toString(database_uuid))->record.name);
+        if (table_uuid == UUIDHelpers::Nil)
+            candidates = findCatalogUndropCandidates(*published.state, database_uuid, table_name);
+    }
+
+    /// Without the lock, because Keeper is asked. If one of them is dropped or changed after that, the commit fails or it does not matter.
+    UUID uuid = table_uuid;
+    if (uuid == UUIDHelpers::Nil)
+    {
+        Strings nodes;
+        for (const auto & candidate : candidates)
+            nodes.push_back(connection->session->getPaths().object(candidate->identity.uuid));
+        std::vector<std::optional<Coordination::Stat>> stats;
+        if (!nodes.empty())
+        {
+            auto records = connection->session->get()->exists(nodes);
+            for (size_t i = 0; i < nodes.size(); ++i)
+            {
+                if (records[i].error != Coordination::Error::ZOK && records[i].error != Coordination::Error::ZNONODE)
+                    throw zkutil::KeeperException::fromPath(records[i].error, nodes[i]);
+                stats.push_back(records[i].error == Coordination::Error::ZOK ? std::optional(records[i].stat) : std::nullopt);
+            }
+        }
+        const auto last = chooseCatalogUndropCandidate(candidates, stats);
+        if (!last)
+            throw Exception(ErrorCodes::UNKNOWN_TABLE,
+                "Table {} is being dropped, has been dropped, or the database engine does not support UNDROP", backQuote(table_name));
+        uuid = *last;
+    }
+
+    auto undrop = make_intrusive<ASTUndropQuery>();
+    CatalogPlan plan;
+    {
+        const auto published = lockPublished();
+        const auto database = getDatabase(published, database_uuid, toString(database_uuid));
+        check_name_is_free(published, database->record.name);
+        undrop->setDatabase(database->record.name);
+        undrop->setTable(table_name);
+        undrop->uuid = uuid;
+        plan = makePlan(undrop, context);
+        plan.targets = makeCatalogUndropTargets(*published.state, database_uuid, table_name, uuid);
+        bindPlan(plan, published, database);
+        addDependencies(plan, published);
+    }
+    return restoreTables(std::move(plan), context, /*flags=*/ {});
+}
+
+BlockIO SharedDatabaseCatalog::restoreTables(CatalogPlan plan, const ContextPtr & context, QueryFlags flags)
+{
+    std::vector<UUID> uuids;
+    for (const auto & target : plan.targets)
+        uuids.push_back(target.uuid);
+
+    /// Without this check the query would be committed, and then wait for the queries that use the old table.
+    if (applier->isReleasing(uuids))
+    {
+        if (!context->getSettingsRef()[Setting::database_atomic_wait_for_drop_and_detach_synchronously])
+            throw Exception(ErrorCodes::TABLE_ALREADY_EXISTS, "Cannot attach table with UUID {}, "
+                "because it was detached but still used by some query. Retry later.", uuids.front());
+        applier->waitForRelease(uuids, context, /*hint=*/ "Nothing was changed by this query");
+    }
+
+    const String table_name = backQuote(plan.parents.front().record.name) + "." + backQuote(plan.targets.front().after->name);
+    const auto result = connection->store->commit(std::move(plan));
+    if (result.status == CatalogCommitResult::Status::NameExists)
+        throw Exception(ErrorCodes::TABLE_ALREADY_EXISTS, "Table {} or one of its inner tables already exists", table_name);
+    return finishQuery(result.version, uuids, context, flags);
+}
+
+std::optional<SharedDatabaseCatalog::UnavailableTable> SharedDatabaseCatalog::tryGetUnavailableTable(const StorageID & table_id)
+{
+    const auto snapshot = DatabaseCatalog::instance().getSharedCatalogSnapshot();
+    if (!snapshot)
+        return std::nullopt;
+    const auto database = snapshot->databases.find(table_id.database_name);
+    const auto * table = database == snapshot->databases.end() ? nullptr : snapshot->tryGetTable(database->second, table_id.table_name);
+    if (!table || table->storage)
+        return std::nullopt;
+    const auto & engine = table->object->record.engine;
+    return UnavailableTable{
+        .uuid = table->object->identity.uuid, .is_view = engine == "View" || engine == "MaterializedView",
+        .is_dictionary = engine == "Dictionary"};
+}
+
+std::vector<CatalogDroppedTable> SharedDatabaseCatalog::getDroppedTables() const
+{
+    const auto target = fetcher->getSnapshot().target;
+    return target ? listCatalogDroppedTables(*target) : std::vector<CatalogDroppedTable>{};
 }
 
 UInt64 SharedDatabaseCatalog::alterDatabase(const UUID &, const ASTPtr &)

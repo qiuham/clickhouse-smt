@@ -1,3 +1,5 @@
+#include "config.h"
+
 #include <Storages/TimeSeries/normalizeTimeSeriesDefinition.h>
 
 #include <AggregateFunctions/AggregateFunctionFactory.h>
@@ -698,13 +700,13 @@ namespace
     }
 
     /// Makes the definition of the default engine for an inner table.
-    boost::intrusive_ptr<ASTStorage> generateInnerEngine(ViewTarget::Kind target_kind, const TimeSeriesSettings & settings)
+    boost::intrusive_ptr<ASTStorage> generateInnerEngine(ViewTarget::Kind target_kind, const TimeSeriesSettings & settings, bool shared)
     {
         auto storage = make_intrusive<ASTStorage>();
 
         if (target_kind == ViewTarget::Samples)
         {
-            auto engine = makeASTFunction("MergeTree");
+            auto engine = makeASTFunction(shared ? "SharedMergeTree" : "MergeTree");
             engine->setNoEmptyArgs(false);
             storage->set(storage->engine, engine);
             storage->set(storage->order_by,
@@ -716,8 +718,8 @@ namespace
         {
             const bool aggregate_min_time_and_max_time = settings[TimeSeriesSetting::aggregate_min_time_and_max_time];
             std::string_view engine_name = aggregate_min_time_and_max_time
-                ? "AggregatingMergeTree"
-                : "ReplacingMergeTree";
+                ? (shared ? "SharedAggregatingMergeTree" : "AggregatingMergeTree")
+                : (shared ? "SharedReplacingMergeTree" : "ReplacingMergeTree");
             auto engine = makeASTFunction(engine_name);
             engine->setNoEmptyArgs(false);
             storage->set(storage->engine, engine);
@@ -741,7 +743,7 @@ namespace
         }
         else if (target_kind == ViewTarget::Metrics)
         {
-            auto engine = makeASTFunction("ReplacingMergeTree");
+            auto engine = makeASTFunction(shared ? "SharedReplacingMergeTree" : "ReplacingMergeTree");
             engine->setNoEmptyArgs(false);
             storage->set(storage->engine, engine);
             storage->set(storage->order_by, make_intrusive<ASTIdentifier>(TimeSeriesColumnNames::MetricFamilyName));
@@ -1149,6 +1151,13 @@ void normalizeTimeSeriesDefinition(ASTCreateQuery & create_query, const ContextP
         }
         const bool recent_samples_enabled = recent_samples_ttl_in_query && settings[TimeSeriesSetting::recent_samples_ttl_seconds];
 
+        bool shared = false;
+#if CLICKHOUSE_CLOUD
+        if (const auto database = DatabaseCatalog::instance().tryGetDatabase(
+                create_query.getDatabase().empty() ? context->getCurrentDatabase() : create_query.getDatabase()))
+            shared = DatabaseCatalog::instance().isPublishedDatabase(database);
+#endif
+
         for (auto kind : getTargetKinds())
         {
             if (create_query.hasTargetTableID(kind))
@@ -1175,7 +1184,7 @@ void normalizeTimeSeriesDefinition(ASTCreateQuery & create_query, const ContextP
                 checkTargetTable(inner_columns_description, kind, settings, resolved_types, table_id);
 
                 if (!create_query.getTargetInnerEngine(kind))
-                    create_query.setTargetInnerEngine(kind, generateInnerEngine(kind, settings));
+                    create_query.setTargetInnerEngine(kind, generateInnerEngine(kind, settings, shared));
 
                 if (auto * inner_engine = create_query.getTargetInnerEngine(kind))
                     applyInnerEngineSettings(kind, *inner_engine, settings);

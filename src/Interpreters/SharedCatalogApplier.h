@@ -6,6 +6,7 @@
 #include <Interpreters/SharedCatalogLocalQueue.h>
 #include <Interpreters/SharedCatalogLocalSlots.h>
 #include <Interpreters/SharedCatalogPublished.h>
+#include <Interpreters/SharedCatalogQueryStatus.h>
 #include <Interpreters/SharedCatalogStateFetcher.h>
 #include <Common/Logger_fwd.h>
 #include <Common/SharedMutex.h>
@@ -21,6 +22,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <string_view>
 #include <vector>
 
 
@@ -70,8 +72,16 @@ public:
     /// There is something new to apply.
     void wake() { wake_event.set(); }
 
-    /// Waits until this server shows `version`, and the object if it is given. Throws if the object could not be made here.
-    void waitForVersion(Int32 version, const std::optional<UUID> & uuid, const ContextPtr & query_context) const;
+    /// Waits until this server shows `version`, and the object if it is given. Throws if the object could not be made here. `hint` tells the
+    /// user of a query that is interrupted what has become of it.
+    void waitForVersion(
+        Int32 version, const std::optional<UUID> & uuid, const ContextPtr & query_context,
+        std::string_view hint = CATALOG_QUERY_IS_COMMITTED) const;
+
+    /// Whether a previous object with one of the UUIDs is still closed or used: a new one cannot be made before it is gone.
+    bool isReleasing(const std::vector<UUID> & uuids) const;
+    /// The caller must not hold anything of the objects itself, and not a snapshot either.
+    void waitForRelease(const std::vector<UUID> & uuids, const ContextPtr & query_context, std::string_view hint) const;
 
     /// The object was not published and never will be.
     void close(CatalogReleasedObject object) { local_queue.push(std::move(object)); }
@@ -83,8 +93,11 @@ public:
     /// The object of a database by its definition. Also to verify the definition before it is committed: it has no side effects.
     DatabasePtr buildDatabase(const CatalogObject & object) const;
 
-    /// Held while a query of the catalog takes the versions of the objects it depends on: nothing is published meanwhile.
+    /// Held while a query of the catalog makes its plan: nothing is published meanwhile, so the published snapshot, the dependencies in
+    /// DatabaseCatalog and this state are of the same version. It is nullptr before the first publication.
     SharedMutex & getPublishMutex() { return publish_mutex; }
+    /// Only with getPublishMutex() held, at least shared. (Not TSA_REQUIRES_SHARED: the analysis does not know std::shared_lock.)
+    CatalogTargetStatePtr getPublishedTarget() const { return applied_target; }
 
 private:
     struct DDLLocks;
@@ -107,6 +120,8 @@ private:
     /// Never waits. Takes all locks or none; in the latter case returns the name that is locked by somebody else.
     static std::optional<String> tryLock(const SharedCatalogDiff & diff, DDLLocks & locks);
     void setProgress(const CatalogWantedObjects & wanted);
+    /// `is_reached` is called with `progress_mutex`.
+    void waitForProgress(const std::function<bool()> & is_reached, const ContextPtr & query_context, std::string_view hint) const;
 
     const ContextPtr global_context;
     const SharedCatalogConnectionPtr connection;
@@ -115,10 +130,11 @@ private:
     const LoggerPtr log;
 
     SharedMutex publish_mutex;
+    /// Changed only by the thread that applies.
+    CatalogTargetStatePtr applied_target;
 
     /// Only for the thread that applies.
     CatalogLocalSlots slots;
-    CatalogTargetStatePtr applied_target;
     /// The slots are not as they are published.
     bool is_changed = false;
     /// Taken out of the slots, but the published snapshot still has them.
@@ -140,6 +156,8 @@ private:
     mutable std::mutex progress_mutex;
     mutable std::condition_variable progress_changed;
     CatalogReplicaProgress progress TSA_GUARDED_BY(progress_mutex);
+    /// Whose slots are Releasing.
+    std::set<UUID> releasing TSA_GUARDED_BY(progress_mutex);
     bool is_shutdown TSA_GUARDED_BY(progress_mutex) = false;
 
     Poco::Event wake_event;

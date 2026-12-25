@@ -27,7 +27,8 @@ struct CatalogDependent
 /// Knows only what is in the catalog, not the databases that a server has by itself. A dependent that is being created at the same moment
 /// is not seen here: it changes the version of what it depends on (CatalogPlan::blockers), so the commit of the DROP fails.
 ///
-/// For the tool now, and for DROP in SQL later (S3).
+/// For the tool, which has no published tables. DROP in SQL asks DatabaseCatalog, which follows the settings of the query and knows the tables
+/// of this server as well.
 std::vector<CatalogDependent> findCatalogDependents(const ContextPtr & context, const CatalogTargetState & state, const UUID & uuid);
 
 /// Throws HAVE_DEPENDENT_OBJECTS if there are any.

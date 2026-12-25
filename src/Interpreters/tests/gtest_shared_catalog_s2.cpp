@@ -179,6 +179,7 @@ TEST(SharedCatalogS2, Engines)
         ErrorCodes::SUPPORT_IS_DISABLED);
     EXPECT_EQ(checkEngine("CREATE VIEW v AS SELECT 1"), 0);
     EXPECT_EQ(checkEngine("CREATE MATERIALIZED VIEW v ENGINE = SharedMergeTree ORDER BY x AS SELECT x FROM t"), 0);
+    EXPECT_EQ(checkEngine("CREATE MATERIALIZED VIEW v ENGINE = MergeTree ORDER BY x AS SELECT x FROM t"), ErrorCodes::SUPPORT_IS_DISABLED);
     EXPECT_EQ(checkEngine("CREATE MATERIALIZED VIEW v REFRESH EVERY 1 HOUR ENGINE = SharedMergeTree ORDER BY x AS SELECT x FROM t"),
         ErrorCodes::NOT_IMPLEMENTED);
 }
@@ -192,11 +193,11 @@ TEST(SharedCatalogS2, StatementsAreRefusedAtTheEntrance)
         return getErrorCode([&] { SharedDatabaseCatalog::checkQueryIsImplemented(ast, {}); });
     };
     for (const auto * query : {"CREATE DATABASE d", "CREATE TABLE d.t (x UInt8) ENGINE = Memory", "CREATE VIEW d.v AS SELECT 1",
-             "CREATE TABLE d.t EMPTY AS SELECT 1 AS x"})
+             "CREATE TABLE d.t EMPTY AS SELECT 1 AS x", "DROP TABLE d.t", "DROP DATABASE d", "DETACH TABLE d.t", "UNDROP TABLE d.t",
+             "ATTACH TABLE d.t", "ATTACH DICTIONARY d.t"})
         EXPECT_EQ(check(query), 0) << query;
-    for (const auto * query : {"DROP TABLE d.t", "DROP DATABASE d", "DETACH TABLE d.t", "DETACH DATABASE d", "TRUNCATE DATABASE d",
-             "UNDROP TABLE d.t", "RENAME TABLE d.t TO d.t2", "EXCHANGE TABLES d.t AND d.t2", "RENAME DATABASE d TO d2",
-             "ALTER TABLE d.t ADD COLUMN y UInt8", "ALTER DATABASE d MODIFY COMMENT 'c'", "ATTACH TABLE d.t",
+    for (const auto * query : {"DROP DATABASE IF EMPTY d", "DETACH DATABASE d", "TRUNCATE DATABASE d", "RENAME TABLE d.t TO d.t2", "EXCHANGE TABLES d.t AND d.t2", "RENAME DATABASE d TO d2",
+             "ALTER TABLE d.t ADD COLUMN y UInt8", "ALTER DATABASE d MODIFY COMMENT 'c'",
              "ATTACH TABLE d.t (x UInt8) ENGINE = Memory", "ATTACH TABLE d.t FROM 'p' (x UInt8) ENGINE = Memory",
              "CREATE OR REPLACE TABLE d.t (x UInt8) ENGINE = Memory", "CREATE TABLE d.t ENGINE = Memory AS SELECT 1 AS x",
              "CREATE TABLE d.t CLONE AS d.t2"})
@@ -937,6 +938,7 @@ TEST_F(SharedCatalogApplierTest, FollowsOtherServers)
     applier->waitForVersion(setStage(uuid, CatalogObjectStage::Detached), std::nullopt, context);
     EXPECT_FALSE(tryGetTable("t"));
     EXPECT_TRUE(applier->isBeingClosed(uuid));
+    EXPECT_TRUE(applier->isReleasing({makeUUID(8, 12), uuid}));
     applier->waitForVersion(setStage(uuid, CatalogObjectStage::Created), std::nullopt, context);
     EXPECT_FALSE(tryGetTable("t"));
     EXPECT_TRUE(applier->getProgress().pending.contains(uuid));
@@ -944,6 +946,17 @@ TEST_F(SharedCatalogApplierTest, FollowsOtherServers)
     storage.reset();
     EXPECT_TRUE(waitFor([&] { return tryGetTable("t") != nullptr; }));
     EXPECT_FALSE(applier->isBeingClosed(uuid));
+    applier->waitForRelease({uuid}, context, "");
+
+    /// DETACH SYNC and ATTACH at once: the second one must not find the UUID locked by the first one.
+    for (size_t i = 0; i < 5; ++i)
+    {
+        applier->waitForVersion(setStage(uuid, CatalogObjectStage::Detached), std::nullopt, context);
+        applier->waitForRelease({uuid}, context, "");
+        EXPECT_FALSE(applier->isReleasing({uuid}));
+        applier->waitForVersion(setStage(uuid, CatalogObjectStage::Created), uuid, context);
+        EXPECT_TRUE(tryGetTable("t"));
+    }
     EXPECT_TRUE(waitFor([&] { return applier->getProgress().pending.empty(); }));
 }
 

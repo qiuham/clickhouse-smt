@@ -5,6 +5,8 @@
 #include <Interpreters/Context_fwd.h>
 #include <Interpreters/QueryFlags.h>
 #include <Interpreters/SharedCatalogDDL.h>
+#include <Interpreters/SharedCatalogGroups.h>
+#include <Interpreters/SharedCatalogState.h>
 #include <Parsers/IAST_fwd.h>
 #include <Storages/IStorage_fwd.h>
 #include <Common/Logger_fwd.h>
@@ -39,6 +41,7 @@ class IRestoreCoordination;
 class TemporaryLockForUUIDDirectory;
 class CatalogStateFetcher;
 class SharedCatalogApplier;
+class SharedCatalogCleaner;
 class SharedCatalogCluster;
 
 /** Shared Catalog: the databases and tables of `Shared` databases are kept in Keeper, and every server of the catalog has all of them
@@ -99,7 +102,8 @@ public:
 
     /// The caller must not hold any DDL guard: the query waits until this server has applied it.
     BlockIO tryExecuteDDLQuery(const ASTPtr & query, ContextPtr context, QueryFlags flags = {});
-    void undropTable(const UUID & database_uuid, const String & table_name);
+    /// Nil `table_uuid`: the table with the name that was dropped last. The caller must not hold any DDL guard either.
+    BlockIO undropTable(const UUID & database_uuid, const String & table_name, const UUID & table_uuid, ContextPtr context);
     UInt64 alterDatabase(const UUID & database_uuid, const ASTPtr & create_query);
 
     /// Called for every table of a query of the catalog when its UUID is locked, and before anything of the table is created: verifies the
@@ -115,6 +119,18 @@ public:
     std::pair<ClusterPtr, ReplicasInfo> getClusterWithReplicasInfo(const String & cluster_name) const;
 
     bool isTableInLocalDropOrDetachQueue(const UUID & table_uuid) const;
+
+    /// A visible table of the catalog that is broken on this server, or is not there yet. It can be dropped and detached all the same.
+    struct UnavailableTable
+    {
+        UUID uuid{};
+        bool is_view = false;
+        bool is_dictionary = false;
+    };
+    static std::optional<UnavailableTable> tryGetUnavailableTable(const StorageID & table_id);
+
+    /// For `system.dropped_tables`.
+    std::vector<CatalogDroppedTable> getDroppedTables() const;
 
     bool shouldRestoreDatabase(const ASTPtr & create_database_query) const;
     void createDatabaseRestoredFromBackup(
@@ -135,13 +151,43 @@ private:
     /// Waits until this server shows everything that is committed now.
     void catchUp(const ContextPtr & context) const;
 
-    BlockIO createDatabase(const ASTCreateQuery & query, const ContextPtr & context);
+    /// What is published now. While it is held, nothing else is published: take what is needed for the plan, and never wait with it.
+    struct Published;
+    Published lockPublished() const;
+    /// The database in the state, which must be Created. `name` is for the message.
+    static CatalogObjectPtr getDatabase(const Published & published, const UUID & uuid, const String & name);
+    /// The versions of the plan are of the published state.
+    static void bindPlan(CatalogPlan & plan, const Published & published, const CatalogObjectPtr & database);
+    /// What the targets depend on must not disappear at the same moment: it gets a new version. If it is in another database, that database
+    /// as well.
+    void addDependencies(CatalogPlan & plan, const Published & published) const;
+
+    /// The query is committed: waits until this server shows it, the answer waits for the other servers. `uuids` are the objects that must be
+    /// available then.
+    BlockIO finishQuery(Int32 version, const std::vector<UUID> & uuids, const ContextPtr & context, QueryFlags flags) const;
+
+    BlockIO createDatabase(const ASTCreateQuery & query, const ContextPtr & context, QueryFlags flags);
     /// Returns the UUID and the version of the commit, nullopt if there is a database with this name in the catalog.
     std::optional<std::pair<UUID, Int32>> commitDatabase(const ASTCreateQuery & query, CatalogPlan plan) const;
 
     BlockIO createTable(const ASTPtr & query, const ContextPtr & context, QueryFlags flags);
     /// Returns the version of the commit, nullopt if the name is taken.
     std::optional<Int32> commitCreation(const CatalogPendingSet & pending, const ASTPtr & query, const ContextPtr & context) const;
+    /// Both change only the records. This server closes its objects as every other one, and the shared data is removed by the cleaner.
+    BlockIO dropOrDetachTable(const ASTPtr & query, const ContextPtr & context, QueryFlags flags);
+    BlockIO dropDatabase(const ASTPtr & query, const ContextPtr & context, QueryFlags flags);
+    /// Throws PART_IS_TEMPORARILY_LOCKED.
+    void checkNoSnapshotLocks(const std::vector<UUID> & uuids) const;
+    /// SYNC: waits until this server has nothing of the objects that the commit `version` has taken away.
+    void waitForRelease(Int32 version, const std::vector<UUID> & uuids, const ContextPtr & context) const;
+    /// SYNC of DROP: waits until nothing of the object is left in the catalog, at most `distributed_ddl_task_timeout`: 0 means not to wait for
+    /// the removal in the background either, a negative value to wait without a limit.
+    void waitForRemoval(const RecordIdentity & object, const ContextPtr & context) const;
+
+    BlockIO attachTable(const ASTPtr & query, const ContextPtr & context, QueryFlags flags);
+    /// ATTACH and UNDROP: commits the plan, whose targets become Created, as soon as this server has nothing of the old objects.
+    BlockIO restoreTables(CatalogPlan plan, const ContextPtr & context, QueryFlags flags);
+
     void setCommitted(const std::vector<UUID> & uuids, Int32 version);
     /// The creation has failed for sure. If this cannot be written into the catalog now, it is done later.
     void giveUp(const CatalogPendingSetPtr & pending) noexcept;
@@ -169,6 +215,7 @@ private:
     CatalogCreations creations;
     std::unique_ptr<CatalogStateFetcher> fetcher;
     std::unique_ptr<SharedCatalogApplier> applier;
+    std::unique_ptr<SharedCatalogCleaner> cleaner;
     std::unique_ptr<SharedCatalogCluster> cluster;
 
     std::mutex unknown_creations_mutex;

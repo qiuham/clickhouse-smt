@@ -197,6 +197,12 @@ void SharedCatalogLiveTables::add(const StoragePtr & table)
     tables.push_back(table);
 }
 
+void SharedCatalogLiveTables::remove(const StoragePtr & table)
+{
+    std::lock_guard lock(mutex);
+    std::erase_if(tables, [&](const auto & other) { return other.expired() || other.lock() == table; });
+}
+
 std::vector<StoragePtr> SharedCatalogLiveTables::getAll() const
 {
     std::lock_guard lock(mutex);

@@ -17,7 +17,6 @@ namespace DB
 
 namespace ErrorCodes
 {
-    extern const int BAD_ARGUMENTS;
     extern const int HAVE_DEPENDENT_OBJECTS;
     extern const int UNKNOWN_FORMAT;
 }
@@ -181,7 +180,7 @@ CatalogContents readContentsOnce(const zkutil::ZooKeeperPtr & zookeeper, const C
     readHistory(zookeeper, paths, limits, contents);
     readReplicas(zookeeper, paths, limits, contents);
     for (const auto & [uuid, object] : contents.state.objects)
-        if (object->record.stage == CatalogObjectStage::DropInProgress && object->record.cleanup != CatalogCleanup::Done)
+        if (object->record.isDropped())
             if (auto problem = findCatalogInstanceProblem(zookeeper, contents.catalog_uuid, *object))
                 contents.stopped_removals.emplace(uuid, std::move(*problem));
     contents.is_stable = readCatalogVersions(zookeeper, paths).version == contents.state.versions.version;
@@ -263,7 +262,7 @@ std::vector<CatalogProblem> checkCatalogContents(
     }
 
     for (const auto & [uuid, problem] : contents.stopped_removals)
-        add(toString(uuid), fmt::format("its removal has stopped, find out where its data is: {}", problem));
+        add(toString(uuid), fmt::format("it cannot be removed, find out where its data is: {}", problem));
 
     for (const auto & [name, replica] : contents.replicas)
     {
@@ -290,7 +289,10 @@ std::optional<String> findCatalogInstanceProblem(
     if (const auto * table = std::get_if<SharedMergeTreeInstance>(&*record.instance))
     {
         const auto nodes = readSharedMergeTreeRootNodes(zookeeper, table->zookeeper_path);
-        const auto problem = findSharedMergeTreeInstanceProblem(nodes, *table, makeCatalogOwner(catalog_uuid, object.identity.uuid, *table));
+        auto problem = findSharedMergeTreeInstanceProblem(nodes, *table, makeCatalogOwner(catalog_uuid, object.identity.uuid, *table));
+        /// `dropped` is created by the very commit that changes the record to `fenced` (5.5).
+        if (!problem && nodes.is_dropped != (record.cleanup == CatalogCleanup::Fenced))
+            problem = nodes.is_dropped ? "something else has begun to drop it" : "its node `dropped` does not exist, but its removal has begun";
         if (!problem)
             return std::nullopt;
         return fmt::format("table {} in Keeper with directory {} on the disk with the root {} in Keeper (objects in {}): {}",
@@ -328,55 +330,6 @@ void checkCatalogDatabaseIsEmpty(const CatalogTargetState & state, const UUID & 
     if (count)
         throw Exception(ErrorCodes::HAVE_DEPENDENT_OBJECTS,
             "Database {} of the Shared Catalog still has {} tables, e.g. {}: drop them before", database_uuid, count, example);
-}
-
-std::vector<CatalogPlan::Target> makeCatalogDropTargets(
-    const CatalogTargetState & state, const UUID & uuid, UInt64 drop_delay_seconds, UInt64 now)
-{
-    const auto object = state.tryGet(uuid);
-    if (!object)
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "There is no object {} in the Shared Catalog, or its record is malformed", uuid);
-    const auto & record = object->record;
-    if (record.isDropped())
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Object {} (`{}`) is dropped already, it is {}", uuid, record.name, toText(record.stage));
-    /// If there is no main object, the group is broken, and this is the only way to get rid of the table.
-    if (record.main_uuid != UUIDHelpers::Nil && state.tryGet(record.main_uuid))
-        throw Exception(ErrorCodes::BAD_ARGUMENTS,
-            "Table {} (`{}`) is an inner table of {}, drop that one", uuid, record.name, record.main_uuid);
-
-    std::vector<CatalogPlan::Target> targets;
-    auto add = [&](const CatalogObject & dropped, CatalogDropReason reason, UInt64 delay_seconds) -> CatalogRecord &
-    {
-        CatalogPlan::Target target;
-        target.uuid = dropped.identity.uuid;
-        target.before = dropped;
-        target.after = dropped.record;
-        target.after->stage = CatalogObjectStage::DropScheduled;
-        target.after->drop_reason = reason;
-        target.after->drop_time = now;
-        target.after->drop_delay_seconds = delay_seconds;
-        targets.push_back(std::move(target));
-        return *targets.back().after;
-    };
-
-    add(*object, CatalogDropReason::Query, drop_delay_seconds);
-    if (record.isDatabase())
-        return targets;
-    for (const auto & [inner_uuid, inner] : state.objects)
-    {
-        if (inner->record.main_uuid != uuid || inner->record.isDropped())
-            continue;
-        if (inner->record.inner_role == CatalogInnerRole::Target)
-        {
-            add(*inner, CatalogDropReason::Query, drop_delay_seconds);
-            continue;
-        }
-        /// The temporary table of a refresh leaves the group, and nobody needs it any more (5.7).
-        auto & after = add(*inner, CatalogDropReason::Refresh, /*delay_seconds=*/ 0);
-        after.main_uuid = UUIDHelpers::Nil;
-        after.inner_role = CatalogInnerRole::None;
-    }
-    return targets;
 }
 
 }

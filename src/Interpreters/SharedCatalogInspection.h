@@ -53,7 +53,7 @@ struct CatalogContents
     std::set<String> table_name_directories;
     std::map<Int32, HistoryEntry> history;
     std::map<String, Replica> replicas;
-    /// Why the shared entities of the objects that are being removed are not what the records say: their removal has stopped (5.3).
+    /// Why the shared entities of the dropped objects are not what the records say: they cannot be removed (5.3).
     std::map<UUID, String> stopped_removals;
 };
 
@@ -81,10 +81,5 @@ void addNoDropLockChecks(Coordination::Requests & requests, const CatalogPaths &
 
 /// For the tool only: throws HAVE_DEPENDENT_OBJECTS if the database has a table that is not dropped. DROP DATABASE in SQL drops them (5.8).
 void checkCatalogDatabaseIsEmpty(const CatalogTargetState & state, const UUID & database_uuid);
-
-/// The targets of DROP of a table with its whole group, or of a database (its tables follow it later). Throws if the object cannot be
-/// dropped by itself. `drop_delay_seconds` is how long UNDROP is possible.
-std::vector<CatalogPlan::Target> makeCatalogDropTargets(
-    const CatalogTargetState & state, const UUID & uuid, UInt64 drop_delay_seconds, UInt64 now);
 
 }

@@ -61,19 +61,23 @@ BlockIO InterpreterUndropQuery::executeToTable(ASTUndropQuery & query)
     auto database = DatabaseCatalog::instance().getDatabase(table_id.database_name);
     if (database->getEngineName() == "Replicated")
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Replicated database does not support UNDROP query");
+
+#if CLICKHOUSE_CLOUD
+    /// Before the checks of the name: this server may not know yet that the table is dropped. The catalog checks the name itself, when it is up
+    /// to date.
+    if (SharedDatabaseCatalog::shouldReplicateQuery(getContext(), query_ptr))
+    {
+        /// Whoever applies the new state needs the lock, and the query waits for it.
+        guard.reset();
+        return SharedDatabaseCatalog::instance().undropTable(database->getUUID(), table_id.table_name, table_id.uuid, getContext());
+    }
+#endif
+
     if (database->isTableExist(table_id.table_name, getContext()))
         throw Exception(
             ErrorCodes::TABLE_ALREADY_EXISTS, "Cannot undrop table, {} already exists", table_id);
 
     database->checkMetadataFilenameAvailability(table_id.table_name);
-
-#if CLICKHOUSE_CLOUD
-    if (SharedDatabaseCatalog::shouldReplicateQuery(getContext(), query_ptr))
-    {
-        SharedDatabaseCatalog::instance().undropTable(database->getUUID(), table_id.table_name);
-        return {};
-    }
-#endif
 
     QueryStatusPtr query_status = context->getProcessListElementSafe();
     auto throw_if_cancelled = [&]()

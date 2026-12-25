@@ -178,6 +178,30 @@ BlockIO InterpreterDropQuery::executeToTableImpl(const ContextPtr & context_, AS
 
     auto ddl_guard = (!query.no_ddl_lock ? DatabaseCatalog::instance().getDDLGuard(table_id.database_name, table_id.table_name, nullptr) : nullptr);
 
+#if CLICKHOUSE_CLOUD
+    /// A table of the Shared Catalog that is broken on this server can be dropped and detached: only its record is needed for that.
+    const auto unavailable = query.kind == ASTDropQuery::Kind::Truncate
+        ? std::nullopt : SharedDatabaseCatalog::tryGetUnavailableTable(table_id);
+    if (unavailable && SharedDatabaseCatalog::shouldReplicateQuery(context_, current_query_ptr))
+    {
+        if (query.if_empty)
+            throw Exception(ErrorCodes::TABLE_NOT_EMPTY,
+                "Table {} is not available on this server, it is not known whether it is empty", table_id.getNameForLogs());
+        if (query.is_view && !unavailable->is_view)
+            throw Exception(ErrorCodes::INCORRECT_QUERY, "Table {} is not a View", table_id.getNameForLogs());
+        if (query.is_dictionary && !unavailable->is_dictionary)
+            throw Exception(ErrorCodes::INCORRECT_QUERY, "Table {} is not a Dictionary", table_id.getNameForLogs());
+        context_->checkAccess(
+            unavailable->is_view ? AccessType::DROP_VIEW : (unavailable->is_dictionary ? AccessType::DROP_DICTIONARY : AccessType::DROP_TABLE),
+            table_id);
+
+        ddl_guard.reset();
+        const auto query_of_table = query.clone();
+        query_of_table->as<ASTDropQuery &>().uuid = unavailable->uuid;
+        return SharedDatabaseCatalog::instance().tryExecuteDDLQuery(query_of_table, context_, QueryFlags{ .internal = internal });
+    }
+#endif
+
     /// If table was already dropped by anyone, an exception will be thrown
     auto [database, table] = query.if_exists ? DatabaseCatalog::instance().tryGetDatabaseAndTable(table_id, context_)
                                              : DatabaseCatalog::instance().getDatabaseAndTable(table_id, context_);
@@ -272,6 +296,12 @@ BlockIO InterpreterDropQuery::executeToTableImpl(const ContextPtr & context_, AS
             table.reset();
 
             query_to_send.if_empty = false;
+
+#if CLICKHOUSE_CLOUD
+            /// Everything was checked for this very table: another one may get the name before the query is executed.
+            if (DatabaseCatalog::instance().isPublishedDatabase(database))
+                query_to_send.uuid = table_id.uuid;
+#endif
 
             return database->tryEnqueueReplicatedDDL(new_query_ptr, context_, QueryFlags{ .internal = internal }, std::move(ddl_guard));
         }
@@ -488,7 +518,7 @@ BlockIO InterpreterDropQuery::executeToDatabaseImpl(const ASTDropQuery & query, 
     if (SharedDatabaseCatalog::shouldReplicateQuery(getContext(), current_query_ptr))
     {
         ddl_guard.reset();
-        return SharedDatabaseCatalog::instance().tryExecuteDDLQuery(current_query_ptr, getContext());
+        return SharedDatabaseCatalog::instance().tryExecuteDDLQuery(current_query_ptr, getContext(), QueryFlags{ .internal = internal });
     }
 #endif
 

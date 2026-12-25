@@ -59,6 +59,9 @@ static struct InitFiu
     ONCE(shared_catalog_fail_after_creation_commit) \
     PAUSEABLE_ONCE(shared_catalog_pause_after_creation_commit) \
     PAUSEABLE_ONCE(shared_catalog_pause_before_creation_commit) \
+    PAUSEABLE_ONCE(shared_catalog_pause_before_removal_fence) \
+    PAUSEABLE_ONCE(shared_catalog_pause_after_removal_fence) \
+    PAUSEABLE_ONCE(shared_catalog_pause_before_records_removal) \
     PAUSEABLE_ONCE(smt_commit_tweaks_gate_open) \
     PAUSEABLE_ONCE(smt_commit_tweaks_gate_close) \
     PAUSEABLE_ONCE(smt_get_status_pause_before_keeper_read) \

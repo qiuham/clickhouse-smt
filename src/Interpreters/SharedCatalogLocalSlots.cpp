@@ -46,6 +46,13 @@ CatalogReleasedObject CatalogLocalSlots::release(CatalogLocalSlot & slot, const 
     return released;
 }
 
+void CatalogLocalSlots::erase(std::map<UUID, CatalogLocalSlot>::iterator it)
+{
+    std::erase_if(former_reservations, [](const auto & uuid_and_reservation) { return uuid_and_reservation.second.expired(); });
+    former_reservations[it->first] = it->second.reservation;
+    slots.erase(it);
+}
+
 std::optional<CatalogReleasedObject> CatalogLocalSlots::wantExisting(
     CatalogLocalSlot & slot, const UUID & uuid, const CatalogObjectPtr & object, UInt64 now_ms)
 {
@@ -82,7 +89,7 @@ std::optional<CatalogReleasedObject> CatalogLocalSlots::unwant(const UUID & uuid
             return std::nullopt;
         case CatalogLocalSlot::State::Building:
         case CatalogLocalSlot::State::Failed:
-            slots.erase(it);
+            erase(it);
             return std::nullopt;
     }
 }
@@ -131,7 +138,7 @@ bool CatalogLocalSlots::onReleased(const UUID & uuid, UInt64 object_generation)
     if (it->second.want)
         it->second.state = CatalogLocalSlot::State::Building;
     else
-        slots.erase(it);
+        erase(it);
     return true;
 }
 

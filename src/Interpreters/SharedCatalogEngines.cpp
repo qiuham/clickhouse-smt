@@ -4,6 +4,7 @@
 #include <Parsers/ASTFunction.h>
 #include <Parsers/ASTIdentifier.h>
 #include <Parsers/ASTSetQuery.h>
+#include <Parsers/ASTViewTargets.h>
 #include <Common/Exception.h>
 #include <Common/StringUtils.h>
 #include <Common/NamedCollections/NamedCollections.h>
@@ -128,6 +129,14 @@ void checkTableIsAllowedInSharedDatabase(const ASTCreateQuery & create)
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
             "Table engine `{}` is not supported in a Shared database. Allowed engines: Shared*MergeTree, {}. "
             "Use an Atomic or a Replicated database for other engines", engine, fmt::join(ALLOWED_ENGINES, ", "));
+
+    /// Before anything is begun, although every inner table is checked by itself as well.
+    if (create.targets)
+        for (const auto * inner_storage : create.targets->getInnerEngines())
+            if (inner_storage->engine && !isTableEngineAllowedInSharedDatabase(inner_storage->engine->name))
+                throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+                    "Table engine `{}` of an inner table is not supported in a Shared database. Allowed engines: Shared*MergeTree, {}",
+                    inner_storage->engine->name, fmt::join(ALLOWED_ENGINES, ", "));
 
     /// The engine is allowed, but the refresh tasks are not connected with the catalog yet (S5).
     if (create.refresh_strategy)

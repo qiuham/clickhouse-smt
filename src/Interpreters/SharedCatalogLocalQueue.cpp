@@ -209,6 +209,8 @@ void SharedCatalogLocalQueue::release(Entry entry) const
     }
     entry.object.storage.reset();
     entry.object.database.reset();
+    /// Before the message: whoever waits for it may want the UUID.
+    entry.object.reservation.reset();
     CurrentMetrics::sub(CurrentMetrics::SharedDatabaseCatalogTablesInLocalDropDetachQueue);
     if (entry.has_error)
         CurrentMetrics::sub(CurrentMetrics::SharedCatalogDropDetachLocalTablesErrors);

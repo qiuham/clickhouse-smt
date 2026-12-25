@@ -3,6 +3,7 @@
 #include <Core/ServerUUID.h>
 #include <IO/WriteHelpers.h>
 #include <Interpreters/SharedCatalogDependencies.h>
+#include <Interpreters/SharedCatalogGroups.h>
 #include <Interpreters/SharedCatalogHistory.h>
 #include <Interpreters/SharedCatalogInspection.h>
 #include <Interpreters/SharedCatalogKeeper.h>

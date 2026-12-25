@@ -5,6 +5,7 @@
 #include <Databases/DDLLoadingDependencyVisitor.h>
 #include <IO/WriteHelpers.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/SharedCatalogGroups.h>
 #include <Interpreters/SharedCatalogInspection.h>
 #include <Interpreters/SharedCatalogPublished.h>
 #include <Common/ErrorCodes.h>

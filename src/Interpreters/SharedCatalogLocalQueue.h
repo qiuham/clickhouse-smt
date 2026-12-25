@@ -22,7 +22,7 @@ namespace DB
 class SharedCatalogLocalQueue
 {
 public:
-    /// Called without any lock when the object is destroyed. Its UUID may still be reserved.
+    /// Called without any lock when the object is destroyed. Its UUID may still be reserved by others.
     using OnReleased = std::function<void(const UUID & uuid, UInt64 object_generation)>;
 
     SharedCatalogLocalQueue(size_t threads, OnReleased on_released_);

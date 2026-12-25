@@ -62,6 +62,22 @@ void StorageSystemDroppedTables::fillData(MutableColumns & res_columns, ContextP
     UInt32 idx = 0;
     for (const auto & table_mark_dropped : tables_mark_dropped)
         add_row(idx++, table_mark_dropped);
+
+#if CLICKHOUSE_CLOUD
+    if (SharedDatabaseCatalog::initialized())
+    {
+        for (const auto & table : SharedDatabaseCatalog::instance().getDroppedTables())
+        {
+            column_index.insertValue(idx++);
+            column_database.insertData(table.database.data(), table.database.size());
+            column_table.insertData(table.name.data(), table.name.size());
+            column_uuid.push_back(table.uuid.toUnderType());
+            column_engine.insertData(table.engine.data(), table.engine.size());
+            column_metadata_dropped_path.insertDefault();
+            column_table_dropped_time.insertValue(static_cast<UInt32>(table.removal_time));
+        }
+    }
+#endif
 }
 
 }

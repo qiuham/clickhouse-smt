@@ -260,6 +260,53 @@ bool CatalogReplica::isActive() const
     }
 }
 
+int64_t CatalogReplica::getKeeperTimeMs() const
+{
+    std::lock_guard lock(mutex);
+    const Coordination::Requests ops{
+        makeActiveCheckUnlocked(), zkutil::makeSetRequest(paths.replicaActive(name), toString(info.server_uuid), -1)};
+    Coordination::Responses responses;
+    const auto code = registration->zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
+    zkutil::KeeperMultiException::check(code, ops, responses);
+    return dynamic_cast<const Coordination::SetResponse &>(*responses.at(1)).stat.mtime;
+}
+
+std::map<String, CatalogReplicaStatus> readCatalogReplicaStatuses(
+    const zkutil::ZooKeeperPtr & zookeeper, const CatalogPaths & paths, const std::vector<UUID> & uuids)
+{
+    std::map<String, CatalogReplicaStatus> result;
+    for (const auto & name : zookeeper->getChildren(paths.replicas()))
+    {
+        /// One MULTI_READ: the version and the lists are written together, and are right only together.
+        Strings nodes{paths.replica(name), paths.replicaActive(name)};
+        for (const auto & uuid : uuids)
+        {
+            nodes.push_back(paths.replicaFailed(name) + "/" + toString(uuid));
+            nodes.push_back(paths.replicaPending(name) + "/" + toString(uuid));
+        }
+        auto responses = zookeeper->tryGet(nodes);
+        for (size_t i = 0; i < nodes.size(); ++i)
+            if (responses[i].error != Coordination::Error::ZOK && responses[i].error != Coordination::Error::ZNONODE)
+                throw zkutil::KeeperException::fromPath(responses[i].error, nodes[i]);
+        auto exists = [&](size_t i) { return responses[i].error == Coordination::Error::ZOK; };
+        if (!exists(0))
+            continue;   /// Removed by the tool.
+
+        CatalogReplicaStatus status;
+        if (!tryParse(status.version, responses[0].data))
+            status.version = 0;
+        status.is_active = exists(1);
+        for (size_t i = 2; i < nodes.size(); i += 2)
+        {
+            if (!status.error && exists(i))
+                status.error = responses[i].data;
+            status.is_pending |= exists(i + 1);
+        }
+        result.emplace(name, std::move(status));
+    }
+    return result;
+}
+
 bool isCatalogProgressOutdated(const CatalogReplicaProgress & last, const CatalogReplicaProgress & next)
 {
     return std::tie(next.version, next.generation) < std::tie(last.version, last.generation);

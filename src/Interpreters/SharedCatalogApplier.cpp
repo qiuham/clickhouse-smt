@@ -10,7 +10,6 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/DDLGuard.h>
 #include <Interpreters/DatabaseCatalog.h>
-#include <Interpreters/ProcessList.h>
 #include <Interpreters/SharedCatalogEngines.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Storages/IStorage.h>
@@ -451,8 +450,17 @@ StoragePtr SharedCatalogApplier::buildTable(const CatalogObjectPtr & object, con
         create, database_name, DatabaseShared::getDataPathOfTable(create), makeReplayContext(object),
         LoadingStrictnessLevel::SECONDARY_CREATE).second;
     connection->live_tables->add(storage);
-    /// For a SharedMergeTree table returns after the first attempt to activate the replica. If it fails, the table is readonly, not broken.
-    storage->startup();
+    try
+    {
+        /// For a SharedMergeTree table returns after the first attempt to activate the replica. If it fails, the table is readonly, not broken.
+        storage->startup();
+    }
+    catch (...)
+    {
+        connection->live_tables->remove(storage);
+        storage->flushAndShutdown();
+        throw;
+    }
     return storage;
 }
 
@@ -610,8 +618,9 @@ std::optional<String> SharedCatalogApplier::tryLock(const SharedCatalogDiff & di
 bool SharedCatalogApplier::publish(const CatalogTargetStatePtr & target)
 {
     auto & catalog = DatabaseCatalog::instance();
-    /// Held until the end of the function: the old snapshot must not be destroyed under a lock.
+    /// Held until the end of the function: the old snapshot and the old state must not be destroyed under a lock.
     const auto old_snapshot = catalog.getSharedCatalogSnapshot();
+    auto new_or_old_target = target;
     auto new_snapshot = makeSharedCatalogSnapshot(slots, target->versions, generation + 1);
     const size_t objects = new_snapshot->objects.size();
     const auto diff = makeSharedCatalogDiff(old_snapshot, *new_snapshot, [&](const CatalogRecord & record, const QualifiedTableName & table)
@@ -645,6 +654,7 @@ bool SharedCatalogApplier::publish(const CatalogTargetStatePtr & target)
                         tryLogCurrentException(log, "Cannot rename " + rename.old_id.getNameForLogs() + " in memory");
                     }
                 }
+                applied_target.swap(new_or_old_target);
             }
         }
 
@@ -665,7 +675,6 @@ bool SharedCatalogApplier::publish(const CatalogTargetStatePtr & target)
 
     blocked_publications = 0;
     ++generation;
-    applied_target = target;
     is_changed = false;
     fetcher.setAppliedVersion(target->versions.version);
     CurrentMetrics::set(CurrentMetrics::SharedCatalogNumberOfObjectsInState, objects);
@@ -697,8 +706,11 @@ void SharedCatalogApplier::setProgress(const CatalogWantedObjects & wanted)
     new_progress.failed.insert(unreserved_objects.begin(), unreserved_objects.end());
     for (const auto & uuid : blocked_by_creations)
         new_progress.pending.emplace(uuid, PENDING_LOCAL_CREATION);
+    std::set<UUID> new_releasing;
     for (const auto & [uuid, slot] : slots.getAll())
     {
+        if (slot.state == CatalogLocalSlot::State::Releasing)
+            new_releasing.insert(uuid);
         if (!slot.want)
             continue;
         if (slot.state == CatalogLocalSlot::State::Failed)
@@ -709,6 +721,7 @@ void SharedCatalogApplier::setProgress(const CatalogWantedObjects & wanted)
     {
         std::lock_guard lock(progress_mutex);
         progress = std::move(new_progress);
+        releasing = std::move(new_releasing);
     }
     progress_changed.notify_all();
     is_progress_written = false;
@@ -727,33 +740,53 @@ CatalogProgressWriteResult SharedCatalogApplier::writeProgress()
     return result;
 }
 
-void SharedCatalogApplier::waitForVersion(Int32 version, const std::optional<UUID> & uuid, const ContextPtr & query_context) const
+void SharedCatalogApplier::waitForProgress(
+    const std::function<bool()> & is_reached, const ContextPtr & query_context, std::string_view hint) const
 {
-    static constexpr auto hint = "The query was committed to the Shared Catalog and does not have to be repeated";
-    const auto query_status = query_context->getProcessListElementSafe();
     while (true)
     {
         {
             std::unique_lock lock(progress_mutex);
-            const auto & current = TSA_SUPPRESS_WARNING_FOR_READ(progress);
-            const bool is_reached = progress_changed.wait_for(lock, WAIT_CHECK_PERIOD, [&]
-            {
-                return TSA_SUPPRESS_WARNING_FOR_READ(is_shutdown)
-                    || (current.version >= version && (!uuid || !current.pending.contains(*uuid)));
-            });
+            const bool is_ready = progress_changed.wait_for(
+                lock, WAIT_CHECK_PERIOD, [&] { return TSA_SUPPRESS_WARNING_FOR_READ(is_shutdown) || is_reached(); });
             if (TSA_SUPPRESS_WARNING_FOR_READ(is_shutdown))
                 throw Exception(ErrorCodes::ABORTED, "The server is shutting down. {}", hint);
-            if (is_reached)
-            {
-                if (const auto it = uuid ? current.failed.find(*uuid) : current.failed.end(); it != current.failed.end())
-                    throw Exception(ErrorCodes::ASYNC_LOAD_FAILED,
-                        "{}, but object {} is not available on this server: {}", hint, *uuid, it->second);
+            if (is_ready)
                 return;
-            }
         }
-        if (query_status)
-            query_status->throwIfKilled();
+        throwIfCatalogQueryIsCancelled(query_context, hint);
     }
+}
+
+void SharedCatalogApplier::waitForVersion(
+    Int32 version, const std::optional<UUID> & uuid, const ContextPtr & query_context, std::string_view hint) const
+{
+    std::optional<String> error;
+    waitForProgress([&]
+    {
+        const auto & current = TSA_SUPPRESS_WARNING_FOR_READ(progress);
+        if (current.version < version || (uuid && current.pending.contains(*uuid)))
+            return false;
+        if (const auto it = uuid ? current.failed.find(*uuid) : current.failed.end(); it != current.failed.end())
+            error = it->second;
+        return true;
+    }, query_context, hint);
+    if (error)
+        throw Exception(ErrorCodes::ASYNC_LOAD_FAILED, "{}. But object {} is not available on this server: {}", hint, *uuid, *error);
+}
+
+bool SharedCatalogApplier::isReleasing(const std::vector<UUID> & uuids) const
+{
+    std::lock_guard lock(progress_mutex);
+    return std::ranges::any_of(uuids, [&](const auto & uuid) { return TSA_SUPPRESS_WARNING_FOR_READ(releasing).contains(uuid); });
+}
+
+void SharedCatalogApplier::waitForRelease(const std::vector<UUID> & uuids, const ContextPtr & query_context, std::string_view hint) const
+{
+    waitForProgress([&]
+    {
+        return std::ranges::none_of(uuids, [&](const auto & uuid) { return TSA_SUPPRESS_WARNING_FOR_READ(releasing).contains(uuid); });
+    }, query_context, hint);
 }
 
 }
