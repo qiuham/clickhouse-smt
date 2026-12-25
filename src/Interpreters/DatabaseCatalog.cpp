@@ -525,7 +525,7 @@ DatabaseAndTable DatabaseCatalog::getTableImpl(
 #if CLICKHOUSE_CLOUD
         /// The database was published just between the two lookups.
         constexpr size_t max_retries = 3;
-        for (size_t retry = 0; !published && isPublishedDatabase(database) && retry < max_retries; ++retry)
+        for (size_t retry = 0; !published && SharedDatabaseCatalog::hasTablesOf(database) && retry < max_retries; ++retry)
         {
             published = tryGetPublishedTable(table_id, context_, /*check_name=*/ false, exception);
             database = published ? published->first : tryGetDatabase(table_id.getDatabaseName());
@@ -635,7 +635,12 @@ std::optional<UUID> DatabaseCatalog::tryGetUUIDByNamesOfQuery(const StorageID & 
     if (!snapshot)
         return std::nullopt;
     if (const auto database = names->databases.find(table_id.database_name); database != names->databases.end())
+    {
+        /// Its tables are in another system, only the database itself can find them.
+        if (!names->tables.contains(database->second))
+            return std::nullopt;
         return names->tryGetTable(database->second, table_id.table_name).value_or(UUIDHelpers::Nil);
+    }
     /// The database has appeared since: nothing of it is there for the query.
     if (snapshot->names->databases.contains(table_id.database_name))
         return UUIDHelpers::Nil;
@@ -667,6 +672,9 @@ std::optional<DatabaseAndTable> DatabaseCatalog::tryGetPublishedTable(
                 return DatabaseAndTable{};
             return std::nullopt;
         }
+        /// Its tables are in another system.
+        if (!names->tables.contains(it->second))
+            return std::nullopt;
         const auto uuid = names->tryGetTable(it->second, table_id.table_name);
         table = uuid ? snapshot->tryGet(*uuid) : nullptr;
         if (!table)

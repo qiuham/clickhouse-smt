@@ -39,6 +39,10 @@
 #include <Storages/TimeSeries/TimeSeriesIDGenerator.h>
 #include <unordered_set>
 
+#if CLICKHOUSE_CLOUD
+#include <Interpreters/SharedDatabaseCatalog.h>
+#endif
+
 
 namespace DB
 {
@@ -1155,7 +1159,7 @@ void normalizeTimeSeriesDefinition(ASTCreateQuery & create_query, const ContextP
 #if CLICKHOUSE_CLOUD
         if (const auto database = DatabaseCatalog::instance().tryGetDatabase(
                 create_query.getDatabase().empty() ? context->getCurrentDatabase() : create_query.getDatabase()))
-            shared = DatabaseCatalog::instance().isPublishedDatabase(database);
+            shared = SharedDatabaseCatalog::hasTablesOf(database);
 #endif
 
         for (auto kind : getTargetKinds())

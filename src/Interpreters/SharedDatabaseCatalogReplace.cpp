@@ -107,7 +107,7 @@ BlockIO SharedDatabaseCatalog::createOrReplaceTable(const ASTPtr & query, Contex
         }
         if (!left_tables.empty())
             commitRefreshDrop(std::move(plan), context, *view_uuid, left_tables, /*delay_seconds=*/ 0);
-        createAndPublishTable(new_query, context, flags.internal);
+        createAndPublishTable(new_query, context, flags);
         return {};
     }
 
@@ -127,7 +127,7 @@ BlockIO SharedDatabaseCatalog::createOrReplaceTable(const ASTPtr & query, Contex
     try
     {
         /// Internal: everything that is checked by the name was checked by the real one, and the user may have no rights for the other.
-        createAndPublishTable(new_query, context, /*internal=*/ true, /*is_replace_temp=*/ true);
+        createAndPublishTable(new_query, context, QueryFlags{.internal = true}, /*is_replace_temp=*/ true);
         FailPointInjection::pauseFailPoint(FailPoints::create_or_replace_before_rename);
 
         catchUp(context);

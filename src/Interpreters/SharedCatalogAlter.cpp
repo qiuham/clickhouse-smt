@@ -155,7 +155,7 @@ void checkCatalogAlterIsSupported(const ASTAlterQuery & alter)
             throw Exception(ErrorCodes::QUERY_IS_PROHIBITED,
                 "For Shared databases it's not allowed to execute ALTERs of different types in single query");
         if (is_database && command->type != AlterCommand::MODIFY_DATABASE_COMMENT)
-            throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Only the comment of a Shared database can be changed: it has no settings");
+            throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Only the comment of a database of the Shared Catalog can be changed");
     }
 }
 

@@ -230,7 +230,7 @@ RefreshTask::RefreshTask(
         /// Create znodes even if it's ATTACH query. This seems weird, possibly incorrect, but
         /// currently both DatabaseReplicated and DatabaseShared seem to require this behavior.
         if (shared_catalog)
-            shared_catalog->join(coordination.root_znode.toString());
+            shared_catalog->join(coordination.root_znode.toString(), /*is_paused=*/ is_restore_from_backup);
         else if (!zookeeper->exists(replica_path))
         {
             zookeeper->createAncestors(coordination.path);

@@ -300,13 +300,17 @@ void StorageAlias::alter(
     if (getStorageID().database_name != target_storage_id.database_name)
     {
         auto target_db = DatabaseCatalog::instance().tryGetDatabase(target_storage_id.database_name);
-        if (target_db && target_db->getEngineName() == "Replicated")
+        bool is_replicated = target_db && target_db->getEngineName() == "Replicated";
+#if CLICKHOUSE_CLOUD
+        is_replicated |= target_db && target_db->getEngineName() == "Shared";
+#endif
+        if (is_replicated)
         {
             throw Exception(
                 ErrorCodes::NOT_IMPLEMENTED,
-                "ALTER through alias is not supported when the target table is in a different Replicated database. "
+                "ALTER through alias is not supported when the target table is in a different {} database. "
                 "Execute the ALTER directly on the target table: {}",
-                target_storage_id.getNameForLogs());
+                target_db->getEngineName(), target_storage_id.getNameForLogs());
         }
     }
 

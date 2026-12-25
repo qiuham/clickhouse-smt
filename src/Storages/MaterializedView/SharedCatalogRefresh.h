@@ -26,8 +26,9 @@ public:
     virtual bool ownsReplicaName() const = 0;
 
     /// Registers this server in the root. The query that creates the view creates the root as well, with `root_data`, and never joins an
-    /// existing one; everybody else only verifies that the root is the one of the record.
-    virtual void join(const String & root_data) = 0;
+    /// existing one; everybody else only verifies that the root is the one of the record. `is_paused`: a new root is created with `paused`, so
+    /// that no server refreshes the view before the RESTORE is complete.
+    virtual void join(const String & root_data, bool is_paused) = 0;
 };
 using SharedCatalogRefreshPtr = std::shared_ptr<ISharedCatalogRefresh>;
 

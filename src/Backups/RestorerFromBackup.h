@@ -128,6 +128,11 @@ private:
 
     void finalizeTables();
 
+#if CLICKHOUSE_CLOUD
+    /// Before anything is created: throws with the list of all tables that cannot be in the Shared databases they are restored into.
+    void checkTablesOfSharedDatabases() const;
+#endif
+
     void setStage(const String & new_stage, const String & message = "");
 
     /// Override to add after_task_callback support

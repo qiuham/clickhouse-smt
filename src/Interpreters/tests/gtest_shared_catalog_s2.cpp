@@ -205,7 +205,7 @@ TEST(SharedCatalogS2, StatementsAreRefusedAtTheEntrance)
     {
         ParserQuery parser(query.data() + query.size());
         const auto ast = parseQuery(parser, query, 0, 0, 0);
-        return getErrorCode([&] { SharedDatabaseCatalog::checkQueryIsImplemented(ast, {}); });
+        return getErrorCode([&] { SharedDatabaseCatalog::checkQueryIsImplemented(ast); });
     };
     for (const auto * query : {"CREATE DATABASE d", "CREATE TABLE d.t (x UInt8) ENGINE = Memory", "CREATE VIEW d.v AS SELECT 1",
              "CREATE TABLE d.t EMPTY AS SELECT 1 AS x", "CREATE TABLE d.t ENGINE = Memory AS SELECT 1 AS x", "CREATE TABLE d.t CLONE AS d.t2",

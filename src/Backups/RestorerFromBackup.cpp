@@ -49,7 +49,9 @@
 
 #if CLICKHOUSE_CLOUD
 #include <Backups/BackupsHelper.h>
+#include <Interpreters/SharedCatalogEngines.h>
 #include <Interpreters/SharedDatabaseCatalog.h>
+#include <TableFunctions/TableFunctionFactory.h>
 #endif
 
 
@@ -63,6 +65,7 @@ namespace Setting
     extern const SettingsSeconds lock_acquire_timeout;
     extern const SettingsBool restore_replicated_merge_tree_to_shared_merge_tree;
     extern const SettingsBool restore_replace_external_engines_to_null;
+    extern const SettingsBool restore_replace_external_table_functions_to_null;
 }
 
 namespace ErrorCodes
@@ -78,6 +81,12 @@ namespace Stage = BackupCoordinationStage;
 namespace
 {
 #if CLICKHOUSE_CLOUD
+    /// On a server with the Shared Catalog.
+    bool isRestoredAsSharedDatabase(const String & engine_name)
+    {
+        return engine_name == "Replicated" || engine_name == "Atomic" || engine_name == "Shared";
+    }
+
     /// The definition of a table without the path in Keeper and the replica name, if it is a SharedMergeTree table.
     ASTPtr withoutKeeperPathOfSharedTable(const ASTPtr & table_def)
     {
@@ -101,6 +110,20 @@ namespace
         return res;
     }
 #endif
+
+    /// For `restore_replicated_merge_tree_to_shared_merge_tree`.
+    void replaceReplicatedEngineWithShared(ASTCreateQuery & create_table_query)
+    {
+        ASTStorage * storage = create_table_query.storage;
+        if (storage != nullptr && storage->engine != nullptr)
+            boost::replace_first(storage->engine->name, "Replicated", "Shared");
+        else if (create_table_query.is_materialized_view_with_inner_table())
+        {
+            storage = create_table_query.targets->getInnerEngine(ViewTarget::To);
+            if (storage != nullptr && storage->engine != nullptr)
+                boost::replace_first(storage->engine->name, "Replicated", "Shared");
+        }
+    }
 
     /// Whether a specified name corresponds one of the tables backuping ACL.
     bool isSystemAccessTableName(const QualifiedTableName & table_name)
@@ -183,6 +206,10 @@ void RestorerFromBackup::run(Mode mode_)
 
     if (mode == Mode::CHECK_ACCESS_ONLY)
         return;
+
+#if CLICKHOUSE_CLOUD
+    checkTablesOfSharedDatabases();
+#endif
 
     /// Create databases using the create queries read from the backup.
     setStage(Stage::CREATING_DATABASES);
@@ -507,6 +534,59 @@ void RestorerFromBackup::checkSettingsOfAccessEntitiesToRestore() const
     }
 }
 
+#if CLICKHOUSE_CLOUD
+void RestorerFromBackup::checkTablesOfSharedDatabases() const
+{
+    if (!SharedDatabaseCatalog::initialized() || restore_settings.create_table == RestoreTableCreationMode::kMustExist)
+        return;
+
+    const auto & settings = context->getSettingsRef();
+    const auto & storages = StorageFactory::instance().getAllStorages();
+    Strings problems;
+    std::lock_guard lock{mutex};
+    for (const auto & [table_name, table_info] : table_infos)
+    {
+        if (table_info.is_predefined_table || table_name.database == DatabaseCatalog::TEMPORARY_DATABASE || !table_info.create_table_query)
+            continue;
+
+        bool is_shared_database = false;
+        if (const auto database = DatabaseCatalog::instance().tryGetDatabase(table_name.database))
+            is_shared_database = SharedDatabaseCatalog::hasTablesOf(database);
+        else if (const auto it = database_infos.find(table_name.database); it != database_infos.end() && it->second.create_database_query)
+        {
+            const auto & create_database = it->second.create_database_query->as<const ASTCreateQuery &>();
+            is_shared_database = create_database.storage && create_database.storage->engine
+                && isRestoredAsSharedDatabase(create_database.storage->engine->name);
+        }
+        if (!is_shared_database)
+            continue;
+
+        /// As createTable() and the interpreter change it.
+        const auto create_table_query = table_info.create_table_query->clone();
+        auto & create = create_table_query->as<ASTCreateQuery &>();
+        if (settings[Setting::restore_replicated_merge_tree_to_shared_merge_tree])
+            replaceReplicatedEngineWithShared(create);
+        if (settings[Setting::restore_replace_external_engines_to_null] && create.storage && create.storage->engine)
+            if (const auto it = storages.find(create.storage->engine->name); it != storages.end() && it->second.features.source_access_type)
+                continue;
+        /// As InterpreterCreateQuery::setEngine: the table gets the engine Null.
+        if (settings[Setting::restore_replace_external_table_functions_to_null] && create.as_table_function)
+        {
+            const auto properties = TableFunctionFactory::instance().tryGetProperties(create.as_table_function->as<ASTFunction>()->name);
+            if (!properties || !properties->allow_readonly)
+                continue;
+        }
+
+        if (const auto reason = findReasonTableIsNotAllowedInSharedDatabase(create))
+            problems.push_back(fmt::format("{}: {}", tableNameWithTypeToString(table_name.database, table_name.table, false), *reason));
+    }
+    if (!problems.empty())
+        throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
+            "{} tables of the backup cannot be restored into a Shared database, nothing is restored. Exclude them with EXCEPT TABLES, or restore "
+            "them into an existing Atomic database:\n{}", problems.size(), fmt::join(problems, "\n"));
+}
+#endif
+
 void RestorerFromBackup::createAndCheckDatabases()
 {
     Strings database_names;
@@ -620,7 +700,7 @@ void RestorerFromBackup::createDatabase(const String & database_name) const
         auto & create = create_database_query->as<ASTCreateQuery &>();
         auto engine_name = create.storage != nullptr && create.storage->engine != nullptr ? create.storage->engine->name : "";
 
-        if (shared_catalog && (engine_name == "Replicated" || engine_name == "Atomic"))
+        if (shared_catalog && isRestoredAsSharedDatabase(engine_name) && engine_name != "Shared")
         {
             auto engine = make_intrusive<ASTFunction>();
 
@@ -923,15 +1003,7 @@ void RestorerFromBackup::createTable(const QualifiedTableName & table_name)
         if (context->getSettingsRef()[Setting::restore_replicated_merge_tree_to_shared_merge_tree])
         {
             LOG_INFO(log, "`restore_replicated_merge_tree_to_shared_merge_tree` enabled, will try to replace Replicated engine with Shared");
-            ASTStorage * storage = create_table_query->storage;
-            if (storage != nullptr && storage->engine != nullptr)
-                boost::replace_first(storage->engine->name, "Replicated", "Shared");
-            else if (create_table_query->is_materialized_view_with_inner_table())
-            {
-                storage = create_table_query->targets->getInnerEngine(ViewTarget::To);
-                if (storage != nullptr && storage->engine != nullptr)
-                    boost::replace_first(storage->engine->name, "Replicated", "Shared");
-            }
+            replaceReplicatedEngineWithShared(*create_table_query);
         }
 
         LOG_TRACE(

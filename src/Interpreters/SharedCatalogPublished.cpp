@@ -2,6 +2,7 @@
 
 #include <Core/Defines.h>
 #include <IO/WriteHelpers.h>
+#include <Interpreters/SharedCatalogEngines.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ParserCreateQuery.h>
 #include <Parsers/parseQuery.h>
@@ -103,7 +104,8 @@ std::unique_ptr<SharedCatalogSnapshot> makeSharedCatalogSnapshot(
             if (object.state == PublishedState::Ready)
             {
                 names->databases.emplace(record.name, uuid);
-                names->tables.try_emplace(uuid);
+                if (hasDatabaseTablesInSharedCatalog(record.engine))
+                    names->tables.try_emplace(uuid);
             }
         }
         else

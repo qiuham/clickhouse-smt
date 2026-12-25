@@ -55,6 +55,8 @@ private:
     void release(Entry entry) const;
     /// Of a storage; exceptions are logged. Returns whether there were none.
     bool close(const StoragePtr & storage, const String & name_for_logs) const;
+    /// The same for a database that nobody uses any more.
+    bool close(const DatabasePtr & database, const String & name_for_logs) const;
     void warnAboutOldEntries(UInt64 now_ms) TSA_REQUIRES(mutex);
 
     const OnReleased on_released;

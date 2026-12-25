@@ -16,6 +16,7 @@
 #include <Poco/Event.h>
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -32,6 +33,8 @@ namespace DB
 {
 
 struct BlockIO;
+class IDatabase;
+using DatabasePtr = std::shared_ptr<IDatabase>;
 class ASTCreateQuery;
 class Cluster;
 using ClusterPtr = std::shared_ptr<Cluster>;
@@ -85,8 +88,12 @@ public:
     static void destroy();
 
     static bool initialized() { return is_initialized.load(std::memory_order_acquire); }
-    /// Whether the databases with this engine belong to the catalog. PostgreSQL, MySQL and DataLakeCatalog are not there yet (S6).
+    /// Whether new databases with this engine belong to the catalog. An existing one may be there since before the catalog was enabled: whose it
+    /// is, is said only by DatabaseCatalog::isPublishedDatabase.
     static bool isDatabaseEngineSupported(const String & engine_name);
+    /// Whether the tables of the database are in the catalog as well: only of a Shared one. MySQL and the others work with their tables as they do
+    /// without the catalog.
+    static bool hasTablesOf(const DatabasePtr & database);
     /// False only for the servers that follow a query of another one.
     static bool isInitialQuery(const ContextPtr & context);
     /// Whether the query changes the catalog. The database is found by the query; for RENAME of a table, any of its databases.
@@ -94,7 +101,7 @@ public:
     /// The same if it is known that the database belongs to the catalog.
     static bool shouldReplicateQueryOfManagedDatabase(const ContextPtr & context, const ASTPtr & query);
     /// Throws NOT_IMPLEMENTED for everything that the catalog cannot do yet, or will never do. tryExecuteDDLQuery begins with it.
-    static void checkQueryIsImplemented(const ASTPtr & query, QueryFlags flags);
+    static void checkQueryIsImplemented(const ASTPtr & query);
     /// Removes ON CLUSTER from a query that the catalog has to execute; returns false if the query has nothing to do with it. Throws if the
     /// query is only partly about the catalog, or names another cluster.
     static bool tryRemoveOnCluster(const ASTPtr & query, const ContextPtr & context);
@@ -109,6 +116,9 @@ public:
     BlockIO createOrReplaceTable(const ASTPtr & query, ContextPtr context, QueryFlags flags);
     /// Nil `table_uuid`: the table with the name that was dropped last. The caller must not hold any DDL guard either.
     BlockIO undropTable(const UUID & database_uuid, const String & table_name, const UUID & table_uuid, ContextPtr context);
+    /// SYSTEM SYNC DATABASE REPLICA: waits until this server shows everything that is committed now. Returns false if it takes longer.
+    bool sync(UInt64 timeout_ms, const ContextPtr & context) const;
+    /// For DatabaseWithAltersOnDiskBase::alterDatabaseComment. ALTER DATABASE never gets there: tryExecuteDDLQuery changes the definition itself.
     UInt64 alterDatabase(const UUID & database_uuid, const ASTPtr & create_query);
 
     /// Called for every table of a query of the catalog when its UUID is locked, and before anything of the table is created: verifies the
@@ -137,10 +147,21 @@ public:
     /// For `system.dropped_tables`.
     std::vector<CatalogDroppedTable> getDroppedTables() const;
 
+    /// Where the replicas of a SharedMergeTree table are in Keeper, also if the table is not available on this server. The macros of this server
+    /// may be other ones than those that the table was created with. nullopt for other tables.
+    static std::optional<String> tryGetKeeperPathOfTable(const UUID & table_uuid);
+
+    /// RESTORE (SharedDatabaseCatalogRestore.cpp). One of the servers that take part in it creates the object, the others wait for it.
     bool shouldRestoreDatabase(const ASTPtr & create_database_query) const;
     void createDatabaseRestoredFromBackup(
         const String & database_name,
         const ASTPtr & create_database_query,
+        ContextMutablePtr context,
+        std::shared_ptr<IRestoreCoordination> restore_coordination,
+        UInt64 timeout_ms);
+    void createTableRestoredFromBackup(
+        const DatabasePtr & database,
+        const ASTPtr & create_table_query,
         ContextMutablePtr context,
         std::shared_ptr<IRestoreCoordination> restore_coordination,
         UInt64 timeout_ms);
@@ -155,6 +176,8 @@ private:
     void checkCanExecuteDDLQueries(const ContextPtr & context) const;
     /// Waits until this server shows everything that is committed now.
     void catchUp(const ContextPtr & context) const;
+    /// The version that is committed now. The thread that fetches the state is told that there may be something new.
+    Int32 readCurrentVersion() const;
 
     /// What is published now. While it is held, nothing else is published: take what is needed for the plan, and never wait with it.
     struct Published;
@@ -179,6 +202,9 @@ private:
     /// The same, then the answer waits for the other servers.
     BlockIO finishQuery(Int32 version, const std::vector<UUID> & uuids, const ContextPtr & context, QueryFlags flags) const;
 
+    /// For the databases whose tables are in another system: everything that is checked for a query of a user, and that the other system answers.
+    /// May replace the arguments of the engine with their values.
+    static void checkExternalDatabase(ASTCreateQuery & query, const ContextPtr & context, bool internal);
     BlockIO createDatabase(const ASTCreateQuery & query, const ContextPtr & context, QueryFlags flags);
     /// Returns the UUID and the version of the commit, nullopt if there is a database with this name in the catalog.
     std::optional<std::pair<UUID, Int32>> commitDatabase(const ASTCreateQuery & query, CatalogPlan plan) const;
@@ -187,7 +213,7 @@ private:
     /// Creates the table with its inner tables, fills it, and commits everything at once. nullopt if there is a table with this name and the query
     /// has IF NOT EXISTS. `is_replace_temp`: see SharedCatalogDDL.
     std::optional<CommittedChange> createAndPublishTable(
-        const ASTPtr & query, const ContextPtr & context, bool internal, bool is_replace_temp = false);
+        const ASTPtr & query, const ContextPtr & context, QueryFlags flags, bool is_replace_temp = false);
     /// Returns the version of the commit, nullopt if the name is taken.
     std::optional<Int32> commitCreation(const CatalogPendingSet & pending, const ASTPtr & query, const ContextPtr & context) const;
 
@@ -239,6 +265,13 @@ private:
     void giveUp(const CatalogPendingSetPtr & pending) noexcept;
     void commitFailure(const CatalogPendingSet & pending) const;
     void closeLocally(const CatalogPendingSet & pending);
+
+    /// Until this server shows the object that another server restores. `find` looks for it in the published state. Returns false if the name
+    /// belongs to something else.
+    enum class RestoredObjectState : UInt8;
+    bool waitForRestoredObject(
+        const std::function<RestoredObjectState()> & find, const UUID & uuid, const String & description, const ContextPtr & context,
+        const IRestoreCoordination & restore_coordination, UInt64 timeout_ms) const;
 
     /// A plan with what is common for all of them. `query` may be nullptr.
     CatalogPlan makePlan(const ASTPtr & query, const ContextPtr & context) const;

@@ -78,6 +78,9 @@ public:
         Int32 version, const std::optional<UUID> & uuid, const ContextPtr & query_context,
         std::string_view hint = CATALOG_QUERY_IS_COMMITTED) const;
 
+    /// The same for the version alone, but not longer than `timeout_ms`. Returns whether it is reached.
+    bool tryWaitForVersion(Int32 version, UInt64 timeout_ms, const ContextPtr & query_context) const;
+
     /// Whether a previous object with one of the UUIDs is still closed or used: a new one cannot be made before it is gone.
     bool isReleasing(const std::vector<UUID> & uuids) const;
     /// The caller must not hold anything of the objects itself, and not a snapshot either.

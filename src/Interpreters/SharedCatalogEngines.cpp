@@ -1,5 +1,6 @@
 #include <Interpreters/SharedCatalogEngines.h>
 
+#include <Databases/DatabaseShared.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTFunction.h>
 #include <Parsers/ASTIdentifier.h>
@@ -27,6 +28,8 @@ namespace ErrorCodes
 
 namespace
 {
+
+constexpr std::array<std::string_view, 3> EXTERNAL_DATABASE_ENGINES{"PostgreSQL", "MySQL", "DataLakeCatalog"};
 
 constexpr std::array<std::string_view, 8> SHARED_MERGE_TREE_KINDS{
     "", "Replacing", "Summing", "Aggregating", "Collapsing", "VersionedCollapsing", "Coalescing", "Graphite"};
@@ -66,6 +69,17 @@ bool hasKafkaKeeperSettings(const ASTStorage & storage)
     return false;
 }
 
+}
+
+bool hasDatabaseTablesInSharedCatalog(std::string_view engine)
+{
+    return engine == DatabaseShared::ENGINE_NAME;
+}
+
+bool isDatabaseEngineAllowedInSharedCatalog(std::string_view engine)
+{
+    return hasDatabaseTablesInSharedCatalog(engine)
+        || std::ranges::find(EXTERNAL_DATABASE_ENGINES, engine) != EXTERNAL_DATABASE_ENGINES.end();
 }
 
 bool isSharedMergeTreeEngine(std::string_view engine)
@@ -109,37 +123,39 @@ String getTableEngineName(const ASTCreateQuery & create)
     return create.storage && create.storage->engine ? create.storage->engine->name : String();
 }
 
-void checkTableIsAllowedInSharedDatabase(const ASTCreateQuery & create)
+std::optional<String> findReasonTableIsNotAllowedInSharedDatabase(const ASTCreateQuery & create)
 {
     const String engine = getTableEngineName(create);
-    if (engine.empty())
-        throw Exception(ErrorCodes::INCORRECT_QUERY, "The engine of the table is not specified");
-
     if (create.as_table_function)
     {
-        if (!isTableFunctionAllowedInSharedDatabase(engine))
-            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
-                "Table function `{}` cannot be used to create a table in a Shared database. Allowed table functions: {}",
-                engine, fmt::join(ALLOWED_TABLE_FUNCTIONS, ", "));
-        return;
+        if (isTableFunctionAllowedInSharedDatabase(engine))
+            return std::nullopt;
+        return fmt::format("Table function `{}` cannot be used to create a table in a Shared database. Allowed table functions: {}",
+            engine, fmt::join(ALLOWED_TABLE_FUNCTIONS, ", "));
     }
 
     if (!isTableEngineAllowedInSharedDatabase(engine))
-        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
-            "Table engine `{}` is not supported in a Shared database. Allowed engines: Shared*MergeTree, {}. "
+        return fmt::format("Table engine `{}` is not supported in a Shared database. Allowed engines: Shared*MergeTree, {}. "
             "Use an Atomic or a Replicated database for other engines", engine, fmt::join(ALLOWED_ENGINES, ", "));
 
     /// Before anything is begun, although every inner table is checked by itself as well.
     if (create.targets)
         for (const auto * inner_storage : create.targets->getInnerEngines())
             if (inner_storage->engine && !isTableEngineAllowedInSharedDatabase(inner_storage->engine->name))
-                throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
-                    "Table engine `{}` of an inner table is not supported in a Shared database. Allowed engines: Shared*MergeTree, {}",
+                return fmt::format("Table engine `{}` of an inner table is not supported in a Shared database. Allowed engines: Shared*MergeTree, {}",
                     inner_storage->engine->name, fmt::join(ALLOWED_ENGINES, ", "));
 
     if (engine == "Kafka" && hasKafkaKeeperSettings(*create.storage))
-        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
-            "Table engine `Kafka` that keeps its offsets in Keeper is not supported in a Shared database");
+        return "Table engine `Kafka` that keeps its offsets in Keeper is not supported in a Shared database";
+    return std::nullopt;
+}
+
+void checkTableIsAllowedInSharedDatabase(const ASTCreateQuery & create)
+{
+    if (getTableEngineName(create).empty())
+        throw Exception(ErrorCodes::INCORRECT_QUERY, "The engine of the table is not specified");
+    if (const auto reason = findReasonTableIsNotAllowedInSharedDatabase(create))
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "{}", *reason);
 }
 
 }

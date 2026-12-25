@@ -394,7 +394,7 @@ void DatabaseWithAltersOnDiskBase::alterDatabaseComment(const AlterCommand & com
     const String & new_comment = command.comment.value();
 
 #if CLICKHOUSE_CLOUD
-    if (SharedDatabaseCatalog::initialized() && SharedDatabaseCatalog::isDatabaseEngineSupported(getEngineName()))
+    if (DatabaseCatalog::instance().isPublishedDatabase(shared_from_this()))
     {
         if (!SharedDatabaseCatalog::isInitialQuery(query_context))
         {

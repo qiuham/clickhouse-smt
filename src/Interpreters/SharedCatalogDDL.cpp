@@ -337,7 +337,7 @@ public:
     const String & getReplicaName() const override { return connection->settings.replica_name; }
     bool ownsReplicaName() const override { return connection->replica->isActive(); }
 
-    void join(const String & root_data) override
+    void join(const String & root_data, bool is_paused) override
     {
         const String replicas_path = instance.zookeeper_path + "/replicas";
         const String replica_path = replicas_path + "/" + getReplicaName();
@@ -346,10 +346,15 @@ public:
             const auto object = pending.lock();
             if (!object)
                 throw Exception(ErrorCodes::LOGICAL_ERROR, "View {} is created outside of a query of the Shared Catalog", uuid);
-            object->createRoot(*connection->store, instance, {
+            Coordination::Requests create_root{
                 zkutil::makeCreateRequest(instance.zookeeper_path, root_data, zkutil::CreateMode::Persistent),
                 zkutil::makeCreateRequest(replicas_path, "", zkutil::CreateMode::Persistent),
-                zkutil::makeCreateRequest(replica_path, "", zkutil::CreateMode::Persistent)}, root_data);
+                zkutil::makeCreateRequest(replica_path, "", zkutil::CreateMode::Persistent)};
+            /// As in RefreshTask::RefreshTask. Removed by RefreshTask::finalizeRestoreFromBackup.
+            if (is_paused)
+                create_root.push_back(zkutil::makeCreateRequest(
+                    instance.zookeeper_path + "/paused", "restored from backup", zkutil::CreateMode::Persistent));
+            object->createRoot(*connection->store, instance, create_root, root_data);
             return;
         }
 

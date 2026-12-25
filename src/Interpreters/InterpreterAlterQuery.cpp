@@ -720,7 +720,7 @@ BlockIO InterpreterAlterQuery::executeToDatabase(const ASTAlterQuery & alter)
     DatabasePtr database = DatabaseCatalog::instance().getDatabase(alter.getDatabase());
 
 #if CLICKHOUSE_CLOUD
-    bool managed_by_shared_catalog = SharedDatabaseCatalog::initialized() && SharedDatabaseCatalog::isDatabaseEngineSupported(database->getEngineName());
+    bool managed_by_shared_catalog = DatabaseCatalog::instance().isPublishedDatabase(database);
     if (managed_by_shared_catalog && !getContext()->getClientInfo().is_shared_catalog_internal)
     {
         ddl_guard.reset();

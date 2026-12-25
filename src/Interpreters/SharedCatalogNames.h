@@ -21,7 +21,7 @@ struct SharedCatalogNames
 
     /// Only the databases that are Ready.
     std::unordered_map<String, UUID> databases;
-    /// The tables of a database, in every state.
+    /// The tables of a database, in every state. Nothing for a database whose tables are not in the catalog (MySQL and others).
     std::unordered_map<UUID, NameToUUID> tables;
 
     std::optional<UUID> tryGetTable(const UUID & database_uuid, const String & table_name) const;

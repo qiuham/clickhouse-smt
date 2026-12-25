@@ -297,6 +297,23 @@ std::optional<String> getNamedCollectionOfDictionarySource(const ASTCreateQuery 
 
 }
 
+namespace
+{
+
+/// Whether the tables of the database have UUIDs. Then a table can also be created with a temporary name and get its own one by RENAME or
+/// EXCHANGE.
+bool doTablesHaveUUIDs(const DatabasePtr & database)
+{
+#if CLICKHOUSE_CLOUD
+    /// MySQL and the others have a UUID in the Shared Catalog, but their tables are as without it.
+    if (DatabaseCatalog::instance().isPublishedDatabase(database) && !SharedDatabaseCatalog::hasTablesOf(database))
+        return false;
+#endif
+    return database->getUUID() != UUIDHelpers::Nil;
+}
+
+}
+
 InterpreterCreateQuery::InterpreterCreateQuery(const ASTPtr & query_ptr_, ContextMutablePtr context_)
     : WithMutableContext(context_), query_ptr(query_ptr_)
 {
@@ -1742,7 +1759,7 @@ void InterpreterCreateQuery::validateMaterializedViewColumnsAndEngine(const ASTC
     {
         bool is_database_supported = !database || database->getEngineName() == "Atomic" || database->getEngineName() == "Replicated";
 #if CLICKHOUSE_CLOUD
-        is_database_supported |= DatabaseCatalog::instance().isPublishedDatabase(database);
+        is_database_supported |= SharedDatabaseCatalog::hasTablesOf(database);
 #endif
         if (!is_database_supported)
             throw Exception(ErrorCodes::INCORRECT_QUERY,
@@ -2222,7 +2239,7 @@ void InterpreterCreateQuery::assertOrSetUUID(ASTCreateQuery & create, const Data
 
     bool restricts_explicit_uuid = database->getEngineName() == "Replicated";
 #if CLICKHOUSE_CLOUD
-    restricts_explicit_uuid |= DatabaseCatalog::instance().isPublishedDatabase(database);
+    restricts_explicit_uuid |= SharedDatabaseCatalog::hasTablesOf(database);
 #endif
 
     if (restricts_explicit_uuid && create.uuid != UUIDHelpers::Nil && !is_replicated_database_internal && !internal && !is_on_cluster && !create.attach)
@@ -2258,10 +2275,10 @@ void InterpreterCreateQuery::assertOrSetUUID(ASTCreateQuery & create, const Data
             throw Exception(ErrorCodes::LOGICAL_ERROR, "Table UUID is not specified in DDL log");
     }
 
-    if (database->getUUID() != UUIDHelpers::Nil)
+    if (doTablesHaveUUIDs(database))
     {
 #if CLICKHOUSE_CLOUD
-        const bool is_shared_database = DatabaseCatalog::instance().isPublishedDatabase(database);
+        const bool is_shared_database = SharedDatabaseCatalog::hasTablesOf(database);
 #else
         const bool is_shared_database = false;
 #endif
@@ -2698,7 +2715,7 @@ BlockIO InterpreterCreateQuery::createTable(ASTCreateQuery & create)
     }
 
 #if CLICKHOUSE_CLOUD
-    if (!getContext()->getSharedCatalogDDL() && DatabaseCatalog::instance().isPublishedDatabase(database))
+    if (!getContext()->getSharedCatalogDDL() && SharedDatabaseCatalog::hasTablesOf(database))
     {
         /// The catalog executes the normalized query once more, and the source of CLONE AS is not in it.
         if (create.is_clone_as)
@@ -2785,7 +2802,7 @@ BlockIO InterpreterCreateQuery::createTable(ASTCreateQuery & create)
 #endif
     if (create.isCreateQueryWithImmediateInsertSelect()
         && !create.is_materialized_view && !create.is_window_view
-        && database && database->getUUID() != UUIDHelpers::Nil && !is_visible_only_when_filled)
+        && database && doTablesHaveUUIDs(database) && !is_visible_only_when_filled)
     {
         chassert(!ddl_guard);
         return doCreateOrReplaceTable(create, properties, mode);
@@ -3407,7 +3424,7 @@ BlockIO InterpreterCreateQuery::doCreateOrReplaceTable(ASTCreateQuery & create,
 
     {
         auto database = DatabaseCatalog::instance().getDatabase(create.getDatabase());
-        if (database->getUUID() == UUIDHelpers::Nil)
+        if (!doTablesHaveUUIDs(database))
             throw Exception(ErrorCodes::INCORRECT_QUERY,
                             "{} query is supported only for Atomic databases",
                             is_plain_create

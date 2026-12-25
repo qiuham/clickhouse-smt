@@ -107,6 +107,7 @@
 #include "config.h"
 #if CLICKHOUSE_CLOUD
 #include <Backups/BackupsWorker.h>
+#include <Interpreters/SharedDatabaseCatalog.h>
 #include <Storages/StorageSharedMergeTree.h>
 #endif
 
@@ -2163,6 +2164,12 @@ void InterpreterSystemQuery::dropDatabaseReplica(ASTSystemQuery & query)
             DatabaseReplicated::dropReplica(
                 replicated, replicated->getZooKeeperName(), replicated->getZooKeeperPath(), query.shard, query.replica, /*throw_if_noop*/ true);
         }
+#if CLICKHOUSE_CLOUD
+        else if (DatabaseCatalog::instance().isPublishedDatabase(database))
+            throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                "Database {} belongs to the Shared Catalog, its replicas are the servers of the whole catalog. To forget a server that is gone, "
+                "use `clickhouse shared-catalog-util remove-replica <name>`", query.getDatabase());
+#endif
         else
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "Database {} is not Replicated, cannot drop replica", query.getDatabase());
         LOG_TRACE(log, "Dropped replica {} of Replicated database {}", query.replica, backQuoteIfNeed(database->getDatabaseName()));
@@ -2613,10 +2620,28 @@ void InterpreterSystemQuery::syncReplicatedDatabase(ASTSystemQuery & query)
     const auto database_name = query.getDatabase();
     getContext()->checkAccess(AccessType::SYSTEM_SYNC_DATABASE_REPLICA, database_name);
     auto guard = DatabaseCatalog::instance().getDDLGuard(database_name, "", nullptr);
-    auto database = DatabaseCatalog::instance().getDatabase(database_name);
-
     if (query.sync_replica_mode != SyncReplicaMode::DEFAULT && query.sync_replica_mode != SyncReplicaMode::STRICT)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "SYSTEM SYNC DATABASE REPLICA supports only DEFAULT and STRICT modes");
+
+#if CLICKHOUSE_CLOUD
+    /// Also a database that this server does not know yet: another one may have just created it.
+    if (const auto known_database = DatabaseCatalog::instance().tryGetDatabase(database_name); SharedDatabaseCatalog::initialized()
+        && (!known_database || DatabaseCatalog::instance().isPublishedDatabase(known_database)))
+    {
+        /// Whoever applies the new state needs the lock.
+        guard.reset();
+        const auto timeout_ms = std::max<Int64>(0, getContext()->getSettingsRef()[Setting::receive_timeout].totalMilliseconds());
+        if (!SharedDatabaseCatalog::instance().sync(static_cast<UInt64>(timeout_ms), getContext()))
+            throw Exception(ErrorCodes::TIMEOUT_EXCEEDED,
+                "SYNC DATABASE REPLICA {}: command timed out. See the 'receive_timeout' setting", database_name);
+        /// Throws if there is no such database after all.
+        if (DatabaseCatalog::instance().isPublishedDatabase(DatabaseCatalog::instance().getDatabase(database_name)))
+            return;
+        /// Another query of this server has just created a database of its own.
+        guard = DatabaseCatalog::instance().getDDLGuard(database_name, "", nullptr);
+    }
+#endif
+    auto database = DatabaseCatalog::instance().getDatabase(database_name);
 
     if (auto * ptr = typeid_cast<DatabaseReplicated *>(database.get()))
     {

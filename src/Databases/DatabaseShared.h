@@ -62,6 +62,8 @@ public:
     void renameDatabase(ContextPtr context, const String & new_name) override;
     void drop(ContextPtr context) override;
 
+    /// All of one snapshot. The storage of a table that is not available on this server is nullptr.
+    std::vector<std::pair<ASTPtr, StoragePtr>> getTablesForBackup(const FilterByNameFunction & filter, const ContextPtr & context) const override;
     void createTableRestoredFromBackup(
         const ASTPtr & create_table_query, ContextMutablePtr context, std::shared_ptr<IRestoreCoordination> restore_coordination,
         UInt64 timeout_ms) override;
@@ -89,6 +91,7 @@ private:
     /// All tables, in every state.
     template <typename Function>
     void forEachPublished(const ContextPtr & context, Function && function) const;
+    ASTPtr makeCreateTableQuery(const SharedCatalogPublishedObject & table) const;
     [[noreturn]] void throwOnlyByCatalog(std::string_view what) const;
 
     const UUID uuid;

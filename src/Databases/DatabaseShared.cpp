@@ -226,10 +226,24 @@ void DatabaseShared::drop(ContextPtr)
     throwOnlyByCatalog("DROP");
 }
 
-void DatabaseShared::createTableRestoredFromBackup(const ASTPtr &, ContextMutablePtr, std::shared_ptr<IRestoreCoordination>, UInt64)
+std::vector<std::pair<ASTPtr, StoragePtr>> DatabaseShared::getTablesForBackup(
+    const FilterByNameFunction & filter, const ContextPtr & context) const
 {
-    throw Exception(ErrorCodes::NOT_IMPLEMENTED,
-        "RESTORE into Shared database {} is not implemented yet", backQuote(getDatabaseName()));
+    /// As DatabaseReplicated::getTablesForBackup: the definitions in the records have all changes of ALTER already.
+    std::vector<std::pair<ASTPtr, StoragePtr>> result;
+    forEachPublished(context, [&](const String & name, const SharedCatalogPublishedObject & table)
+    {
+        if (!filter || filter(name))
+            result.emplace_back(makeCreateTableQuery(table), table.storage);
+    });
+    return result;
+}
+
+void DatabaseShared::createTableRestoredFromBackup(
+    const ASTPtr & create_table_query, ContextMutablePtr context, std::shared_ptr<IRestoreCoordination> restore_coordination, UInt64 timeout_ms)
+{
+    SharedDatabaseCatalog::instance().createTableRestoredFromBackup(
+        shared_from_this(), create_table_query, context, std::move(restore_coordination), timeout_ms);
 }
 
 String DatabaseShared::getDataPathOfTable(const ASTCreateQuery & query)
@@ -306,6 +320,13 @@ ASTPtr DatabaseShared::getCreateDatabaseQueryImpl() const
     return create;
 }
 
+ASTPtr DatabaseShared::makeCreateTableQuery(const SharedCatalogPublishedObject & table) const
+{
+    auto ast = parseCatalogDefinition(table.object->record, getDatabaseName());
+    ast->as<ASTCreateQuery &>().attach = false;
+    return ast;
+}
+
 ASTPtr DatabaseShared::getCreateTableQueryImpl(const String & table_name, ContextPtr context, bool throw_on_error) const
 {
     /// From the record, so it is there also for a table that is broken on this server.
@@ -316,9 +337,7 @@ ASTPtr DatabaseShared::getCreateTableQueryImpl(const String & table_name, Contex
             throw Exception(ErrorCodes::CANNOT_GET_CREATE_TABLE_QUERY, "Table {}.{} doesn't exist", backQuote(getDatabaseName()), backQuote(table_name));
         return nullptr;
     }
-    auto ast = parseCatalogDefinition(table->object->record, getDatabaseName());
-    ast->as<ASTCreateQuery &>().attach = false;
-    return ast;
+    return makeCreateTableQuery(*table);
 }
 
 void registerDatabaseShared(DatabaseFactory & factory)

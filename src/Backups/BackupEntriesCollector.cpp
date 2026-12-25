@@ -30,6 +30,7 @@
 #include <filesystem>
 
 #if CLICKHOUSE_CLOUD
+#include <Interpreters/SharedCatalogEngines.h>
 #include <Interpreters/SharedDatabaseCatalog.h>
 #include <Parsers/ASTFunction.h>
 #include <Storages/StorageProxy.h>
@@ -845,14 +846,27 @@ void BackupEntriesCollector::makeBackupEntriesForTablesDefs()
         checkIsQueryCancelled();
 
         ASTPtr new_create_query = table_info.create_table_query;
-        table_info.replicated_table_zk_path = extractZooKeeperPathFromReplicatedTableDef(new_create_query->as<const ASTCreateQuery &>(), context);
 #if CLICKHOUSE_CLOUD
-        if (const auto * storage_def = new_create_query->as<const ASTCreateQuery &>().storage;
+        const bool is_in_shared_catalog = SharedDatabaseCatalog::hasTablesOf(table_info.database);
+        if (is_in_shared_catalog)
+            table_info.replicated_table_zk_path
+                = SharedDatabaseCatalog::tryGetKeeperPathOfTable(new_create_query->as<const ASTCreateQuery &>().uuid);
+        else
+#endif
+            table_info.replicated_table_zk_path
+                = extractZooKeeperPathFromReplicatedTableDef(new_create_query->as<const ASTCreateQuery &>(), context);
+#if CLICKHOUSE_CLOUD
+        if (is_in_shared_catalog)
+        {
+            if (isSharedMergeTreeEngine(getTableEngineName(new_create_query->as<const ASTCreateQuery &>())))
+                restoreDefaultKeeperPath(new_create_query, context->getGlobalContext());
+        }
+        else if (const auto * storage_def = new_create_query->as<const ASTCreateQuery &>().storage;
             table_info.storage && storage_def && storage_def->engine && storage_def->engine->name.starts_with("Shared"))
         {
             const auto shared_table = castStorage<StorageSharedMergeTree>(table_info.storage, DeferredTable::Load);
             if (shared_table && shared_table->isSnapshotMount())
-                restoreDefaultKeeperPathOfMountedTable(new_create_query, context->getGlobalContext());
+                restoreDefaultKeeperPath(new_create_query, context->getGlobalContext());
         }
 #endif
         adjustCreateQueryForBackup(new_create_query, context->getGlobalContext());
@@ -892,6 +906,13 @@ void BackupEntriesCollector::makeBackupEntriesForTableData(const QualifiedTableN
 
     if (!storage)
     {
+#if CLICKHOUSE_CLOUD
+        /// The data would be missing in the backup, and nobody would know.
+        if (all_hosts.size() <= 1 && SharedDatabaseCatalog::hasTablesOf(table_info.database))
+            throw Exception(ErrorCodes::CANNOT_BACKUP_TABLE,
+                "{} is not available on this server, and no other server takes part in the backup. Exclude it with EXCEPT TABLES, or see "
+                "why it is not available with a SELECT from it", tableNameWithTypeToString(table_name.database, table_name.table, true));
+#endif
         /// If storage == null that means this storage exists on other replicas but it has not been created on this replica yet.
         /// If this table is replicated in this case we call IBackupCoordination::addReplicatedDataPath() which will cause
         /// other replicas to fill the storage's data in the backup.

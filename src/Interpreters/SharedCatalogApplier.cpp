@@ -222,7 +222,9 @@ void SharedCatalogApplier::shutdown()
     for (const auto & [uuid, slot] : slots.getAll())
     {
         const auto * published = snapshot ? snapshot->tryGet(uuid) : nullptr;
-        if (slot.storage && (!published || published->storage != slot.storage))
+        const bool is_published
+            = published && published->storage == slot.storage && (!slot.database || published->database == slot.database);
+        if ((slot.storage || slot.database) && !is_published)
             not_published.push_back(uuid);
     }
     for (const auto & uuid : not_published)
@@ -438,9 +440,11 @@ ContextMutablePtr SharedCatalogApplier::makeReplayContext(const CatalogObjectPtr
 DatabasePtr SharedCatalogApplier::buildDatabase(const CatalogObject & object) const
 {
     const auto ast = parseCatalogDefinition(object.record, object.record.name);
+    /// As at the start of a server: MySQL and the others were checked by the query that has created them, and now it does not matter whether
+    /// they answer.
     return DatabaseFactory::instance().get(
         ast->as<const ASTCreateQuery &>(), /*metadata_path=*/ "", makeReplayContext(std::make_shared<const CatalogObject>(object)),
-        LoadingStrictnessLevel::SECONDARY_CREATE, /*internal=*/ true);
+        LoadingStrictnessLevel::ATTACH, /*internal=*/ true, /*is_metadata_replay=*/ true);
 }
 
 StoragePtr SharedCatalogApplier::buildTable(const CatalogObjectPtr & object, const String & database_name) const
@@ -504,7 +508,10 @@ void SharedCatalogApplier::buildObjects(const CatalogTargetState & target)
         String error;
         try
         {
-            database = buildDatabase(*slots.tryGet(uuid)->want);
+            const auto & object = slots.tryGet(uuid)->want;
+            database = buildDatabase(*object);
+            /// Nothing is loaded, but the PostgreSQL one begins its work here.
+            database->loadStoredObjects(makeReplayContext(object), LoadingStrictnessLevel::ATTACH);
         }
         catch (...)
         {
@@ -895,6 +902,18 @@ void SharedCatalogApplier::waitForVersion(
     }, query_context, hint);
     if (error)
         throw Exception(ErrorCodes::ASYNC_LOAD_FAILED, "{}. But object {} is not available on this server: {}", hint, *uuid, *error);
+}
+
+bool SharedCatalogApplier::tryWaitForVersion(Int32 version, UInt64 timeout_ms, const ContextPtr & query_context) const
+{
+    const Stopwatch watch;
+    bool is_applied = false;
+    waitForProgress([&]
+    {
+        is_applied = TSA_SUPPRESS_WARNING_FOR_READ(progress).version >= version;
+        return is_applied || watch.elapsedMilliseconds() >= timeout_ms;
+    }, query_context, /*hint=*/ {});
+    return is_applied;
 }
 
 bool SharedCatalogApplier::isReleasing(const std::vector<UUID> & uuids) const

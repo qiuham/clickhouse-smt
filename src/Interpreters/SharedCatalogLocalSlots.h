@@ -54,7 +54,7 @@ struct CatalogLocalSlot
     }
     bool isAligned() const { return state != State::Ready || !want || want->record.create_query == definition; }
 
-    /// Nobody has told the storage yet that the queries can see it (IStorage::onPublishedByCatalog).
+    /// Nobody has told the storage yet that the queries can see it (StorageMaterializedView::onPublishedByCatalog).
     bool is_new = false;
 
     /// Only if Failed.

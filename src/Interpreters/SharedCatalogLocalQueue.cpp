@@ -1,6 +1,7 @@
 #include <Interpreters/SharedCatalogLocalQueue.h>
 
 #include <Access/DefinerDependencies.h>
+#include <Databases/DatabaseShared.h>
 #include <IO/WriteHelpers.h>
 #include <Interpreters/DatabaseCatalog.h>
 #include <Storages/IStorage.h>
@@ -10,6 +11,7 @@
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
 #include <Common/setThreadName.h>
+#include <Common/typeid_cast.h>
 #include <base/isSharedPtrUnique.h>
 
 #include <algorithm>
@@ -83,6 +85,8 @@ void SharedCatalogLocalQueue::shutdown()
     {
         if (entry.object.storage && !entry.is_closed)
             close(entry.object.storage, entry.name_for_logs);
+        if (entry.object.database)
+            close(entry.object.database, entry.name_for_logs);
         CurrentMetrics::sub(CurrentMetrics::SharedDatabaseCatalogTablesInLocalDropDetachQueue);
         if (entry.has_error)
             CurrentMetrics::sub(CurrentMetrics::SharedCatalogDropDetachLocalTablesErrors);
@@ -95,7 +99,7 @@ void SharedCatalogLocalQueue::push(CatalogReleasedObject object)
     entry.name_for_logs = object.storage ? object.storage->getStorageID().getNameForLogs() : toString(object.uuid);
     entry.begin_ms = getNowMs();
     entry.warned_ms = entry.begin_ms;
-    /// A database has no threads and no data of its own.
+    /// A database is closed when nobody uses it any more, see release().
     entry.is_closed = !object.storage;
     entry.object = std::move(object);
 
@@ -113,6 +117,8 @@ void SharedCatalogLocalQueue::push(CatalogReleasedObject object)
         wakeup.notify_all();
     else if (entry.object.storage)
         close(entry.object.storage, entry.name_for_logs);
+    else if (entry.object.database)
+        close(entry.object.database, entry.name_for_logs);
 }
 
 bool SharedCatalogLocalQueue::contains(const UUID & uuid) const
@@ -131,6 +137,23 @@ bool SharedCatalogLocalQueue::close(const StoragePtr & storage, const String & n
     catch (...)
     {
         tryLogCurrentException(log, "Cannot shut down " + name_for_logs);
+        return false;
+    }
+}
+
+bool SharedCatalogLocalQueue::close(const DatabasePtr & database, const String & name_for_logs) const
+{
+    /// It has nothing of its own, and its tables are closed by themselves.
+    if (typeid_cast<const DatabaseShared *>(database.get()))
+        return true;
+    try
+    {
+        database->shutdown();
+        return true;
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, "Cannot shut down database " + name_for_logs);
         return false;
     }
 }
@@ -207,6 +230,8 @@ void SharedCatalogLocalQueue::release(Entry entry) const
     {
         tryLogCurrentException(log, "Cannot forget the dependencies of " + entry.name_for_logs);
     }
+    if (entry.object.database)
+        close(entry.object.database, entry.name_for_logs);
     entry.object.storage.reset();
     entry.object.database.reset();
     /// Before the message: whoever waits for it may want the UUID.

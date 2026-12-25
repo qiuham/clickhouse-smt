@@ -118,7 +118,7 @@ bool isExpandedKeeperPathTemplate(const String & path, const String & path_templ
     return re2::RE2::FullMatch(path, pattern);
 }
 
-void restoreDefaultKeeperPathOfMountedTable(const ASTPtr & create_query, const ContextPtr & global_context)
+void restoreDefaultKeeperPath(const ASTPtr & create_query, const ContextPtr & global_context)
 {
     auto & create = create_query->as<ASTCreateQuery &>();
     if (!create.storage || !create.storage->engine || !create.storage->engine->arguments)

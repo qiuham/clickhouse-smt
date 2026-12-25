@@ -451,7 +451,7 @@ TEST(SharedCatalogS5, LostSessionIsAKeeperError)
     ddl.replayed = state.tryGet(view_uuid);
     const auto refresh = ddl.makeRefresh(StorageID("a", "v", view_uuid), getContext().context);
     keeper.zookeeper->finalize("test");
-    EXPECT_THROW(refresh->join(""), Coordination::Exception);
+    EXPECT_THROW(refresh->join("", /*is_paused=*/ false), Coordination::Exception);
 }
 
 TEST(SharedCatalogS5, CoordinationOfAReplayedView)
