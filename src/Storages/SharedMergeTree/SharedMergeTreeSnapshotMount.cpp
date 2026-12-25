@@ -266,6 +266,7 @@ bool StorageSharedMergeTree::checkPublishedPartsAreHeld(const zkutil::ZooKeeperP
 
 void StorageSharedMergeTree::assertSnapshotMountIsReadable(const ContextPtr & query_context) const
 {
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::assertSnapshotMountIsReadable");
     auto check_not_broken = [&]
     {
         if (snapshot_mount_broken)

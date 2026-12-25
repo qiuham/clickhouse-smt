@@ -2456,6 +2456,7 @@ SinkToStoragePtr StorageSharedMergeTree::write(const ASTPtr & /*query*/, const S
 
 void StorageSharedMergeTree::checkTableCanBeDropped(ContextPtr query_context) const
 {
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::checkTableCanBeDropped");
     MergeTreeData::checkTableCanBeDropped(query_context);
 
     /// The early snapshot-lock gate (design 4.7, agy P0.3): refuse the DROP (and TRUNCATE, which also removes the parts the

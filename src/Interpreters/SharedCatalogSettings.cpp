@@ -137,7 +137,7 @@ std::map<String, String> SharedCatalogSettings::getPrintable() const
 
 String SharedCatalogSettings::getReplicaNameArgument(const String & explicit_replica_name) const
 {
-    return replace_replica_name_arguments ? "auto_{replica}" : explicit_replica_name;
+    return replace_replica_name_arguments ? explicit_replica_name + "auto_{replica}" : explicit_replica_name;
 }
 
 }

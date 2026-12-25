@@ -941,7 +941,7 @@ TEST(SharedCatalog, Settings)
         "<zookeeper_path>/x/y/</zookeeper_path><cluster_password>S3cret!</cluster_password><cluster_secret>S3cret!</cluster_secret>",
         "<_functional_tests_helper_shared_catalog_replace_args_macros>1</_functional_tests_helper_shared_catalog_replace_args_macros>");
     EXPECT_EQ(settings.zookeeper_path, "/x/y");
-    EXPECT_EQ(settings.getReplicaNameArgument("r"), "auto_{replica}");
+    EXPECT_EQ(settings.getReplicaNameArgument("r"), "rauto_{replica}");
     for (const auto & [name, value] : settings.getPrintable())
         EXPECT_EQ(value.find("S3cret!"), String::npos) << name;
 

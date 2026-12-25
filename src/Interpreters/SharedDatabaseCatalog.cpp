@@ -952,6 +952,7 @@ void SharedDatabaseCatalog::resolveUnknownCreations()
 
 void SharedDatabaseCatalog::recoverSession()
 {
+    auto component_guard = Coordination::setCurrentComponent("SharedDatabaseCatalog::recoverSession");
     LOG_WARNING(log, "This server is not registered in the Shared Catalog any more: its session with Keeper was lost. "
         "The tables of the catalog are readonly until it is registered again");
     CatalogSessionRecovery recovery;
@@ -1232,6 +1233,7 @@ void SharedDatabaseCatalog::waitForRemoval(const RecordIdentity & object, const 
 
 bool SharedDatabaseCatalog::tryRemoveOnCluster(const ASTPtr & query, const ContextPtr & context)
 {
+    auto component_guard = Coordination::setCurrentComponent("SharedDatabaseCatalog::tryRemoveOnCluster");
     auto * query_on_cluster = dynamic_cast<ASTQueryWithOnCluster *>(query.get());
     if (!initialized() || context->getClientInfo().is_shared_catalog_internal || !query_on_cluster || query_on_cluster->cluster.empty())
         return false;
