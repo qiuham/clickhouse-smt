@@ -2,6 +2,7 @@
 
 #include <Core/Types.h>
 #include <Core/UUID.h>
+#include <Interpreters/SharedCatalogReplicaGroupSettings.h>
 #include <Parsers/IAST_fwd.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeInstance.h>
 #include <Common/ZooKeeper/IKeeper.h>
@@ -83,6 +84,8 @@ struct CatalogRecord
     UInt64 drop_time = 0;
     UInt64 drop_delay_seconds = 0;
     CatalogDropReason drop_reason = CatalogDropReason::None;
+    /// Only of a SharedMergeTree table. `create_query` never has them. They belong to the UUID: a table that is made from this one has none.
+    ReplicaGroupSettings group_settings;
 
     /// The text: every field exactly once, in a fixed order, empty if it does not apply.
     String serialize() const;

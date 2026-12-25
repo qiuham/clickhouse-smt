@@ -46,10 +46,20 @@ void CatalogLocalSlots::erase(std::map<UUID, CatalogLocalSlot>::iterator it)
     slots.erase(it);
 }
 
+void CatalogLocalSlots::setWant(CatalogLocalSlot & slot, const CatalogObjectPtr & object) const
+{
+    slot.want = object;
+    slot.wanted_group_settings = serializeSettingsOfReplicaGroup(getSettingsOfReplicaGroup(object->record.group_settings, replica_group));
+}
+
 std::optional<CatalogReleasedObject> CatalogLocalSlots::wantExisting(
     CatalogLocalSlot & slot, const UUID & uuid, const CatalogObjectPtr & object, UInt64 now_ms)
 {
-    const auto previous = std::exchange(slot.want, object);
+    const auto previous = slot.want;
+    const String previous_group_settings = slot.wanted_group_settings;
+    setWant(slot, object);
+    const bool is_same_as_previous = previous && previous->record.create_query == object->record.create_query
+        && previous_group_settings == slot.wanted_group_settings;
     switch (slot.state)
     {
         case CatalogLocalSlot::State::Building:
@@ -57,13 +67,13 @@ std::optional<CatalogReleasedObject> CatalogLocalSlots::wantExisting(
             return std::nullopt;
         case CatalogLocalSlot::State::Ready:
         {
-            if (object->record.create_query == slot.definition)
+            if (slot.isAligned())
             {
                 /// Also if the definition was taken back because it could not be applied.
                 slot.resetAlignment();
                 return std::nullopt;
             }
-            if (previous && previous->record.create_query == object->record.create_query)
+            if (is_same_as_previous)
                 return std::nullopt;   /// Not aligned yet.
             /// With what the object is, not with what it should have become since.
             CatalogRecord current = previous ? previous->record : object->record;
@@ -75,7 +85,7 @@ std::optional<CatalogReleasedObject> CatalogLocalSlots::wantExisting(
         }
         case CatalogLocalSlot::State::Failed:
             /// Another definition may be a good one.
-            if (now_ms >= slot.retry_at_ms || !previous || previous->record.create_query != object->record.create_query)
+            if (now_ms >= slot.retry_at_ms || !is_same_as_previous)
                 slot.state = CatalogLocalSlot::State::Building;
             return std::nullopt;
     }
@@ -109,9 +119,10 @@ void CatalogLocalSlots::adopt(const UUID & uuid, const CatalogObjectPtr & object
             "Object {} of the Shared Catalog was created by a query, but it is on this server already", uuid);
     auto & slot = it->second;
     slot.reservation = std::move(reservation);
-    slot.want = object;
+    setWant(slot, object);
     setBuilt(uuid, nullptr, std::move(storage));
     slot.definition = std::move(definition);
+    slot.group_settings.clear();
 }
 
 void CatalogLocalSlots::setBuilt(const UUID & uuid, DatabasePtr database, StoragePtr storage)
@@ -127,6 +138,7 @@ void CatalogLocalSlots::setBuilt(const UUID & uuid, DatabasePtr database, Storag
     slot.error.clear();
     slot.failures = 0;
     slot.definition = slot.want ? slot.want->record.create_query : String();
+    slot.group_settings = slot.wanted_group_settings;
     slot.resetAlignment();
 }
 
@@ -143,6 +155,7 @@ void CatalogLocalSlots::setAligned(const UUID & uuid)
 {
     auto & slot = slots.at(uuid);
     slot.definition = slot.want->record.create_query;
+    slot.group_settings = slot.wanted_group_settings;
     slot.resetAlignment();
 }
 

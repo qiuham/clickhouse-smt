@@ -235,6 +235,10 @@ TEST(SharedCatalog, RecordRoundTrip)
     record.instance = RefreshCoordinationInstance{.zookeeper_path = "/clickhouse/refresh/v", .root_czxid = 78};
     EXPECT_EQ(CatalogRecord::parse("x", record.serialize()).getInstanceCzxid(), 78);
     EXPECT_EQ(CatalogRecord::parse("x", makeDatabase("d").serialize()).name, "d");
+
+    EXPECT_TRUE(data.ends_with("\ngroup_settings: \n"));
+    record.group_settings["g1"].emplace_back("table_readonly", Field(true));
+    EXPECT_TRUE(CatalogRecord::parse("x", record.serialize()).group_settings == record.group_settings);
 }
 
 TEST(SharedCatalog, MalformedRecord)
@@ -264,6 +268,8 @@ TEST(SharedCatalog, MalformedRecord)
     EXPECT_TRUE(is_rejected(replaced("create_time: 1000", "create_time: -1")));
     EXPECT_TRUE(is_rejected(replaced("create_time: 1000", "create_time: 99999999999999999999")));
     EXPECT_TRUE(is_rejected(replaced("instance: ", "instance: x")));
+    EXPECT_TRUE(is_rejected(replaced("group_settings: \n", "")));
+    EXPECT_TRUE(is_rejected(replaced("group_settings: ", "group_settings: x")));
 
     auto is_contradiction = [](auto change)
     {

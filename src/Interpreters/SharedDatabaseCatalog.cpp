@@ -94,6 +94,7 @@ namespace ServerSetting
 namespace ErrorCodes
 {
     extern const int ABORTED;
+    extern const int CANNOT_ASSIGN_ALTER;
     extern const int DATABASE_ALREADY_EXISTS;
     extern const int FAULT_INJECTED;
     extern const int INCORRECT_QUERY;
@@ -455,7 +456,7 @@ bool SharedDatabaseCatalog::shouldReplicateQueryOfManagedDatabase(const ContextP
 
     if (const auto * alter = query->as<ASTAlterQuery>())
     {
-        if (alter->alter_object == ASTAlterQuery::AlterObjectType::DATABASE)
+        if (alter->alter_object == ASTAlterQuery::AlterObjectType::DATABASE || alter->on_local_group)
             return true;
         if (alter->isAttachAlter() || alter->isFetchAlter() || alter->isDropPartitionAlter() || alter->isFreezeAlter()
             || alter->isUnlockSnapshot())
@@ -1286,6 +1287,8 @@ BlockIO SharedDatabaseCatalog::alterTable(const ASTPtr & query, const ContextPtr
 {
     static constexpr auto nothing_changed = "Nothing was changed by this query";
     const auto & alter = query->as<const ASTAlterQuery &>();
+    if (alter.on_local_group)
+        return alterTableReplicaGroupSettings(query, context, flags);
     const String database_name = getDatabaseNameOfQuery(context, query);
     const String table_name = alter.getTable();
     catchUp(context);
@@ -1362,6 +1365,68 @@ BlockIO SharedDatabaseCatalog::alterTable(const ASTPtr & query, const ContextPtr
     if (!version)
         return {};
     return finishQuery(*version, {table->identity.uuid}, context, flags);
+}
+
+BlockIO SharedDatabaseCatalog::alterTableReplicaGroupSettings(const ASTPtr & query, const ContextPtr & context, QueryFlags flags)
+{
+    static constexpr size_t max_attempts = 5;
+    const auto & alter = query->as<const ASTAlterQuery &>();
+    const auto settings_alter = parseReplicaGroupSettingsAlter(alter);
+    const String & group = connection->settings.replica_group;
+    checkReplicaGroupName(group);
+    const String database_name = getDatabaseNameOfQuery(context, query);
+    const String table_name = alter.getTable();
+
+    /// Known after the first attempt: the next ones are about the same table, whatever has the name then.
+    UUID uuid{};
+    for (size_t attempt = 1;; ++attempt)
+    {
+        catchUp(context);
+        auto plan = makePlan(query, context);
+        {
+            const auto published = lockPublished();
+            const auto & snapshot = *published.snapshot;
+            const auto database = snapshot.names->databases.find(database_name);
+            const SharedCatalogPublishedObject * table = nullptr;
+            if (uuid != UUIDHelpers::Nil)
+                table = snapshot.tryGet(uuid);
+            else if (database != snapshot.names->databases.end())
+                table = snapshot.tryGetTable(database->second, table_name);
+            if (!table)
+                throw Exception(ErrorCodes::UNKNOWN_TABLE, "Could not find table: {}", table_name);
+            /// The table itself is not needed: maybe it does not work just because of these settings.
+            const auto & object = *table->object;
+            uuid = object.identity.uuid;
+            auto new_record = alterReplicaGroupSettings(object.record, group, settings_alter, context);
+            if (!new_record)
+                return {};
+
+            CatalogPlan::Target target;
+            target.uuid = uuid;
+            target.before = object;
+            target.after = std::move(new_record);
+            plan.targets.push_back(std::move(target));
+            bindPlan(plan, published, getDatabase(published, object.record.parent_uuid, database_name));
+        }
+
+        Int32 version = 0;
+        try
+        {
+            version = connection->store->commit(std::move(plan)).version;
+        }
+        catch (const Exception & e)
+        {
+            if (e.code() != ErrorCodes::ABORTED)
+                throw;
+            if (attempt == max_attempts)
+                throw Exception(ErrorCodes::CANNOT_ASSIGN_ALTER,
+                    "The settings of table {} for the replica group were not changed after {} attempts. You can retry this error. The last one: {}",
+                    table_name, attempt, e.message());
+            LOG_DEBUG(log, "ALTER ... ON LOCAL GROUP of table {} is tried again: {}", uuid, e.message());
+            continue;
+        }
+        return finishQuery(version, {uuid}, context, flags);
+    }
 }
 
 BlockIO SharedDatabaseCatalog::alterDatabaseComment(const ASTPtr & query, const ContextPtr & context, QueryFlags flags)

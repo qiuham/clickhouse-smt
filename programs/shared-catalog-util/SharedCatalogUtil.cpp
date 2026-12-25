@@ -137,6 +137,7 @@ void printObject(const CatalogObject & object)
         "drop_time=" + std::to_string(record.drop_time),
         "drop_delay_seconds=" + std::to_string(record.drop_delay_seconds),
         "drop_reason=" + String(toText(record.drop_reason)),
+        "group_settings=" + hideSecretsInText(serializeReplicaGroupSettings(record.group_settings)),
         "definition=" + hideSecretsInDefinition(record.create_query)});
 }
 

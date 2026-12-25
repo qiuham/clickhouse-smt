@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <utility>
 
 
 namespace DB
@@ -36,12 +37,16 @@ struct CatalogLocalSlot
     State state = State::Building;
     /// What the catalog wants now; nullptr: nothing.
     CatalogObjectPtr want;
+    /// The text of the settings that `want` has for the replica group of this server.
+    String wanted_group_settings;
 
     /// The object, only if Ready: one of the two.
     DatabasePtr database;
     StoragePtr storage;
     /// What the object agrees with. If the catalog wants another definition, the object works with the old one until it is aligned.
     String definition;
+    /// As `wanted_group_settings`. What the record has for the other groups does not matter here.
+    String group_settings;
     String alignment_error;
     size_t alignment_failures = 0;
     UInt64 align_at_ms = 0;
@@ -52,7 +57,10 @@ struct CatalogLocalSlot
         alignment_failures = 0;
         align_at_ms = 0;
     }
-    bool isAligned() const { return state != State::Ready || !want || want->record.create_query == definition; }
+    bool isAligned() const
+    {
+        return state != State::Ready || !want || (want->record.create_query == definition && wanted_group_settings == group_settings);
+    }
 
     /// Nobody has told the storage yet that the queries can see it (StorageMaterializedView::onPublishedByCatalog).
     bool is_new = false;
@@ -82,6 +90,9 @@ public:
     static constexpr UInt64 MIN_RETRY_DELAY_MS = 100;
     static constexpr UInt64 MAX_RETRY_DELAY_MS = 60 * 1000;
 
+    /// `replica_group_`: of this server, empty if it is in none.
+    explicit CatalogLocalSlots(String replica_group_ = {}) : replica_group(std::move(replica_group_)) {}
+
     const std::map<UUID, CatalogLocalSlot> & getAll() const { return slots; }
     const CatalogLocalSlot * tryGet(const UUID & uuid) const;
 
@@ -106,7 +117,8 @@ public:
     /// The catalog does not want the object any more. Returns it if there is one.
     std::optional<CatalogReleasedObject> unwant(const UUID & uuid);
 
-    /// For an object that was created by a query of this server. It may have been altered since: `definition` is the one it was created with.
+    /// For an object that was created by a query of this server. It may have been altered since: `definition` is the one it was created with,
+    /// and it was created without settings of replica groups.
     void adopt(const UUID & uuid, const CatalogObjectPtr & object, UUIDReservation reservation, StoragePtr storage, String definition);
 
     /// The object agrees with the definition that the catalog wants now.
@@ -136,11 +148,13 @@ public:
     }
 
 private:
+    void setWant(CatalogLocalSlot & slot, const CatalogObjectPtr & object) const;
     std::optional<CatalogReleasedObject> wantExisting(
         CatalogLocalSlot & slot, const UUID & uuid, const CatalogObjectPtr & object, UInt64 now_ms);
     static CatalogReleasedObject release(CatalogLocalSlot & slot, const UUID & uuid);
     void erase(std::map<UUID, CatalogLocalSlot>::iterator it);
 
+    const String replica_group;
     /// Ordered, so that everything is done in the same order every time.
     std::map<UUID, CatalogLocalSlot> slots;
     /// Of the slots that are gone.

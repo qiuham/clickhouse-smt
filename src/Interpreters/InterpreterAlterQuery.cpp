@@ -631,7 +631,7 @@ BlockIO InterpreterAlterQuery::executeToTable(const ASTAlterQuery & alter)
     DatabasePtr database = DatabaseCatalog::instance().getDatabase(table_id.database_name);
     checkAddedIndexPermissions(alter, table, getContext());
 
-    if (database->shouldReplicateQuery(getContext(), query_ptr))
+    if (!alter.on_local_group && database->shouldReplicateQuery(getContext(), query_ptr))
     {
         auto guard = DatabaseCatalog::instance().getDDLGuard(table_id.database_name, table_id.table_name, database.get());
         guard->releaseTableLock();
@@ -644,6 +644,8 @@ BlockIO InterpreterAlterQuery::executeToTable(const ASTAlterQuery & alter)
         return SharedDatabaseCatalog::instance().tryExecuteDDLQuery(query_ptr, getContext());
     }
 #endif
+    if (alter.on_local_group)
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "ALTER ... ON LOCAL GROUP is supported only for the tables of a Shared database");
 
     if (!table)
         throw Exception(ErrorCodes::UNKNOWN_TABLE, "Could not find table: {}", table_id.table_name);

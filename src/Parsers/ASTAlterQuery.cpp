@@ -1338,6 +1338,8 @@ void ASTAlterQuery::writeJSON(WriteBuffer & out) const
     w.writeString("alter_object", std::string_view(obj_type));
 
     w.writeChild("command_list", command_list);
+    if (on_local_group)
+        w.writeBool("on_local_group", true);
     writeOutputOptionsJSON(w);
 }
 
@@ -1406,6 +1408,9 @@ void ASTAlterQuery::readJSON(const Poco::JSON::Object & json)
         if (table)
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "`AlterQuery` with alter_object 'DATABASE' must not specify a target table during AST JSON deserialization");
     }
+    on_local_group = r.getBool("on_local_group");
+    if (on_local_group && (alter_object != AlterObjectType::TABLE || !cluster.empty()))
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "`AlterQuery` with 'on_local_group' must be ALTER TABLE without 'cluster' during AST JSON deserialization");
 
     readOutputOptionsJSON(r);
 }
@@ -1458,6 +1463,9 @@ void ASTAlterQuery::formatQueryImpl(WriteBuffer & ostr, const FormatSettings & s
         frame_nested.expression_list_always_start_on_new_line = true;
         command_list->as<ASTExpressionList &>().formatImplMultiline(ostr, settings, state, frame_nested);
     }
+
+    if (on_local_group)
+        ostr << " ON LOCAL GROUP";
 }
 
 void ASTAlterQuery::forEachPointerToChild(std::function<void(IAST **, boost::intrusive_ptr<IAST> *)> f)

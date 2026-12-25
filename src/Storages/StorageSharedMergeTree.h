@@ -3,6 +3,7 @@
 #include <Backups/SnapshotCommon.h>
 #include <Common/AggregatedMetrics.h>
 #include <Common/ActionBlocker.h>
+#include <Interpreters/SharedCatalogReplicaGroupSettings.h>
 #include <Storages/MergeTree/AsyncBlockIDsCache.h>
 #include <Storages/MergeTree/EphemeralLockInZooKeeper.h>
 #include <Storages/MergeTree/MergeTreeData.h>
@@ -191,7 +192,9 @@ public:
         /// The CREATE was executed by another replica of the Replicated database before.
         bool is_ddl_replay = false,
         /// Only for a table of a Shared database.
-        SharedCatalogTablePtr catalog_table_ = nullptr);
+        SharedCatalogTablePtr catalog_table_ = nullptr,
+        /// The same: `settings_` have them already, as opposed to `metadata_`.
+        SettingsChanges local_group_settings_overrides_ = {});
 
     ~StorageSharedMergeTree() override;
 
@@ -322,9 +325,17 @@ public:
     /// the session of the table itself is, the table is partially shut down when this returns, and stays so until the name is restored.
     void onReplicaNameLost();
     void onReplicaNameRestored();
-    /// The definition in the Shared Catalog was changed: takes the settings and the comment from it, and what depends on the settings. The
-    /// structure follows Keeper by itself (applyStructure). Returns false if the lock of ALTER is taken for longer than the timeout.
-    bool tryApplyCatalogDefinition(const ASTCreateQuery & definition, const Poco::Timespan & lock_timeout);
+    /// The definition in the Shared Catalog was changed, or the settings that the replica group of this server has instead of the ones in it:
+    /// takes the settings and the comment from there, and what depends on the settings. The structure follows Keeper by itself (applyStructure).
+    /// Returns false if the lock of ALTER is taken for longer than the timeout.
+    bool tryApplyCatalogDefinition(
+        const ASTCreateQuery & definition, const SettingsChanges & group_settings, const Poco::Timespan & lock_timeout);
+    SettingsChanges getLocalGroupSettings() const override;
+    /// All settings of a table in the Shared Catalog that has these ones, on a server with the configuration of this one.
+    static std::unique_ptr<MergeTreeSettings> makeCatalogTableSettings(const SettingsChanges & changes, const ContextPtr & query_context);
+    /// Throws if a table with these settings in its definition could not work in one of the replica groups.
+    static void checkCatalogTableSettings(
+        const SettingsChanges & definition_settings, const ReplicaGroupSettings & groups, const ContextPtr & query_context);
 
     ActionLock getActionLock(StorageActionBlockType action_type) override;
     void onActionLockRemove(StorageActionBlockType action_type) override;
@@ -961,6 +972,10 @@ private:
     const TableZnodeInfo zookeeper_info;
     /// nullptr: not in a Shared database.
     const SharedCatalogTablePtr catalog_table;
+    /// What the replica group of this server has in the record of the catalog. They are in the settings of the table, but not in its metadata:
+    /// everything that is made from the metadata is common for all groups. Changed under the lock of ALTER.
+    mutable std::mutex local_group_settings_mutex;
+    SettingsChanges local_group_settings_overrides TSA_GUARDED_BY(local_group_settings_mutex);
     /// Between onReplicaNameLost and onReplicaNameRestored.
     std::atomic<bool> is_replica_name_lost {false};
 

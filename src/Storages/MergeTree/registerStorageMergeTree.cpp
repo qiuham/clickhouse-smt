@@ -1276,6 +1276,11 @@ static StoragePtr create(const StorageFactory::Arguments & args)
                 *storage_settings, /*old_settings=*/ nullptr,
                 args.storage_def->settings ? args.storage_def->settings->changes : SettingsChanges{}, args.getLocalContext());
 
+        /// Only now: the metadata is made without them, it is the same in all replica groups.
+        const auto shared_catalog_ddl = args.getLocalContext()->getSharedCatalogDDL();
+        auto local_group_settings = shared_catalog_ddl ? shared_catalog_ddl->getReplicaGroupSettings(args.table_id.uuid) : SettingsChanges{};
+        storage_settings->applyChanges(local_group_settings, args.getLocalContext(), /*is_loading_from_existing_metadata=*/ true);
+
         return std::make_shared<StorageSharedMergeTree>(
             zookeeper_info,
             args.mode,
@@ -1289,7 +1294,8 @@ static StoragePtr create(const StorageFactory::Arguments & args)
             /// Only a table that is created now (RESTORE creates it with SECONDARY_CREATE): an attached one finds its source in Keeper.
             args.mode < LoadingStrictnessLevel::ATTACH ? args.getLocalContext()->getSnapshotMountProvenanceToPersist() : nullptr,
             /*is_ddl_replay=*/ txn && !txn->isInitialQuery(),
-            args.getLocalContext()->getSharedCatalogDDL() ? args.getLocalContext()->getSharedCatalogDDL()->makeTable(args.table_id) : nullptr);
+            shared_catalog_ddl ? shared_catalog_ddl->makeTable(args.table_id) : nullptr,
+            std::move(local_group_settings));
     }
 #endif
 

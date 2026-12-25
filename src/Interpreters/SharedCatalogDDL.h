@@ -170,6 +170,8 @@ struct SharedCatalogDDL
     SharedCatalogTablePtr makeTable(const StorageID & table_id) const;
     /// Not initial only: where the table is. Throws LOGICAL_ERROR as well.
     const SharedMergeTreeInstance & getInstanceOfReplayedTable(const StorageID & table_id) const;
+    /// What the SharedMergeTree table uses on this server instead of the settings in its definition. Throws LOGICAL_ERROR as well.
+    SettingsChanges getReplicaGroupSettings(const UUID & table_uuid) const;
 
     /// The same for the coordination of a refreshable materialized view.
     SharedCatalogRefreshPtr makeRefresh(const StorageID & view_id, const ContextPtr & context) const;

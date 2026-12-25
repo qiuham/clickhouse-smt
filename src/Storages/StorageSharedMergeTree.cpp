@@ -398,7 +398,8 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     std::unique_ptr<MergeTreeSettings> settings_,
     const SnapshotMountProvenancePtr & snapshot_mount_provenance,
     bool is_ddl_replay,
-    SharedCatalogTablePtr catalog_table_)
+    SharedCatalogTablePtr catalog_table_,
+    SettingsChanges local_group_settings_overrides_)
     : MergeTreeData(
         table_id_,
         metadata_,
@@ -427,6 +428,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     , cache_warmer(*this)
     , zookeeper_info(zookeeper_info_)
     , catalog_table(std::move(catalog_table_))
+    , local_group_settings_overrides(std::move(local_group_settings_overrides_))
     , restarting_thread(*this)
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::StorageSharedMergeTree");
@@ -3908,6 +3910,23 @@ void StorageSharedMergeTree::completeSettings(MergeTreeSettings & settings, bool
     /// is not in the list of changes (RESET SETTING) does not go through checkNewStoragePolicy() in changeSettings.
     if (check_storage_policy)
         checkNewStoragePolicy(getStoragePolicyOfSettings(settings, getContext()));
+}
+
+std::unique_ptr<MergeTreeSettings> StorageSharedMergeTree::makeCatalogTableSettings(const SettingsChanges & changes, const ContextPtr & query_context)
+{
+    /// getDefaultSettings, applyChanges and completeSettings, as in changeSettings, but also for a table that is not on this server.
+    auto settings = std::make_unique<MergeTreeSettings>(query_context->getReplicatedMergeTreeSettings());
+    settings->applyChanges(changes, query_context, /*is_loading_from_existing_metadata=*/ true);
+    setSharedMergeTreeDisk(*settings, query_context);
+    return settings;
+}
+
+void StorageSharedMergeTree::checkCatalogTableSettings(
+    const SettingsChanges & definition_settings, const ReplicaGroupSettings & groups, const ContextPtr & query_context)
+{
+    if (!groups.empty())
+        checkSettingsInReplicaGroups(*makeCatalogTableSettings(definition_settings, query_context), groups,
+            query_context->getMergeMutateExecutor()->getMaxTasksCount(), query_context->wasBackgroundPoolAutoLowered());
 }
 
 std::pair<size_t, size_t> StorageSharedMergeTree::getMaxPartsCountAndSizeForPartition() const

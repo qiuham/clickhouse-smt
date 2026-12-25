@@ -21,6 +21,7 @@ namespace DB
 
 namespace ErrorCodes
 {
+extern const int BAD_ARGUMENTS;
 extern const int SYNTAX_ERROR;
 }
 
@@ -1209,7 +1210,8 @@ bool ParserAlterQuery::parseImpl(Pos & pos, ASTPtr & node, Expected & expected)
 
     ASTAlterQuery::AlterObjectType alter_object_type = {};
 
-    if (s_alter_table.ignore(pos, expected) || s_alter_temporary_table.ignore(pos, expected))
+    const bool is_alter_table = s_alter_table.ignore(pos, expected);
+    if (is_alter_table || s_alter_temporary_table.ignore(pos, expected))
     {
         alter_object_type = ASTAlterQuery::AlterObjectType::TABLE;
     }
@@ -1251,6 +1253,14 @@ bool ParserAlterQuery::parseImpl(Pos & pos, ASTPtr & node, Expected & expected)
     ASTPtr command_list;
     if (!p_command_list.parse(pos, command_list, expected))
         return false;
+
+    if (is_alter_table && ParserKeyword(Keyword::ON_LOCAL_GROUP).ignore(pos, expected))
+    {
+        /// Here, because ON CLUSTER may be removed from the query before it is executed.
+        if (!query->cluster.empty())
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "ON LOCAL GROUP is about the replica group of this server, it cannot be used with ON CLUSTER");
+        query->on_local_group = true;
+    }
 
     query->set(query->command_list, command_list);
     query->alter_object = alter_object_type;

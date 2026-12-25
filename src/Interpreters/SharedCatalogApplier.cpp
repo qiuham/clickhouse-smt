@@ -177,6 +177,7 @@ SharedCatalogApplier::SharedCatalogApplier(
     , fetcher(fetcher_)
     , creations(creations_)
     , log(getLogger("SharedCatalogApplier"))
+    , slots(connection->settings.replica_group)
     , build_pool(CurrentMetrics::SharedCatalogStateApplicationThreads, CurrentMetrics::SharedCatalogStateApplicationThreadsActive,
         CurrentMetrics::SharedCatalogStateApplicationThreadsScheduled, connection->settings.state_application_threads)
     , local_queue(connection->settings.drop_local_threads, [this](const UUID & uuid, UInt64 object_generation)

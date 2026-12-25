@@ -17,6 +17,7 @@
 #include <Parsers/ASTSetQuery.h>
 #include <Storages/AlterCommands.h>
 #include <Storages/IStorage.h>
+#include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/StorageInMemoryMetadata.h>
 #include <Storages/StorageMaterializedView.h>
 #include <Storages/StorageSharedMergeTree.h>
@@ -147,6 +148,11 @@ void takeMetadataOfNewObject(const StoragePtr & table, const ASTCreateQuery & cr
 
 void checkCatalogAlterIsSupported(const ASTAlterQuery & alter)
 {
+    if (alter.on_local_group)
+    {
+        (void)parseReplicaGroupSettingsAlter(alter);
+        return;
+    }
     const bool is_database = alter.alter_object == ASTAlterQuery::AlterObjectType::DATABASE;
     for (const auto & child : alter.command_list->children)
     {
@@ -186,7 +192,8 @@ bool alignCatalogTable(
     const auto new_ast = parseCatalogDefinition(record, database_name);
     const auto & new_create = new_ast->as<const ASTCreateQuery &>();
     if (auto * shared_merge_tree = typeid_cast<StorageSharedMergeTree *>(table.get()))
-        return shared_merge_tree->tryApplyCatalogDefinition(new_create, lock_timeout);
+        return shared_merge_tree->tryApplyCatalogDefinition(
+            new_create, replay_context->getSharedCatalogDDL()->getReplicaGroupSettings(table->getStorageID().uuid), lock_timeout);
 
     auto alter_lock = table->tryLockForAlter(lock_timeout);
     if (!alter_lock)
@@ -206,6 +213,36 @@ bool alignCatalogTable(
         table->alter(commands, replay_context, *alter_lock);
     }
     return true;
+}
+
+std::optional<CatalogRecord> alterReplicaGroupSettings(
+    const CatalogRecord & record, const String & group, const ReplicaGroupSettingsAlter & alter, const ContextPtr & context)
+{
+    if (!isSharedMergeTreeEngine(record.engine))
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+            "ALTER ... ON LOCAL GROUP is supported only for SharedMergeTree tables, but `{}` has engine {}", record.name, record.engine);
+
+    const auto old_settings = getSettingsOfReplicaGroup(record.group_settings, group);
+    const auto new_settings = applyReplicaGroupSettingsAlter(old_settings, alter);
+    if (serializeSettingsOfReplicaGroup(old_settings) == serializeSettingsOfReplicaGroup(new_settings))
+        return std::nullopt;
+
+    const auto definition = parseDefinition(record, record.create_query);
+    const auto definition_settings = getSettings(definition->as<const ASTCreateQuery &>());
+    /// As every ALTER of settings (MergeTreeData::checkAlterIsPossible).
+    const auto old_table_settings
+        = StorageSharedMergeTree::makeCatalogTableSettings(overrideByReplicaGroupSettings(definition_settings, old_settings), context);
+    const auto new_table_settings
+        = StorageSharedMergeTree::makeCatalogTableSettings(overrideByReplicaGroupSettings(definition_settings, new_settings), context);
+    context->checkMergeTreeSettingsConstraints(*old_table_settings, new_table_settings->changesFrom(*old_table_settings));
+    StorageSharedMergeTree::checkCatalogTableSettings(definition_settings, ReplicaGroupSettings{{group, new_settings}}, context);
+
+    CatalogRecord result = record;
+    if (new_settings.empty())
+        result.group_settings.erase(group);
+    else
+        result.group_settings[group] = new_settings;
+    return result;
 }
 
 String getCatalogComment(const CatalogRecord & record)
@@ -235,6 +272,11 @@ CatalogRecord CatalogTableAlter::makeNewRecord(const StorageInMemoryMetadata & n
     /// The servers would have to drop the table and make it again, and could lose its data.
     if (!canUpdateCatalogObjectInPlace(table.record, record))
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "This ALTER of a table with engine {} is not supported in a Shared database", record.engine);
+    /// Of all groups, also of the ones that this server is not in: their servers could not follow the definition. Nobody can change the settings
+    /// of a group meanwhile: they are in the same record.
+    StorageSharedMergeTree::checkCatalogTableSettings(
+        new_metadata.settings_changes ? new_metadata.settings_changes->as<const ASTSetQuery &>().changes : SettingsChanges{},
+        record.group_settings, context);
     return record;
 }
 

@@ -247,6 +247,8 @@ private:
 
     /// The definition of a table is changed by the engine itself, by the usual interpreter; then all servers follow (SharedCatalogAlter.h).
     BlockIO alterTable(const ASTPtr & query, const ContextPtr & context, QueryFlags flags);
+    /// ALTER ... ON LOCAL GROUP: changes only the settings that the group of this server has in the record of the table.
+    BlockIO alterTableReplicaGroupSettings(const ASTPtr & query, const ContextPtr & context, QueryFlags flags);
     BlockIO alterDatabaseComment(const ASTPtr & query, const ContextPtr & context, QueryFlags flags);
 
     BlockIO rename(const ASTPtr & query, const ContextPtr & context, QueryFlags flags);

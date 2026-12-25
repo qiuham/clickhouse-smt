@@ -1,0 +1,258 @@
+#include <Interpreters/SharedCatalogReplicaGroupSettings.h>
+
+#include <Backups/SnapshotCommon.h>
+#include <Core/Defines.h>
+#include <Parsers/ASTAlterQuery.h>
+#include <Parsers/ASTExpressionList.h>
+#include <Parsers/ASTIdentifier.h>
+#include <Parsers/ASTSetQuery.h>
+#include <Parsers/ParserSetQuery.h>
+#include <Parsers/parseQuery.h>
+#include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Common/Exception.h>
+#include <Common/StringUtils.h>
+#include <Common/quoteString.h>
+
+#include <algorithm>
+#include <array>
+#include <functional>
+#include <utility>
+
+#include <fmt/ranges.h>
+
+
+namespace DB
+{
+
+namespace ErrorCodes
+{
+    extern const int BAD_ARGUMENTS;
+}
+
+namespace
+{
+
+/// Only what changes how a server works, and nothing of the table itself: neither its structure, its parts, its disk and its nodes in Keeper,
+/// nor what the replicas have to agree about. In particular never a setting that the metadata of the table is made with (the columns, the
+/// statistics, the indices, the keys): the metadata is the same in all groups.
+constexpr std::array<std::string_view, 8> ALLOWED_SETTINGS{
+    "max_delay_to_insert",
+    "max_merge_selecting_sleep_ms",
+    "max_parts_in_total",
+    "merge_selecting_sleep_ms",
+    "old_parts_lifetime",
+    "parts_to_delay_insert",
+    "parts_to_throw_insert",
+    "table_readonly"};
+
+bool isAllowedSetting(std::string_view name)
+{
+    return std::ranges::find(ALLOWED_SETTINGS, name) != ALLOWED_SETTINGS.end();
+}
+
+/// As the name of a replica. Besides, it is a key in the record, before `=`.
+bool isReplicaGroupNameValid(std::string_view name)
+{
+    return !name.empty() && name != "." && name != ".."
+        && std::ranges::none_of(name, [](char c) { return isControlASCII(c) || c == '/' || c == ':' || c == '='; });
+}
+
+/// The name without aliases.
+String resolveAllowedSetting(const String & name)
+{
+    String resolved(MergeTreeSettings::resolveName(name));
+    if (!isAllowedSetting(resolved))
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "The setting {} cannot be overridden for a replica group. The settings that can: {}",
+            backQuoteIfNeed(name), fmt::join(ALLOWED_SETTINGS, ", "));
+    return resolved;
+}
+
+void checkIsNew(bool is_new, const String & name)
+{
+    if (!is_new)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "The setting {} is given twice in one ALTER ... ON LOCAL GROUP", backQuoteIfNeed(name));
+}
+
+}
+
+void checkReplicaGroupName(const String & group)
+{
+    if (group.empty())
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "ON LOCAL GROUP needs a server that is in a replica group: set `replica_group` in `shared_database_catalog` in its configuration");
+    if (!isReplicaGroupNameValid(group))
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "The replica group '{}' cannot have settings: its name must have neither control characters nor any of '/', ':', '='", group);
+}
+
+ReplicaGroupSettingsAlter parseReplicaGroupSettingsAlter(const ASTAlterQuery & alter)
+{
+    const auto & commands = alter.command_list->children;
+    const auto * command = commands.size() == 1 ? commands.front()->as<const ASTAlterCommand>() : nullptr;
+    if (!command || (command->type != ASTAlterCommand::MODIFY_SETTING && command->type != ASTAlterCommand::RESET_SETTING))
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "ALTER ... ON LOCAL GROUP must have exactly one command: MODIFY SETTING or RESET SETTING");
+
+    ReplicaGroupSettingsAlter result;
+    if (command->type == ASTAlterCommand::RESET_SETTING)
+    {
+        for (const auto & setting : command->settings_resets->children)
+        {
+            const String & name = setting->as<const ASTIdentifier &>().name();
+            checkIsNew(result.resets.insert(resolveAllowedSetting(name)).second, name);
+        }
+        return result;
+    }
+
+    const auto & query = command->settings_changes->as<const ASTSetQuery &>();
+    if (query.changes.empty() || !query.default_settings.empty() || !query.query_parameters.empty())
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "MODIFY SETTING ... ON LOCAL GROUP takes only values of settings. Use RESET SETTING ... ON LOCAL GROUP to remove them");
+
+    std::map<String, Field> values;
+    for (const auto & change : query.changes)
+    {
+        const String name = resolveAllowedSetting(change.name);
+        /// Checks the value and gives it the type of the setting.
+        MergeTreeSettings settings;
+        settings.applyChangesLeavingDiskUnresolved(SettingsChanges{change});
+        checkIsNew(values.emplace(name, settings.get(name)).second, change.name);
+    }
+    for (const auto & [name, value] : values)
+        result.changes.emplace_back(name, value);
+    return result;
+}
+
+SettingsChanges applyReplicaGroupSettingsAlter(const SettingsChanges & group_settings, const ReplicaGroupSettingsAlter & alter)
+{
+    SettingsChanges result = group_settings;
+    for (const auto & change : alter.changes)
+        result.setSetting(change.name, change.value);
+    for (const auto & name : alter.resets)
+        result.removeSetting(name);
+    std::ranges::sort(result, {}, &SettingChange::name);
+    return result;
+}
+
+SettingsChanges getSettingsOfReplicaGroup(const ReplicaGroupSettings & groups, const String & group)
+{
+    const auto it = groups.find(group);
+    return it == groups.end() ? SettingsChanges{} : it->second;
+}
+
+SettingsChanges overrideByReplicaGroupSettings(const SettingsChanges & definition_settings, const SettingsChanges & group_settings)
+{
+    SettingsChanges result;
+    /// The definition may have an alias.
+    for (const auto & change : definition_settings)
+        if (!group_settings.tryGet(MergeTreeSettings::resolveName(change.name)))
+            result.push_back(change);
+    result.insert(result.end(), group_settings.begin(), group_settings.end());
+    return result;
+}
+
+void checkSettingsInReplicaGroups(
+    const MergeTreeSettings & table_settings, const ReplicaGroupSettings & groups, size_t background_pool_tasks, bool background_pool_auto_lowered)
+{
+    for (const auto & [group, group_settings] : groups)
+    {
+        MergeTreeSettings settings = table_settings;
+        settings.applyChangesLeavingDiskUnresolved(group_settings);
+        try
+        {
+            settings.sanityCheck(background_pool_tasks, background_pool_auto_lowered);
+        }
+        catch (Exception & e)
+        {
+            e.addMessage("With the settings that the replica group '{}' has for the table: {}", group, serializeSettingsOfReplicaGroup(group_settings));
+            throw;
+        }
+    }
+}
+
+String serializeSettingsOfReplicaGroup(const SettingsChanges & group_settings)
+{
+    if (group_settings.empty())
+        return {};
+    const auto query = make_intrusive<ASTSetQuery>();
+    query->is_standalone = false;
+    query->changes = group_settings;
+    return query->formatWithSecretsOneLine();
+}
+
+String serializeReplicaGroupSettings(const ReplicaGroupSettings & groups)
+{
+    String text;
+    for (const auto & [group, group_settings] : groups)
+    {
+        if (!text.empty())
+            text += '\n';
+        appendEscapedRecordValue(text, group);
+        text += '=';
+        appendEscapedRecordValue(text, serializeSettingsOfReplicaGroup(group_settings));
+    }
+    return text;
+}
+
+std::optional<ReplicaGroupSettings> tryParseReplicaGroupSettings(std::string_view text)
+{
+    ReplicaGroupSettings groups;
+    for (std::string_view rest = text; !rest.empty();)
+    {
+        const std::string_view line = rest.substr(0, rest.find('\n'));
+        rest.remove_prefix(std::min(rest.size(), line.size() + 1));
+
+        const size_t separator = line.find('=');
+        if (separator == std::string_view::npos)
+            return std::nullopt;
+        const auto group = tryUnescapeRecordValue(line.substr(0, separator));
+        const auto settings = tryUnescapeRecordValue(line.substr(separator + 1));
+        if (!group || !settings)
+            return std::nullopt;
+        try
+        {
+            ParserSetQuery parser(/*parse_only_internals_=*/ true, /*shorthand_syntax_=*/ false);
+            const auto query = parseQuery(
+                parser, *settings, /*max_query_size=*/ 0, DBMS_DEFAULT_MAX_PARSER_DEPTH, DBMS_DEFAULT_MAX_PARSER_BACKTRACKS);
+            groups[*group] = query->as<const ASTSetQuery &>().changes;
+        }
+        catch (...) // Ok: the message of a syntax error quotes the data.
+        {
+            return std::nullopt;
+        }
+    }
+    /// Also if a group is repeated, or anything is out of order.
+    if (serializeReplicaGroupSettings(groups) != text)
+        return std::nullopt;
+    return groups;
+}
+
+std::optional<String> findReplicaGroupSettingsProblem(const ReplicaGroupSettings & groups)
+{
+    for (const auto & [group, group_settings] : groups)
+    {
+        if (!isReplicaGroupNameValid(group))
+            return "`group_settings` has a wrong name of a replica group";
+        if (group_settings.empty())
+            return "`group_settings` has a replica group without settings";
+        if (std::ranges::adjacent_find(group_settings, std::ranges::greater_equal{}, &SettingChange::name) != group_settings.end())
+            return "the settings of a replica group in `group_settings` are repeated or not sorted";
+        for (const auto & change : group_settings)
+        {
+            if (change.shorthand || !isAllowedSetting(change.name))
+                return "`group_settings` has a setting that a replica group cannot have";
+            try
+            {
+                MergeTreeSettings::checkCanSet(change.name, change.value);
+            }
+            catch (...) // Ok: the message has the data.
+            {
+                return "`group_settings` has a wrong value of a setting";
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+}

@@ -6195,6 +6195,7 @@ void MergeTreeData::checkAlterIsPossible(const AlterCommands & commands, Context
         copy->applyChanges(new_changes, local_context, /*is_loading_from_existing_metadata=*/true);
 #if CLICKHOUSE_CLOUD
         completeSettings(*copy, /*check_storage_policy=*/ false);
+        copy->applyChanges(getLocalGroupSettings(), local_context, /*is_loading_from_existing_metadata=*/ true);
 #endif
         alter_effective_settings = std::move(copy);
     }
@@ -6610,7 +6611,8 @@ MergeTreeDataPartBuilder MergeTreeData::getDataPartBuilder(
 void MergeTreeData::changeSettings(
     const ASTPtr & new_settings,
     AlterLockHolder & /* table_lock_holder */,
-    bool run_sanity_checks)
+    bool run_sanity_checks,
+    const ASTPtr & metadata_settings)
 {
     if (new_settings)
     {
@@ -6692,7 +6694,7 @@ void MergeTreeData::changeSettings(
 
         auto storage_metadata_snapshot = getInMemoryMetadataPtr(getContext(), false);
         StorageInMemoryMetadata new_metadata = *storage_metadata_snapshot;
-        new_metadata.setSettingsChanges(new_settings);
+        new_metadata.setSettingsChanges(metadata_settings ? metadata_settings : new_settings);
 
         if (has_escape_index_filenames_changed)
         {

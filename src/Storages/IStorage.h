@@ -17,6 +17,7 @@
 #include <Storages/StorageSnapshot.h>
 #include <Common/ActionLock.h>
 #include <Common/RWLock.h>
+#include <Common/SettingsChanges.h>
 #include <Common/TypePromotion.h>
 #include <DataTypes/Serializations/SerializationInfo.h>
 
@@ -747,6 +748,9 @@ public:
     /// Returns true if Storage may store some data on disk.
     /// NOTE: may not be equivalent to !getDataPaths().empty()
     virtual bool storesDataOnDisk() const { return false; }
+
+    /// The settings that the replica group of this server has for the table instead of the ones in its definition (Shared Catalog).
+    virtual SettingsChanges getLocalGroupSettings() const { return {}; }
 
     /// Returns data paths if storage supports it, empty vector otherwise.
     virtual Strings getDataPaths() const { return {}; }

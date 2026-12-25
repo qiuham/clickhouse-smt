@@ -1096,10 +1096,13 @@ public:
         ContextPtr local_context) const override;
 
     /// Change MergeTreeSettings
+    /// `metadata_settings`: what the metadata gets if it is not `new_settings` (a SharedMergeTree table applies also the settings of its
+    /// replica group while the metadata keeps only those of the definition).
     void changeSettings(
         const ASTPtr & new_settings,
         AlterLockHolder & table_lock_holder,
-        bool run_sanity_checks = true);
+        bool run_sanity_checks = true,
+        const ASTPtr & metadata_settings = nullptr);
 
     std::pair<String, bool> getNewImplicitStatisticsTypes(const StorageInMemoryMetadata & new_metadata, const MergeTreeSettings & old_settings) const;
     static void verifySortingKey(const KeyDescription & sorting_key);

@@ -442,6 +442,15 @@ const SharedMergeTreeInstance & SharedCatalogDDL::getInstanceOfReplayedTable(con
     return *instance;
 }
 
+SettingsChanges SharedCatalogDDL::getReplicaGroupSettings(const UUID & table_uuid) const
+{
+    if (is_initial)
+        return {};   /// The table is new.
+    if (!replayed || replayed->identity.uuid != table_uuid)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Table {} is not the one that the Shared Catalog creates now", table_uuid);
+    return getSettingsOfReplicaGroup(replayed->record.group_settings, connection->settings.replica_group);
+}
+
 String SharedCatalogDDL::expandPathMacros(String path) const
 {
     boost::replace_all(path, "{shard}", SHARED_CATALOG_SHARD_NAME);

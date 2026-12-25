@@ -3,6 +3,7 @@
 #include <Core/Defines.h>
 #include <IO/ReadHelpers.h>
 #include <IO/WriteHelpers.h>
+#include <Interpreters/SharedCatalogEngines.h>
 #include <Parsers/IAST.h>
 #include <Parsers/ParserCreateQuery.h>
 #include <Parsers/ParserQuery.h>
@@ -209,6 +210,7 @@ String CatalogRecord::serialize() const
     const String create_time_text = std::to_string(create_time);
     const String drop_time_text = std::to_string(drop_time);
     const String drop_delay_text = std::to_string(drop_delay_seconds);
+    const String group_settings_text = serializeReplicaGroupSettings(group_settings);
     return serializeSnapshotMountRecord({
         {"kind", toText(kind)},
         {"stage", toText(stage)},
@@ -226,14 +228,16 @@ String CatalogRecord::serialize() const
         {"create_time", create_time_text},
         {"drop_time", drop_time_text},
         {"drop_delay_seconds", drop_delay_text},
-        {"drop_reason", toText(drop_reason)}});
+        {"drop_reason", toText(drop_reason)},
+        {"group_settings", group_settings_text}});
 }
 
 CatalogRecord CatalogRecord::parse(const String & what, std::string_view data)
 {
     auto values = tryParseSnapshotMountRecord(data, {
         "kind", "stage", "name", "parent_uuid", "engine", "create_query", "main_uuid", "inner_role", "inner_uuids", "instance_type",
-        "instance", "cleanup", "operation_id", "create_time", "drop_time", "drop_delay_seconds", "drop_reason"});
+        "instance", "cleanup", "operation_id", "create_time", "drop_time", "drop_delay_seconds", "drop_reason",
+        "group_settings"});
     if (!values)
         throw Exception(ErrorCodes::UNKNOWN_FORMAT, "The record of {} in the Shared Catalog is malformed: "
             "a field is missing, unknown, repeated or out of order", what);
@@ -262,8 +266,11 @@ CatalogRecord CatalogRecord::parse(const String & what, std::string_view data)
     require(tryParseNumber(fields[14], record.drop_time), "drop_time");
     require(tryParseNumber(fields[15], record.drop_delay_seconds), "drop_delay_seconds");
     require(tryParseText(DROP_REASONS, fields[16], record.drop_reason), "drop_reason");
+    auto group_settings = tryParseReplicaGroupSettings(fields[17]);
+    require(group_settings.has_value(), "group_settings");
     if (!bad_field.empty())
         throw Exception(ErrorCodes::UNKNOWN_FORMAT, "The record of {} in the Shared Catalog is malformed: `{}` has a bad value", what, bad_field);
+    record.group_settings = std::move(*group_settings);
 
     if (const auto problem = record.findProblem())
         throw Exception(ErrorCodes::UNKNOWN_FORMAT, "The record of {} in the Shared Catalog is malformed: {}", what, *problem);
@@ -302,7 +309,9 @@ std::optional<String> CatalogRecord::findProblem() const
         return "`cleanup` has begun, but the object is not being removed";
     if (isDropped() != (drop_reason != CatalogDropReason::None) || isDropped() != (drop_time != 0))
         return "`drop_reason`, `drop_time` and `stage` contradict each other";
-    return std::nullopt;
+    if (!group_settings.empty() && (isDatabase() || !isSharedMergeTreeEngine(engine)))
+        return "something else than a SharedMergeTree table has `group_settings`";
+    return findReplicaGroupSettingsProblem(group_settings);
 }
 
 bool CatalogRecord::hasNameNode() const

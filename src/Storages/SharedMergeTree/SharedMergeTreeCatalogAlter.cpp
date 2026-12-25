@@ -4,6 +4,7 @@
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Interpreters/SharedCatalogAlter.h>
 #include <Interpreters/SharedCatalogDDL.h>
+#include <Interpreters/SharedCatalogReplicaGroupSettings.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTLiteral.h>
 #include <Parsers/ASTSetQuery.h>
@@ -26,7 +27,8 @@ namespace fs = std::filesystem;
   * ALTER and over the metadata that is there at that moment:
   *
   *   applyStructure              the columns, keys, indices, projections, TTL, constraints and their version, from the nodes of the table;
-  *   tryApplyCatalogDefinition   the settings and the comment, from the definition in the catalog.
+  *   tryApplyCatalogDefinition   the settings and the comment, from the record in the catalog. The settings of the replica group replace the
+  *                               ones in the definition only in the settings of the table; the metadata has the definition as it is.
   */
 
 namespace DB
@@ -49,6 +51,12 @@ ASTPtr makeSettings(SettingsChanges changes)
     settings->is_standalone = false;
     settings->changes = std::move(changes);
     return settings;
+}
+
+/// No settings at all and an empty list are the same.
+SettingsChanges getChanges(const IAST * settings)
+{
+    return settings ? settings->as<const ASTSetQuery &>().changes : SettingsChanges{};
 }
 
 }
@@ -160,23 +168,29 @@ void StorageSharedMergeTree::commitCatalogDefinition(
     }
 }
 
-bool StorageSharedMergeTree::tryApplyCatalogDefinition(const ASTCreateQuery & definition, const Poco::Timespan & lock_timeout)
+SettingsChanges StorageSharedMergeTree::getLocalGroupSettings() const
+{
+    std::lock_guard lock(local_group_settings_mutex);
+    return local_group_settings_overrides;
+}
+
+bool StorageSharedMergeTree::tryApplyCatalogDefinition(
+    const ASTCreateQuery & definition, const SettingsChanges & group_settings, const Poco::Timespan & lock_timeout)
 {
     auto alter_lock = tryLockForAlter(lock_timeout);
     if (!alter_lock)
         return false;
 
-    const ASTPtr settings
-        = makeSettings(definition.storage && definition.storage->settings ? definition.storage->settings->changes : SettingsChanges{});
+    const ASTPtr settings = makeSettings(getChanges(definition.storage ? definition.storage->settings : nullptr));
     const String comment = definition.comment ? definition.comment->as<const ASTLiteral &>().value.safeGet<String>() : String();
 
     /// Not what anybody has read before the lock.
     const auto old_metadata = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
     const Int32 metadata_version = old_metadata->getMetadataVersion();
-    /// No settings at all and an empty list are the same.
-    const ASTPtr & old_settings = old_metadata->settings_changes;
+    const ASTPtr old_settings = makeSettings(getChanges(old_metadata->settings_changes.get()));
+    const auto old_group_settings = getLocalGroupSettings();
     const bool are_settings_changed
-        = (old_settings ? old_settings->formatWithSecretsOneLine() : String()) != settings->formatWithSecretsOneLine();
+        = old_settings->formatWithSecretsOneLine() != settings->formatWithSecretsOneLine() || old_group_settings != group_settings;
     if (!are_settings_changed)
     {
         if (old_metadata->comment != comment)
@@ -189,39 +203,41 @@ bool StorageSharedMergeTree::tryApplyCatalogDefinition(const ASTCreateQuery & de
     }
 
     /// Whatever can fail goes first. The settings after the change, as in checkAlterIsPossible.
-    auto future_settings = getDefaultSettings();
-    future_settings->applyChanges(settings->as<const ASTSetQuery &>().changes, getContext(), /*is_loading_from_existing_metadata=*/ true);
-    completeSettings(*future_settings, /*check_storage_policy=*/ false);
+    const ASTPtr effective_settings = makeSettings(overrideByReplicaGroupSettings(getChanges(settings.get()), group_settings));
+    const auto future_settings = makeCatalogTableSettings(getChanges(effective_settings.get()), getContext());
     StorageInMemoryMetadata future_metadata = *old_metadata;
     future_metadata.setSettingsChanges(settings);
     recalculateImplicitStatistics(future_metadata, *future_settings);
 
-    const ASTPtr settings_to_restore = old_settings ? old_settings->clone() : makeSettings({});
-    changeSettings(settings, *alter_lock);
+    const ASTPtr effective_settings_to_restore = makeSettings(overrideByReplicaGroupSettings(getChanges(old_settings.get()), old_group_settings));
     try
     {
+        changeSettings(effective_settings, *alter_lock, /*run_sanity_checks=*/ true, settings);
         const auto current_metadata = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
         if (current_metadata->getMetadataVersion() != metadata_version)
             throw Exception(ErrorCodes::ABORTED, "The structure of table {} was changed without the lock of ALTER", getStorageID().getNameForLogs());
         /// changeSettings has changed also what the indices take from the settings.
         StorageInMemoryMetadata new_metadata = *current_metadata;
+        new_metadata.setSettingsChanges(settings);
         new_metadata.columns = future_metadata.columns;
         new_metadata.setComment(comment);
         setInMemoryMetadata(new_metadata);
         onSettingsChanged();
+        std::lock_guard lock(local_group_settings_mutex);
+        local_group_settings_overrides = group_settings;
     }
     catch (...)
     {
-        /// Otherwise the next attempt would find nothing to change.
         try
         {
-            changeSettings(settings_to_restore, *alter_lock, /*run_sanity_checks=*/ false);
-            setInMemoryMetadata(*old_metadata);
+            changeSettings(effective_settings_to_restore, *alter_lock, /*run_sanity_checks=*/ false, old_settings);
         }
         catch (...)
         {
             tryLogCurrentException(log, "Cannot restore the settings");
         }
+        /// In any case: otherwise the next attempt would find nothing to change, or the settings of the group would get into the definition.
+        setInMemoryMetadata(*old_metadata);
         throw;
     }
     LOG_DEBUG(log, "Applied the settings and the comment of the definition in the Shared Catalog");

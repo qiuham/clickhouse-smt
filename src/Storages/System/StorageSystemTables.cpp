@@ -14,6 +14,7 @@
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeDateTime.h>
 #include <DataTypes/DataTypeLowCardinality.h>
+#include <DataTypes/DataTypeMap.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypeTuple.h>
@@ -32,6 +33,7 @@
 #include <QueryPipeline/Pipe.h>
 #include <QueryPipeline/QueryPipelineBuilder.h>
 #include <Storages/MergeTree/MergeTreeData.h>
+#include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/SelectQueryInfo.h>
 #include <Storages/StorageAlias.h>
 #include <Storages/StorageMaterializedView.h>
@@ -404,6 +406,9 @@ StorageSystemTables::StorageSystemTables(const StorageID & table_id_)
             "(the `TO` target, or the implicit `.inner.*` table). Empty for other engines."
         },
         {"definer", std::make_shared<DataTypeString>(), "SQL security definer's name used for the table."},
+        {"local_group_settings", std::make_shared<DataTypeMap>(std::make_shared<DataTypeString>(), std::make_shared<DataTypeString>()),
+            "The settings that the replica group of this server overrides for the table (ALTER TABLE ... MODIFY SETTING ... ON LOCAL GROUP)."
+        },
     };
 
     description.setAliases({
@@ -1138,6 +1143,15 @@ protected:
                         res_columns[res_index++]->insert(*metadata_snapshot->definer);
                     else
                         res_columns[res_index++]->insertDefault();
+                }
+
+                if (columns_mask[src_index++])
+                {
+                    Map local_group_settings;
+                    if (table)
+                        for (const auto & change : table->getLocalGroupSettings())
+                            local_group_settings.push_back(Tuple{change.name, MergeTreeSettings::valueToStringUtil(change.name, change.value)});
+                    res_columns[res_index++]->insert(local_group_settings);
                 }
             }
         }

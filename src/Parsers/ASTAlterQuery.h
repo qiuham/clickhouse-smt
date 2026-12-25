@@ -264,6 +264,9 @@ public:
 
     ASTExpressionList * command_list = nullptr;
 
+    /// ON LOCAL GROUP: the settings are changed only for the replica group of the server (Shared Catalog).
+    bool on_local_group = false;
+
     /// Useful if we already have a DDL lock
     bool no_ddl_lock = false;
 
