@@ -52,6 +52,8 @@ struct SharedCatalogSettings
     CatalogHistoryLimits history_limits;
     UInt64 intention_timeout_seconds = 3600;
     CatalogReadLimits read_limits;
+    /// A cluster in the configuration with the name of the cluster of the catalog hides it. It is an error unless this is set.
+    bool allow_static_cluster_with_same_name = false;
     bool replace_replica_name_arguments = false;
 };
 

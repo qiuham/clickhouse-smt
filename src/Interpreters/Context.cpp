@@ -123,6 +123,7 @@
 #if CLICKHOUSE_CLOUD
 #include <Backups/BackupsHelper.h>
 #include <Backups/SnapshotDeadLockReclaimer.h>
+#include <Interpreters/SharedDatabaseCatalog.h>
 #include <Server/StatelessWorker/StatelessWorkersProvider.h>
 #include <Storages/SharedMergeTree/PartsKillerThread.h>
 #endif
@@ -1087,6 +1088,12 @@ struct ContextSharedPart : boost::noncopyable
         /// Waiting for current backups/restores to be finished. This must be done before shutting down DatabaseCatalog.
         SHUTDOWN(log, "backups worker", backups_worker, shutdown());
 
+#if CLICKHOUSE_CLOUD
+        /// No table is created or closed by the Shared Catalog from now on, and no query waits for it.
+        LOG_TRACE(log, "Shutting down the Shared Catalog");
+        SharedDatabaseCatalog::shutdown();
+#endif
+
         LOG_TRACE(log, "Shutting down object storage queue streaming");
         StreamingStorageRegistry::instance().shutdown();
 
@@ -1523,6 +1530,9 @@ ContextData::ContextData(const ContextData &o) :
     query_parameters(o.query_parameters),
     host_context(o.host_context),
     metadata_transaction(o.metadata_transaction),
+#if CLICKHOUSE_CLOUD
+    shared_catalog_ddl(o.shared_catalog_ddl),
+#endif
     merge_tree_transaction(o.merge_tree_transaction),
     merge_tree_transaction_holder(o.merge_tree_transaction_holder),
     remote_read_query_throttler(o.remote_read_query_throttler),
@@ -7034,6 +7044,11 @@ std::shared_ptr<Cluster> Context::tryGetCluster(const std::string & cluster_name
             res = shared->cluster_discovery->getCluster(cluster_name);
     }
 
+#if CLICKHOUSE_CLOUD
+    if (res == nullptr && SharedDatabaseCatalog::initialized())
+        res = SharedDatabaseCatalog::instance().getCluster(cluster_name);
+#endif
+
     if (res == nullptr && !cluster_name.empty())
         res = tryGetReplicatedDatabaseCluster(cluster_name);
 
@@ -9472,11 +9487,11 @@ void Context::setSnapshotMountProvenanceToPersist(std::shared_ptr<const Snapshot
     snapshot_mount_provenance_to_persist = std::move(provenance);
 }
 
-/// The Context members that Context.h declares under CLICKHOUSE_CLOUD. The features behind them (Shared Catalog, stateless workers)
-/// are not supported in this build.
+/// The Context members that Context.h declares under CLICKHOUSE_CLOUD. The features behind them (ALTER in the Shared Catalog, stateless
+/// workers) are not supported in this build.
 void Context::setVersionToWaitSharedCatalog(UInt64) const
 {
-    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Shared Catalog is not supported in this build");
+    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "ALTER is not implemented yet in the Shared Catalog");
 }
 
 std::shared_ptr<StatelessWorkersProvider> Context::getStatelessWorkersProvider() const

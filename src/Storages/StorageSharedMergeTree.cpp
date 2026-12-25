@@ -37,6 +37,7 @@
 #include <IO/ReadHelpers.h>
 #include <IO/WriteHelpers.h>
 #include <Processors/QueryPlan/QueryPlan.h>
+#include <Common/AsyncLoader.h>
 #include <Common/ZooKeeper/EphemeralNodeGuard.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
@@ -53,6 +54,7 @@
 #include <base/sleep.h>
 #include <Backups/BackupEntriesCollector.h>
 #include <Backups/BackupEntryFromRemotePath.h>
+#include <Backups/BackupsHelper.h>
 #include <Backups/IBackup.h>
 #include <Backups/IBackupCoordination.h>
 #include <Backups/IBackupEntry.h>
@@ -395,7 +397,8 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     const MergingParams & merging_params_,
     std::unique_ptr<MergeTreeSettings> settings_,
     const SnapshotMountProvenancePtr & snapshot_mount_provenance,
-    bool is_ddl_replay)
+    bool is_ddl_replay,
+    SharedCatalogTablePtr catalog_table_)
     : MergeTreeData(
         table_id_,
         metadata_,
@@ -423,6 +426,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     , part_check_thread(*this)
     , cache_warmer(*this)
     , zookeeper_info(zookeeper_info_)
+    , catalog_table(std::move(catalog_table_))
     , restarting_thread(*this)
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::StorageSharedMergeTree");
@@ -470,7 +474,15 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     /// The directory of the table on the shared disk is `path_on_disk` of the table in Keeper, the same for all replicas
     /// (design 5.1). Until it is read, the table touches no directory on the shared disk.
     auto zookeeper = tryGetZooKeeper();
-    if (!attach)
+    if (catalog_table && catalog_table->getInstance())
+    {
+        /// The table exists. Only looks whether it is the one of the record; the replica is registered or taken over by the activation, which
+        /// may have to wait for the previous owner of the name.
+        if (!zookeeper)
+            throw Exception(ErrorCodes::NO_ZOOKEEPER, "Can't open a table of the Shared Catalog without Keeper");
+        initializeSharedDirectory(readPathOnDisk(zookeeper), /*table_is_visible=*/ false);
+    }
+    else if (!attach)
     {
         if (!zookeeper)
             throw Exception(ErrorCodes::NO_ZOOKEEPER, "Can't create SharedMergeTree table without Keeper");
@@ -1107,8 +1119,135 @@ void StorageSharedMergeTree::addCreateTableRequests(
     ops.emplace_back(zkutil::makeCreateRequest(table_path / "alter_history", SharedMergeTreeAlterHistory{}.toString(), zkutil::CreateMode::Persistent));
 }
 
+String StorageSharedMergeTree::createCatalogTable(const StorageMetadataPtr & metadata_snapshot)
+{
+    SharedMergeTreeInstance instance;
+    instance.zookeeper_path = zookeeper_path;
+    instance.path_on_disk = fs::path("shared_merge_tree") / toString(UUIDHelpers::generateV4()) / "";
+    if (const auto problem = readSnapshotMountDisk(getSharedDisk(), instance.disk))
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Disk {} cannot be used in a Shared database: {}", getSharedDisk()->getName(), *problem);
+
+    Coordination::Requests create_root;
+    addCreateTableRequests(create_root, metadata_snapshot, instance.path_on_disk);
+    create_root.emplace_back(zkutil::makeCreateRequest(
+        fs::path(zookeeper_path) / CATALOG_OWNER_TABLE_NODE, serializeCatalogOwner(catalog_table->makeOwner(instance)),
+        zkutil::CreateMode::Persistent));
+    table_czxid = catalog_table->createRoot(instance, create_root);
+    LOG_INFO(log, "Created table {} with data in {}", zookeeper_path, instance.path_on_disk);
+    setSharedPathOnDisk(instance.path_on_disk);
+
+    auto zookeeper = getZooKeeper();
+    /// The root was created by the session of the catalog, which may be another one.
+    zookeeper->sync(zookeeper_path);
+    const Int32 metadata_version = checkTableStructure(zookeeper, metadata_snapshot, /*strict=*/ true);
+    setInMemoryMetadata(metadata_snapshot->withMetadataVersion(metadata_version));
+    auto new_metadata_snapshot = getInMemoryMetadataPtr(getContext(), true);
+    createReplica(zookeeper, new_metadata_snapshot);
+    has_metadata_in_zookeeper = true;
+    return instance.path_on_disk;
+}
+
+bool StorageSharedMergeTree::prepareCatalogReplica(const zkutil::ZooKeeperPtr & zookeeper)
+{
+    /// Verifies the instance of the table and sets `table_czxid`, which every write below checks.
+    readPathOnDisk(zookeeper);
+
+    const bool owns_replica_name = ownsCatalogReplicaName();
+    const fs::path path = replica_path;
+    Coordination::Stat replica_stat;
+    Coordination::Stat creator_stat;
+    std::optional<String> creator_info;
+    if (zookeeper->exists(path, &replica_stat))
+        creator_info = zookeeper->get(path / "creator_info", &creator_stat);
+
+    switch (decideOnSharedCatalogReplica(
+        owns_replica_name, creator_info, zookeeper->exists(path / "is_active"), toString(getStorageID().uuid), toString(ServerUUID::get())))
+    {
+        case SharedCatalogReplicaAction::Activate:
+            return true;
+        case SharedCatalogReplicaAction::Register:
+            /// The replica of this table was removed by somebody while the table was working: it is not made again behind their back.
+            if (!replica_czxid)
+                registerCatalogReplica(zookeeper);
+            return true;
+        case SharedCatalogReplicaAction::TakeOver:
+            takeOverCatalogReplica(zookeeper, replica_stat, creator_stat);
+            return true;
+        case SharedCatalogReplicaAction::WaitForPrevious:
+            LOG_INFO(log, "Replica {} is still active on the server that had this replica name before ({}), waiting for its session to expire",
+                replica_path, *creator_info);
+            return false;
+        case SharedCatalogReplicaAction::Refuse:
+            if (owns_replica_name)
+                LOG_ERROR(log, "Replica {} belongs to another table ({}): table will stay in readonly mode", replica_path, *creator_info);
+            else
+                LOG_WARNING(log, "This server is not registered in the Shared Catalog now, replica {} cannot be activated. If it lasts, "
+                    "another server uses the same `replica_name`", replica_path);
+            return false;
+    }
+}
+
+void StorageSharedMergeTree::registerCatalogReplica(const zkutil::ZooKeeperPtr & zookeeper)
+{
+    const fs::path table_path = zookeeper_path;
+    auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), true);
+    Coordination::Stat metadata_stat;
+    const String metadata_str = zookeeper->get(table_path / "metadata", &metadata_stat);
+    const String columns_str = zookeeper->get(table_path / "columns");
+
+    /// The table was altered after the version of the catalog that this server has. The replica begins from the first structure version: the
+    /// rest of the activation finds from it the version that the replica can have, and replaces the structure when the table is published,
+    /// as after a restart (restoreMetadataVersionAfterRestart).
+    if (metadata_stat.version > 0 && !tableStructureMatches(metadata_snapshot, metadata_str, columns_str))
+    {
+        LOG_INFO(log, "The structure of the table in Keeper (version {}) is newer than the definition in the Shared Catalog that this server has",
+            metadata_stat.version);
+        setInMemoryMetadata(metadata_snapshot->withMetadataVersion(0));
+        auto old_metadata_snapshot = getInMemoryMetadataPtr(getContext(), true);
+        createReplica(zookeeper, old_metadata_snapshot, /*is_structure_behind=*/ true);
+        return;
+    }
+
+    /// If the structure is changed meanwhile, this fails, and the next activation comes here again.
+    const Int32 metadata_version = checkTableStructure(zookeeper, metadata_snapshot, /*strict=*/ true);
+    setInMemoryMetadata(metadata_snapshot->withMetadataVersion(metadata_version));
+    auto new_metadata_snapshot = getInMemoryMetadataPtr(getContext(), true);
+    createReplica(zookeeper, new_metadata_snapshot);
+}
+
+void StorageSharedMergeTree::onReplicaNameLost()
+{
+    is_replica_name_lost = true;
+    restarting_thread.stopNow();
+}
+
+void StorageSharedMergeTree::onReplicaNameRestored()
+{
+    is_replica_name_lost = false;
+    restarting_thread.resume();
+}
+
+void StorageSharedMergeTree::takeOverCatalogReplica(
+    const zkutil::ZooKeeperPtr & zookeeper, const Coordination::Stat & replica_stat, const Coordination::Stat & creator_stat)
+{
+    const fs::path path = replica_path;
+    Coordination::Requests ops;
+    catalog_table->addRegistrationChecks(zookeeper, ops);
+    ops.emplace_back(zkutil::makeCheckRequest(fs::path(zookeeper_path) / CATALOG_OWNER_TABLE_NODE, -1));
+    ops.emplace_back(makeCheckStatRequest(path, -1, replica_stat.czxid));
+    ops.emplace_back(zkutil::makeCheckRequest(path / "is_active", -1, /*not_exists=*/ true));
+    ops.emplace_back(makeCheckStatRequest(path / "creator_info", creator_stat.version, creator_stat.czxid));
+    ops.emplace_back(zkutil::makeSetRequest(
+        path / "creator_info", toString(getStorageID().uuid) + "|" + toString(ServerUUID::get()), creator_stat.version));
+    fencedMulti(zookeeper, getWriteBarrier(), ops);
+    LOG_INFO(log, "Took over replica {} from the server that had this replica name before", replica_path);
+}
+
 String StorageSharedMergeTree::createTableAndReplicaIfNotExist(const StorageMetadataPtr & metadata_snapshot)
 {
+    if (catalog_table)
+        return createCatalogTable(metadata_snapshot);
+
     auto zookeeper = getZooKeeper();
     const fs::path table_path = zookeeper_path;
 
@@ -1177,6 +1316,9 @@ String StorageSharedMergeTree::createTableAndReplicaIfNotExist(const StorageMeta
 StorageSharedMergeTree::DatabaseStartupState StorageSharedMergeTree::getDatabaseStartupState() const
 {
     auto database = DatabaseCatalog::instance().tryGetDatabase(getStorageID().database_name);
+    /// The database of a table that is not published yet may not be there either.
+    if (catalog_table)
+        return {.database = std::move(database), .status = catalog_table->isPublished() ? LoadStatus::OK : LoadStatus::PENDING};
     if (!database)
         return {.database = nullptr, .status = std::nullopt};
     if (const auto * replicated = typeid_cast<const DatabaseReplicated *>(database.get()))
@@ -1201,6 +1343,9 @@ std::expected<String, SharedMergeTreeStartupResult> StorageSharedMergeTree::load
     const zkutil::ZooKeeperPtr & zookeeper, bool allow_structure_replace)
 {
     const fs::path table_path = zookeeper_path;
+
+    if (catalog_table && !prepareCatalogReplica(zookeeper))
+        return std::unexpected(SharedMergeTreeStartupResult::Failed);
 
     /// A replica that is not in Keeper stays readonly, it is not registered again (as ReplicatedMergeTreeAttachThread: a
     /// warning "No metadata in ZooKeeper for ...: table will stay in readonly mode", stateless fix plan item 18). Keeper
@@ -1269,6 +1414,15 @@ std::expected<String, SharedMergeTreeStartupResult> StorageSharedMergeTree::load
 
 String StorageSharedMergeTree::readPathOnDisk(const zkutil::ZooKeeperPtr & zookeeper)
 {
+    if (catalog_table)
+    {
+        const auto instance = catalog_table->getInstance();
+        if (!instance)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Table {} is opened before it is created", getStorageID().getNameForLogs());
+        table_czxid = openExistingTable(zookeeper, *instance, catalog_table->makeOwner(*instance));
+        return instance->path_on_disk;
+    }
+
     const fs::path table_path = zookeeper_path;
     String path_on_disk;
     Coordination::Stat table_stat;
@@ -1371,7 +1525,8 @@ void StorageSharedMergeTree::addCreateReplicaRequests(Coordination::Requests & o
     ops.emplace_back(zkutil::makeSetRequest(fs::path(zookeeper_path) / "replicas", "", -1));
 }
 
-void StorageSharedMergeTree::createReplica(const zkutil::ZooKeeperPtr & zookeeper, const StorageMetadataPtr & metadata_snapshot)
+void StorageSharedMergeTree::createReplica(
+    const zkutil::ZooKeeperPtr & zookeeper, const StorageMetadataPtr & metadata_snapshot, bool is_structure_behind)
 {
     const String creator_info = toString(getStorageID().uuid) + "|" + toString(ServerUUID::get());
     auto current_metadata = metadata_snapshot;
@@ -1391,16 +1546,22 @@ void StorageSharedMergeTree::createReplica(const zkutil::ZooKeeperPtr & zookeepe
         Coordination::Requests ops;
         const size_t table_check_idx = ops.size();
         ops.emplace_back(makeCheckStatRequest(zookeeper_path, -1, table_czxid));
-        const size_t metadata_check_idx = ops.size();
-        ops.emplace_back(zkutil::makeCheckRequest(
-            fs::path(zookeeper_path) / "metadata", current_metadata->getMetadataVersion()));
+        /// A lower bound of the version stays right whatever happens to the structure.
+        const size_t metadata_check_idx = is_structure_behind ? std::numeric_limits<size_t>::max() : ops.size();
+        if (!is_structure_behind)
+            ops.emplace_back(zkutil::makeCheckRequest(
+                fs::path(zookeeper_path) / "metadata", current_metadata->getMetadataVersion()));
         /// The pin of a table that mounts a snapshot: exactly one of this and the cleanup of a leftover pin succeeds.
         const size_t pin_check_idx = isSnapshotMount() ? ops.size() : std::numeric_limits<size_t>::max();
         if (isSnapshotMount())
             ops.emplace_back(makeCheckSnapshotMountPinRequest());
-        /// A table of a Shared database is never joined (G23 design 5.2).
+        /// A table of a Shared database is never joined (G23 design 5.2), except by the servers of its catalog.
         const size_t owner_check_idx = ops.size();
-        ops.emplace_back(zkutil::makeCheckRequest(fs::path(zookeeper_path) / CATALOG_OWNER_TABLE_NODE, -1, /*not_exists=*/ true));
+        ops.emplace_back(zkutil::makeCheckRequest(
+            fs::path(zookeeper_path) / CATALOG_OWNER_TABLE_NODE, -1, /*not_exists=*/ catalog_table == nullptr));
+        const size_t catalog_checks_idx = ops.size();
+        if (catalog_table)
+            catalog_table->addRegistrationChecks(zookeeper, ops);
         const size_t replica_create_idx = ops.size();
         addCreateReplicaRequests(ops, current_metadata);
 
@@ -1423,6 +1584,11 @@ void StorageSharedMergeTree::createReplica(const zkutil::ZooKeeperPtr & zookeepe
             continue;
         }
 
+        /// The record got a new version (something that depends on the table was created), or this server is not registered any more: the next
+        /// attempt reads the record again and says which one it is.
+        if (failed_idx >= catalog_checks_idx && failed_idx < replica_create_idx && attempt + 1 < MAX_METADATA_RETRIES)
+            continue;
+
         if (code == Coordination::Error::ZNODEEXISTS && failed_idx == replica_create_idx)
         {
             /// The replica is there. It is ours only if this server registered it for this table (an earlier CREATE whose
@@ -1440,7 +1606,7 @@ void StorageSharedMergeTree::createReplica(const zkutil::ZooKeeperPtr & zookeepe
             throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS, "Replica {} already exists", replica_path);
         }
 
-        if (failed_idx == owner_check_idx)
+        if (failed_idx == owner_check_idx && !catalog_table)
             throwTableOfSharedCatalog(/*table_is_dropped=*/ false);
 
         if (failed_idx == pin_check_idx)
@@ -2310,6 +2476,10 @@ void StorageSharedMergeTree::checkTableCanBeDropped(ContextPtr query_context) co
 void StorageSharedMergeTree::drop()
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::drop");
+    /// The replicas are not equal there: the catalog decides when the table is removed, and by whom.
+    if (catalog_table)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Table {} belongs to the Shared Catalog, only the catalog can drop it",
+            getStorageID().getNameForLogs());
     /// Known to have nothing in Keeper (the replica is not there): nothing to remove. Unknown (Keeper was not reachable so
     /// far) is not "nothing": the replica may be there. Also the case after a DROP that stopped behind the removal of the replica: what
     /// is left of the table is removed by the next CREATE at its path (prepareTablePath), not by a repeated DROP.

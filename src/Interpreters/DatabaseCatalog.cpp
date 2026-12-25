@@ -42,6 +42,7 @@
 #include <string>
 #include <utility>
 #if CLICKHOUSE_CLOUD
+#include <Interpreters/SharedCatalogPublished.h>
 #include <Interpreters/SharedDatabaseCatalog.h>
 #endif
 
@@ -331,6 +332,11 @@ void DatabaseCatalog::shutdownImpl(std::function<void()> shutdown_system_logs)
         }
     }
 
+#if CLICKHOUSE_CLOUD
+    /// The databases of the catalog have released nothing yet: their tables are only in the snapshot.
+    SharedDatabaseCatalog::destroy();
+#endif
+
     LOG_TRACE(log, "Shutting down system logs");
     shutdown_system_logs();
 
@@ -386,6 +392,19 @@ bool DatabaseCatalog::isPredefinedDatabase(std::string_view database_name)
 
 DatabaseAndTable DatabaseCatalog::tryGetByUUID(const UUID & uuid) const
 {
+    auto db_and_table = tryGetRawMapping(uuid);
+#if CLICKHOUSE_CLOUD
+    /// Maybe it is locked by a table of the Shared Catalog.
+    if (!db_and_table.first)
+        if (const auto snapshot = getSharedCatalogSnapshot())
+            if (const auto * object = snapshot->tryGet(uuid); object && object->storage)
+                return {object->database, object->storage};
+#endif
+    return db_and_table;
+}
+
+DatabaseAndTable DatabaseCatalog::tryGetRawMapping(const UUID & uuid) const
+{
     chassert(uuid != UUIDHelpers::Nil && getFirstLevelIdx(uuid) < uuid_map.size());
     const UUIDToStorageMapPart & map_part = uuid_map[getFirstLevelIdx(uuid)];
     std::lock_guard lock{map_part.mutex};
@@ -413,6 +432,10 @@ DatabaseAndTable DatabaseCatalog::getTableImpl(
     bool analyzer = context_->getSettingsRef()[Setting::allow_experimental_analyzer];
     if (table_id.hasUUID())
     {
+#if CLICKHOUSE_CLOUD
+        if (const auto published = tryGetPublishedTable(table_id, /*check_name=*/ analyzer, exception))
+            return *published;
+#endif
         /// Shortcut for tables which have persistent UUID
         auto db_and_table = tryGetByUUID(table_id.uuid);
         if (!db_and_table.first || !db_and_table.second)
@@ -479,6 +502,9 @@ DatabaseAndTable DatabaseCatalog::getTableImpl(
     }
 
     DatabasePtr database;
+#if CLICKHOUSE_CLOUD
+    std::optional<DatabaseAndTable> published;
+#endif
     {
         // Callers assume that this method doesn't throw exceptions, but getDatabaseName() will throw if there is no database part.
         // So, fail early and gracefully...
@@ -489,10 +515,22 @@ DatabaseAndTable DatabaseCatalog::getTableImpl(
             return {};
         }
 
-        std::lock_guard lock{databases_mutex};
-        auto it = databases.find(table_id.getDatabaseName());
-        if (databases.end() != it)
-            database = it->second;
+#if CLICKHOUSE_CLOUD
+        published = tryGetPublishedTable(table_id, /*check_name=*/ false, exception);
+        if (published)
+            database = published->first;
+        else
+#endif
+            database = tryGetDatabase(table_id.getDatabaseName());
+#if CLICKHOUSE_CLOUD
+        /// The database was published just between the two lookups.
+        constexpr size_t max_retries = 3;
+        for (size_t retry = 0; !published && isPublishedDatabase(database) && retry < max_retries; ++retry)
+        {
+            published = tryGetPublishedTable(table_id, /*check_name=*/ false, exception);
+            database = published ? published->first : tryGetDatabase(table_id.getDatabaseName());
+        }
+#endif
     }
 
     if (!database)
@@ -514,6 +552,11 @@ DatabaseAndTable DatabaseCatalog::getTableImpl(
     }
 
     StoragePtr table;
+#if CLICKHOUSE_CLOUD
+    if (published)
+        table = published->second;
+    else
+#endif
     if (exception)
     {
         try
@@ -548,6 +591,179 @@ DatabaseAndTable DatabaseCatalog::getTableImpl(
 
     return {database, table};
 }
+
+#if CLICKHOUSE_CLOUD
+boost::shared_ptr<const SharedCatalogSnapshot> DatabaseCatalog::getSharedCatalogSnapshot() const
+{
+    if (!has_shared_catalog_snapshot.load(std::memory_order_acquire))
+        return nullptr;
+    return shared_catalog_snapshot.load();
+}
+
+bool DatabaseCatalog::isPublishedDatabase(const DatabasePtr & database) const
+{
+    const auto snapshot = getSharedCatalogSnapshot();
+    if (!snapshot || !database)
+        return false;
+    const auto * object = snapshot->tryGet(database->getUUID());
+    return object && object->object->record.isDatabase() && object->database == database;
+}
+
+std::optional<DatabaseAndTable> DatabaseCatalog::tryGetPublishedTable(
+    const StorageID & table_id, bool check_name, std::optional<Exception> * exception) const
+{
+    /// One snapshot for everything: a query never sees the database of one state and the table of another.
+    const auto snapshot = getSharedCatalogSnapshot();
+    if (!snapshot)
+        return std::nullopt;
+
+    const SharedCatalogPublishedObject * table = nullptr;
+    if (table_id.hasUUID())
+    {
+        table = snapshot->tryGet(table_id.uuid);
+        if (!table || table->object->record.isDatabase())
+            return std::nullopt;
+    }
+    else
+    {
+        const auto it = snapshot->databases.find(table_id.database_name);
+        if (it == snapshot->databases.end())
+            return std::nullopt;
+        table = snapshot->tryGetTable(it->second, table_id.table_name);
+        if (!table)
+            return DatabaseAndTable{snapshot->tryGet(it->second)->database, nullptr};
+    }
+
+    /// Not by the storage: it gets its new name a moment after the snapshot.
+    const auto name = snapshot->getTableName(table->object->record);
+    if (check_name && (name.database != table_id.database_name || name.table != table_id.table_name))
+    {
+        if (exception)
+            exception->emplace(Exception(ErrorCodes::TABLE_UUID_MISMATCH, "Table {} does not match {}",
+                table_id.getNameForLogs(), StorageID(name.database, name.table, table_id.uuid).getNameForLogs()));
+        return DatabaseAndTable{};
+    }
+    if (!table->storage)
+    {
+        if (exception)
+            exception->emplace(makeUnavailableTableException(*table, name.database));
+        return table_id.hasUUID() ? DatabaseAndTable{} : DatabaseAndTable{table->database, nullptr};
+    }
+    return DatabaseAndTable{table->database, table->storage};
+}
+
+std::optional<String> DatabaseCatalog::publishSharedCatalog(
+    const SharedCatalogDiff & diff, std::unique_ptr<const SharedCatalogSnapshot> snapshot)
+{
+    /// The tables of the old snapshot may be destroyed with it, not under the lock.
+    const auto old_snapshot = getSharedCatalogSnapshot();
+    std::lock_guard lock{databases_mutex};
+
+    std::unordered_set<String> freed_names;
+    for (const auto & database : diff.databases)
+        if (!database.old_name.empty())
+            freed_names.insert(database.old_name);
+    for (const auto & database : diff.databases)
+        if (!database.new_name.empty() && databases.contains(database.new_name) && !freed_names.contains(database.new_name))
+            return database.new_name;
+
+    NOEXCEPT_SCOPE({
+        /// The names may move between the databases, so all old ones go first.
+        for (const auto & database : diff.databases)
+        {
+            if (database.old_name.empty())
+                continue;
+            databases.erase(database.old_name);
+            databases_without_datalake_catalogs.erase(database.old_name);
+            databases_without_remote.erase(database.old_name);
+            /// The UUID is unlocked by the last one who has reserved it.
+            if (database.new_name.empty())
+                removeUUIDMapping(database.uuid);
+        }
+        for (const auto & database : diff.databases)
+        {
+            if (database.new_name.empty())
+                continue;
+            databases.emplace(database.new_name, database.database);
+            if (!database.database->isDatalakeCatalog())
+                databases_without_datalake_catalogs.emplace(database.new_name, database.database);
+            if (!database.database->isRemoteDatabase())
+                databases_without_remote.emplace(database.new_name, database.database);
+            if (database.old_name.empty())
+                addUUIDMapping(database.uuid, database.database, nullptr);
+        }
+
+        /// A renamed table keeps its dependencies as they are in the graph: the names in its definition may be older than those.
+        struct MovedDependencies
+        {
+            StorageID table;
+            std::vector<StorageID> referential;
+            std::vector<StorageID> loading;
+            std::vector<StorageID> view;
+        };
+        std::vector<MovedDependencies> moved_dependencies;
+        for (const auto & [old_name, new_name] : diff.renamed_dependents)
+        {
+            const StorageID old_id{old_name};
+            MovedDependencies moved{
+                .table = StorageID{new_name}, .referential = {}, .loading = {}, .view = view_dependencies.getDependents(old_id)};
+            moved.referential = referential_dependencies.removeDependencies(old_id, /* remove_isolated_tables= */ true);
+            moved.loading = loading_dependencies.removeDependencies(old_id, /* remove_isolated_tables= */ true);
+            for (const auto & source : moved.view)
+                view_dependencies.removeDependency(source, old_id, /* remove_isolated_tables= */ true);
+            moved_dependencies.push_back(std::move(moved));
+        }
+        for (const auto & table : diff.removed_dependencies)
+        {
+            const StorageID table_id{table};
+            referential_dependencies.removeDependencies(table_id, /* remove_isolated_tables= */ true);
+            loading_dependencies.removeDependencies(table_id, /* remove_isolated_tables= */ true);
+            for (const auto & source : view_dependencies.getDependents(table_id))
+                view_dependencies.removeDependency(source, table_id, /* remove_isolated_tables= */ true);
+        }
+        std::vector<std::pair<StorageID, std::vector<StorageID>>> moved_views;
+        for (const auto & [old_source, new_source] : diff.renamed_sources)
+        {
+            auto views = view_dependencies.getDependencies(StorageID{old_source});
+            for (const auto & view : views)
+                view_dependencies.removeDependency(StorageID{old_source}, view, /* remove_isolated_tables= */ true);
+            moved_views.emplace_back(StorageID{new_source}, std::move(views));
+        }
+        for (const auto & [source, views] : moved_views)
+            for (const auto & view : views)
+                view_dependencies.addDependency(source, view);
+        for (const auto & moved : moved_dependencies)
+        {
+            if (!moved.referential.empty())
+                referential_dependencies.addDependencies(moved.table, moved.referential);
+            if (!moved.loading.empty())
+                loading_dependencies.addDependencies(moved.table, moved.loading);
+            for (const auto & source : moved.view)
+            {
+                /// The source may be renamed as well, e.g. with the whole database.
+                const auto renamed = std::ranges::find_if(
+                    diff.renamed_sources, [&](const auto & names) { return names.first == source.getQualifiedName(); });
+                view_dependencies.addDependency(renamed == diff.renamed_sources.end() ? source : StorageID{renamed->second}, moved.table);
+            }
+        }
+        for (const auto & added : diff.added_dependencies)
+        {
+            if (!added.referential.empty())
+                referential_dependencies.addDependencies(added.table, added.referential);
+            if (!added.loading.empty())
+                loading_dependencies.addDependencies(added.table, added.loading);
+            for (const auto & source : added.view)
+                view_dependencies.addDependency(StorageID{source}, StorageID{added.table});
+        }
+
+        const bool has_snapshot = snapshot != nullptr;
+        shared_catalog_snapshot.store(
+            has_snapshot ? boost::shared_ptr<const SharedCatalogSnapshot>(std::move(snapshot)) : boost::shared_ptr<const SharedCatalogSnapshot>());
+        has_shared_catalog_snapshot.store(has_snapshot, std::memory_order_release);
+    });
+    return std::nullopt;
+}
+#endif
 
 bool DatabaseCatalog::isPredefinedTable(const StorageID & table_id) const
 {
@@ -748,7 +964,7 @@ DatabasePtr DatabaseCatalog::detachDatabase(ContextPtr local_context, const Stri
         /// Databases managed by Shared Catalog keep no metadata on disk.
         /// Skip the removal to avoid a needless metadata-disk transaction that could fail.
 #if CLICKHOUSE_CLOUD
-        const bool managed_by_shared_catalog = SharedDatabaseCatalog::initialized() && SharedDatabaseCatalog::isDatabaseEngineSupported(db->getEngineName());
+        const bool managed_by_shared_catalog = isPublishedDatabase(db);
 #else
         const bool managed_by_shared_catalog = false;
 #endif
@@ -1200,6 +1416,24 @@ std::unique_lock<SharedMutex> DatabaseCatalog::getExclusiveDDLGuardForDatabase(c
     return std::unique_lock{getDatabaseGuard(database).database_ddl_mutex};
 }
 
+#if CLICKHOUSE_CLOUD
+DDLGuardPtr DatabaseCatalog::tryGetDDLGuard(const String & database, const String & table)
+{
+    std::unique_lock lock(ddl_guards_mutex);
+    /// TSA does not support unique_lock
+    DatabaseGuard & db_guard = TSA_SUPPRESS_WARNING_FOR_WRITE(ddl_guards).try_emplace(database).first->second;
+    auto guard = std::make_unique<DDLGuard>(db_guard.table_guards, db_guard.database_ddl_mutex, std::move(lock), table, std::try_to_lock);
+    if (!guard->isAcquired())
+        return nullptr;
+    return guard;
+}
+
+std::unique_lock<SharedMutex> DatabaseCatalog::tryGetExclusiveDDLGuardForDatabase(const String & database)
+{
+    return std::unique_lock{getDatabaseGuard(database).database_ddl_mutex, std::try_to_lock};
+}
+#endif
+
 std::unique_lock<SharedMutex> DatabaseCatalog::getLockForDropDatabase(const String & database)
 {
     return std::unique_lock{getDatabaseGuard(database).restart_replica_mutex};
@@ -1240,8 +1474,24 @@ StoragePtr DatabaseCatalog::getTable(const StorageID & table_id, ContextPtr loca
     return table;
 }
 
+#if CLICKHOUSE_CLOUD
+DatabaseAndTable DatabaseCatalog::tryGetTableFromIntentions(const StorageID & table_id, const ContextPtr & local_context) const
+{
+    if (!SharedDatabaseCatalog::initialized())
+        return {};
+    auto table = SharedDatabaseCatalog::instance().tryGetStorageFromIntentions(table_id, local_context);
+    if (!table)
+        return {};
+    return {tryGetDatabase(table->getStorageID().getDatabaseName()), table};
+}
+#endif
+
 StoragePtr DatabaseCatalog::tryGetTable(const StorageID & table_id, ContextPtr local_context) const
 {
+#if CLICKHOUSE_CLOUD
+    if (auto res = tryGetTableFromIntentions(table_id, local_context); res.second)
+        return res.second;
+#endif
     return local_context->hasQueryContext() ?
         local_context->getQueryContext()->getOrCacheStorage(table_id, [&](){ return getTableImpl(table_id, local_context, nullptr); }).second :
         getTableImpl(table_id, local_context, nullptr).second;
@@ -1249,6 +1499,10 @@ StoragePtr DatabaseCatalog::tryGetTable(const StorageID & table_id, ContextPtr l
 
 DatabaseAndTable DatabaseCatalog::getDatabaseAndTable(const StorageID & table_id, ContextPtr local_context) const
 {
+#if CLICKHOUSE_CLOUD
+    if (auto res = tryGetTableFromIntentions(table_id, local_context); res.second)
+        return res;
+#endif
     std::optional<Exception> exc;
     auto res = local_context->hasQueryContext() ?
         local_context->getQueryContext()->getOrCacheStorage(table_id, [&](){ return getTableImpl(table_id, local_context, &exc); }) :
@@ -1260,6 +1514,10 @@ DatabaseAndTable DatabaseCatalog::getDatabaseAndTable(const StorageID & table_id
 
 DatabaseAndTable DatabaseCatalog::tryGetDatabaseAndTable(const StorageID & table_id, ContextPtr local_context) const
 {
+#if CLICKHOUSE_CLOUD
+    if (auto res = tryGetTableFromIntentions(table_id, local_context); res.second)
+        return res;
+#endif
     return local_context->hasQueryContext() ?
         local_context->getQueryContext()->getOrCacheStorage(table_id, [&](){ return getTableImpl(table_id, local_context, nullptr); }) :
         getTableImpl(table_id, local_context, nullptr);
@@ -2141,7 +2399,7 @@ static void maybeUnlockUUID(UUID uuid)
         return;
 
     chassert(DatabaseCatalog::instance().hasUUIDMapping(uuid));
-    auto db_and_table = DatabaseCatalog::instance().tryGetByUUID(uuid);
+    auto db_and_table = DatabaseCatalog::instance().tryGetRawMapping(uuid);
     if (!db_and_table.first && !db_and_table.second)
     {
         DatabaseCatalog::instance().removeUUIDMappingFinally(uuid);
@@ -2216,6 +2474,55 @@ DDLGuard::DDLGuard(Map & map_, SharedMutex & db_mutex_, std::unique_lock<std::mu
     }
 }
 
+#if CLICKHOUSE_CLOUD
+DDLGuard::DDLGuard(
+    Map & map_, SharedMutex & db_mutex_, std::unique_lock<std::mutex> guards_lock_, const String & elem, std::try_to_lock_t)
+    : map(map_), db_mutex(db_mutex_), guards_lock(std::move(guards_lock_))
+{
+    it = map.emplace(elem, Entry{std::make_unique<std::mutex>(), 0}).first;
+    ++it->second.counter;
+    /// The counter keeps the entry. The other locks are never taken under this one: releaseTableLock takes it under them.
+    guards_lock.unlock();
+    is_database_guard = elem.empty();
+    table_lock = std::unique_lock(*it->second.mutex, std::try_to_lock);
+    is_acquired = table_lock.owns_lock() && (is_database_guard || db_mutex.try_lock_shared());
+    if (is_acquired)
+        return;
+
+    if (table_lock.owns_lock())
+        table_lock.unlock();
+    table_lock = {};
+    table_lock_removed = true;
+    guards_lock.lock();
+    if (--it->second.counter == 0)
+        map.erase(it);
+    guards_lock.unlock();
+}
+#endif
+
+#if CLICKHOUSE_CLOUD && defined(DEBUG_OR_SANITIZER_BUILD)
+static const std::shared_ptr<std::atomic<size_t>> & getHeldDDLGuardsOfThisThread()
+{
+    static thread_local const auto counter = std::make_shared<std::atomic<size_t>>(0);
+    return counter;
+}
+
+DDLGuard::HeldCounter::HeldCounter() : counter(getHeldDDLGuardsOfThisThread())
+{
+    ++*counter;
+}
+
+DDLGuard::HeldCounter::~HeldCounter()
+{
+    --*counter;
+}
+
+size_t DDLGuard::getNumberHeldByThisThread()
+{
+    return *getHeldDDLGuardsOfThisThread();
+}
+#endif
+
 void DDLGuard::releaseTableLock() noexcept
 {
     if (table_lock_removed)
@@ -2232,7 +2539,7 @@ void DDLGuard::releaseTableLock() noexcept
 
 DDLGuard::~DDLGuard()
 {
-    if (!is_database_guard)
+    if (!is_database_guard && is_acquired)
         db_mutex.unlock_shared();
     releaseTableLock();
 }

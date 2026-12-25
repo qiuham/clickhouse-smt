@@ -1,15 +1,12 @@
 #include <Interpreters/SharedCatalogDependencies.h>
 
-#include <Core/Defines.h>
 #include <Core/QualifiedTableName.h>
 #include <Databases/DDLDependencyVisitor.h>
 #include <Databases/DDLLoadingDependencyVisitor.h>
 #include <IO/WriteHelpers.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/SharedCatalogInspection.h>
-#include <Parsers/ASTCreateQuery.h>
-#include <Parsers/ParserCreateQuery.h>
-#include <Parsers/parseQuery.h>
+#include <Interpreters/SharedCatalogPublished.h>
 #include <Common/ErrorCodes.h>
 #include <Common/Exception.h>
 #include <Common/quoteString.h>
@@ -39,15 +36,9 @@ String getFullName(const QualifiedTableName & name)
     return backQuote(name.database) + "." + backQuote(name.table);
 }
 
-TableNamesSet getDependencies(const ContextPtr & global_context, const QualifiedTableName & table, const String & create_query)
+TableNamesSet getDependencies(const ContextPtr & global_context, const QualifiedTableName & table, const CatalogRecord & record)
 {
-    ParserCreateQuery parser;
-    const auto ast = parseQuery(parser, create_query, /*max_query_size=*/ 0, DBMS_DEFAULT_MAX_PARSER_DEPTH, DBMS_DEFAULT_MAX_PARSER_BACKTRACKS);
-    /// The definition has neither the database nor the name (getObjectDefinitionFromCreateQuery).
-    auto & create = ast->as<ASTCreateQuery &>();
-    create.setDatabase(table.database);
-    create.setTable(table.table);
-
+    const auto ast = parseCatalogDefinition(record, table.database);
     /// The databases of the catalog may not exist in this process.
     auto dependencies = getDependenciesFromCreateQuery(
         global_context, table, ast, /*current_database=*/ table.database, /*can_throw=*/ true, /*validate_current_database=*/ false).dependencies;
@@ -96,7 +87,7 @@ std::vector<CatalogDependent> findCatalogDependents(const ContextPtr & context, 
         const QualifiedTableName other_name{other_database->record.name, record.name};
         try
         {
-            for (const auto & dependency : getDependencies(context->getGlobalContext(), other_name, record.create_query))
+            for (const auto & dependency : getDependencies(context->getGlobalContext(), other_name, record))
             {
                 if (dependency.database != database->record.name || (are_tables_known && !names.contains(dependency)))
                     continue;

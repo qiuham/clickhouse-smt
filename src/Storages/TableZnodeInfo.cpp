@@ -12,6 +12,11 @@
 #include <Core/UUID.h>
 #include <base/hex.h>
 
+#include "config.h"
+#if CLICKHOUSE_CLOUD
+#include <Interpreters/SharedCatalogDDL.h>
+#endif
+
 #include <optional>
 
 namespace DB
@@ -121,6 +126,30 @@ void checkPathComponents(ZnodeString what, const String & str)
     }
 }
 
+#if CLICKHOUSE_CLOUD
+/// A table of the Shared Catalog that exists: it stays where its record says. Its path is not expanded at all, because the server that has
+/// created the table may have macros that this one does not have.
+TableZnodeInfo resolveReplayedTable(
+    const SharedCatalogDDL & ddl, const String & requested_path, const String & requested_replica_name, const StorageID & table_id,
+    const ContextPtr & context)
+{
+    TableZnodeInfo res;
+    res.path = ddl.getInstanceOfReplayedTable(table_id).zookeeper_path;
+    res.full_path = res.path;
+    res.path_prefix_for_drop = res.path;
+    res.full_path_for_metadata = requested_path;
+    res.replica_name_for_metadata = requested_replica_name;
+    if (requested_path.contains("{uuid}"))
+        res.renaming_restrictions = RenamingRestrictions::ALLOW_PRESERVING_UUID;
+
+    Macros::MacroExpansionInfo info;
+    info.table_id = table_id;
+    info.table_id.uuid = UUIDHelpers::Nil;
+    res.replica_name = context->getMacros()->expand(ddl.expandPathMacros(requested_replica_name), info);
+    return res;
+}
+#endif
+
 }
 
 TableZnodeInfo TableZnodeInfo::resolve(
@@ -129,7 +158,20 @@ TableZnodeInfo TableZnodeInfo::resolve(
     const ContextPtr & context, bool validate_substitutions)
 {
     bool is_on_cluster = context->isDDLOrOnClusterInternal();
-    bool is_replicated_database = context->isDDLOrOnClusterInternal() &&
+#if CLICKHOUSE_CLOUD
+    /// The database of a table that is created by its record may not be there yet.
+    const auto shared_catalog_ddl = context->getSharedCatalogDDL();
+    if (shared_catalog_ddl)
+    {
+        checkReplicaNameArgumentInSharedDatabase(requested_replica_name);
+        if (!shared_catalog_ddl->is_initial)
+            return resolveReplayedTable(*shared_catalog_ddl, requested_path, requested_replica_name, table_id, context);
+    }
+    const bool is_shared_database = shared_catalog_ddl != nullptr;
+#else
+    const bool is_shared_database = false;
+#endif
+    bool is_replicated_database = context->isDDLOrOnClusterInternal() && !is_shared_database &&
         DatabaseCatalog::instance().getDatabase(table_id.database_name)->getEngineName() == "Replicated";
 
     /// Allow implicit {uuid} macros only for zookeeper_path in ON CLUSTER queries
@@ -195,6 +237,14 @@ TableZnodeInfo TableZnodeInfo::resolve(
         info.shard = getReplicatedDatabaseShardName(database);
         info.replica = getReplicatedDatabaseReplicaName(database);
     }
+#if CLICKHOUSE_CLOUD
+    /// Not by `info`: the macros in the configuration of the server take precedence over it.
+    if (shared_catalog_ddl)
+    {
+        res.full_path = shared_catalog_ddl->expandPathMacros(res.full_path);
+        res.replica_name = shared_catalog_ddl->expandPathMacros(res.replica_name);
+    }
+#endif
     if (!allow_uuid_macro)
         info.table_id.uuid = UUIDHelpers::Nil;
     Macros::MacroExpansionInfo replica_info = info;

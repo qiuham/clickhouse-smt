@@ -6,6 +6,7 @@
 #include <Interpreters/executeDDLQueryOnCluster.h>
 #include <Interpreters/InterpreterFactory.h>
 #include <Interpreters/InterpreterDropQuery.h>
+#include <Interpreters/SharedDatabaseCatalog.h>
 #include <Interpreters/ExternalDictionariesLoader.h>
 #include <Interpreters/QueryLog.h>
 #include <IO/SharedThreadPools.h>
@@ -482,6 +483,14 @@ BlockIO InterpreterDropQuery::executeToDatabaseImpl(const ASTDropQuery & query, 
     bool truncate = query.kind == ASTDropQuery::Kind::Truncate;
 
     getContext()->checkAccess(AccessType::DROP_DATABASE, database_name);
+
+#if CLICKHOUSE_CLOUD
+    if (SharedDatabaseCatalog::shouldReplicateQuery(getContext(), current_query_ptr))
+    {
+        ddl_guard.reset();
+        return SharedDatabaseCatalog::instance().tryExecuteDDLQuery(current_query_ptr, getContext());
+    }
+#endif
 
     auto * const db_replicated = dynamic_cast<DatabaseReplicated *>(database.get());
     if (truncate && db_replicated)

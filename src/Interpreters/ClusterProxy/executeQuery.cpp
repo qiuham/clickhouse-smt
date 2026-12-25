@@ -829,7 +829,12 @@ static std::vector<bool> getActiveReplicasForParallelReplicas(const ContextPtr &
         const String & catalog_cluster_name = SharedDatabaseCatalog::instance().getClusterName();
         if (cluster_name == catalog_cluster_name
             || cluster_name == SharedDatabaseCatalog::ALL_GROUPS_CLUSTER_PREFIX + catalog_cluster_name)
-            replicas_info = SharedDatabaseCatalog::instance().getClusterWithReplicasInfo(cluster_name).second;
+        {
+            /// As for a `Replicated` database below: a configured cluster may have the same name.
+            auto [catalog_cluster, catalog_replicas_info] = SharedDatabaseCatalog::instance().getClusterWithReplicasInfo(cluster_name);
+            if (catalog_cluster == cluster)
+                replicas_info = std::move(catalog_replicas_info);
+        }
     }
 #endif
     if (replicas_info.replicas.empty())

@@ -85,6 +85,9 @@ public:
     void mutate(const MutationCommands & commands, ContextPtr context) override;
 
     void renameInMemory(const StorageID & new_table_id) override;
+#if CLICKHOUSE_CLOUD
+    void finishRenameInMemory(const StorageID & old_table_id) override;
+#endif
 
     void startup() override;
     void flushAndPrepareForShutdown() override;

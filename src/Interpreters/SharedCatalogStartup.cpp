@@ -1,12 +1,24 @@
 #include <Interpreters/SharedCatalogStartup.h>
 
+#include <Databases/DatabaseOnDisk.h>
+#include <Disks/IDisk.h>
 #include <IO/WriteHelpers.h>
+#include <Interpreters/Context.h>
+#include <Interpreters/DatabaseCatalog.h>
+#include <Parsers/ASTCreateQuery.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
+#include <Common/escapeForFileName.h>
+#include <Common/logger_useful.h>
 
 #include <algorithm>
+#include <filesystem>
+#include <map>
+#include <optional>
 #include <unordered_map>
 
 #include <fmt/format.h>
+
+namespace fs = std::filesystem;
 
 
 namespace DB
@@ -22,6 +34,41 @@ UUID startSharedCatalog(
     replica.activate(is_cancelled);
     fetcher.fetchNow();
     return catalog_uuid;
+}
+
+std::vector<CatalogLocalDatabase> readCatalogLocalDatabases(const ContextPtr & context)
+{
+    const auto log = getLogger("SharedCatalogStartup");
+    const auto disk = context->getDatabaseDisk();
+    const auto metadata_path = DatabaseCatalog::getMetadataDirPath();
+    std::vector<CatalogLocalDatabase> databases;
+    if (!disk->existsDirectory(metadata_path))
+        return databases;
+
+    /// The same files as in loadMetadata. A database of an old version may have only a directory.
+    std::map<String, std::optional<fs::path>> found;
+    for (const auto it = disk->iterateDirectory(metadata_path); it->isValid(); it->next())
+    {
+        auto path = fs::path(it->path());
+        if (path.filename().empty())
+            path = path.parent_path();
+        if (disk->isSymlinkSupported() && disk->isSymlink(path))
+            found.try_emplace(unescapeForFileName(path.filename()), std::nullopt);
+        else if (path.extension() == ".sql" && !disk->existsDirectory(path))
+            found[unescapeForFileName(path.stem())] = path;
+    }
+
+    for (const auto & [name, path] : found)
+    {
+        if (DatabaseCatalog::isPredefinedDatabase(name))
+            continue;
+        CatalogLocalDatabase database{.name = name};
+        if (path)
+            if (const auto ast = DatabaseOnDisk::parseQueryFromMetadata(log, context, disk, *path))
+                database.uuid = ast->as<const ASTCreateQuery &>().uuid;
+        databases.push_back(std::move(database));
+    }
+    return databases;
 }
 
 std::vector<String> findCatalogLocalConflicts(const std::vector<CatalogLocalDatabase> & local_databases, const CatalogTargetState & state)

@@ -26,6 +26,10 @@
 #include <Interpreters/InterpreterSelectQueryAnalyzer.h>
 #include <Interpreters/InterpreterSetQuery.h>
 #include <Interpreters/TemporaryReplaceTableName.h>
+#include "config.h"
+#if CLICKHOUSE_CLOUD
+#include <Interpreters/SharedCatalogDDL.h>
+#endif
 #include <Interpreters/getHeaderForProcessingStage.h>
 #include <Interpreters/getTableExpressions.h>
 #include <Interpreters/executeQuery.h>
@@ -178,9 +182,23 @@ StorageMaterializedView::StorageMaterializedView(
                                                                      storage_metadata.columns,
                                                                      {},
                                                                      local_context->getGlobalContext());
+    bool is_shared_catalog_query = false;
+    /// The view is created by its record: its inner table has a record of its own, and its database may not be there yet.
+    bool is_shared_catalog_replay = false;
+#if CLICKHOUSE_CLOUD
+    if (const auto & shared_catalog_ddl = local_context->getSharedCatalogDDL())
+    {
+        is_shared_catalog_query = true;
+        is_shared_catalog_replay = !shared_catalog_ddl->is_initial;
+    }
+#endif
+
     /// Use the database where the materialized view is created to resolve nested views
     ContextMutablePtr mv_db_context = Context::createCopy(local_context);
-    mv_db_context->setCurrentDatabase(table_id_.database_name);
+    if (is_shared_catalog_replay)
+        mv_db_context->setCurrentDatabaseUnchecked(table_id_.database_name);
+    else
+        mv_db_context->setCurrentDatabase(table_id_.database_name);
 
     auto select = SelectQueryDescription::getSelectQueryFromASTForMatView(query.select->clone(), query.refresh_strategy != nullptr, mv_db_context);
     if (mode == LoadingStrictnessLevel::CREATE && !query.refresh_strategy && selectReadsView(table_id_, select.select_query, mv_db_context))
@@ -210,8 +228,8 @@ StorageMaterializedView::StorageMaterializedView(
     if (point_to_itself_by_uuid || point_to_itself_by_name)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Materialized view {} cannot point to itself", table_id_.getFullTableName());
 
-    auto db_engine = DatabaseCatalog::instance().getDatabase(table_id_.database_name)->getEngineName();
-    bool is_replicated_db = db_engine == "Replicated";
+    bool is_replicated_db = !is_shared_catalog_query
+        && DatabaseCatalog::instance().getDatabase(table_id_.database_name)->getEngineName() == "Replicated";
 
     if (query.refresh_strategy)
     {
@@ -314,7 +332,7 @@ StorageMaterializedView::StorageMaterializedView(
     {
         target_table_id = to_table_id;
     }
-    else if (mode >= LoadingStrictnessLevel::ATTACH)
+    else if (mode >= LoadingStrictnessLevel::ATTACH || is_shared_catalog_replay)
     {
         /// If there is an ATTACH request, then the internal table must already be created.
         target_table_id = StorageID(getStorageID().database_name, generateInnerTableName(getStorageID()), to_inner_uuid);
@@ -363,7 +381,9 @@ StorageMaterializedView::StorageMaterializedView(
         create_interpreter.execute();
 
         if (fixed_uuid)
-            target_table_id = DatabaseCatalog::instance().getTable({db_name, inner_name}, getContext())->getStorageID();
+            /// A table that the Shared Catalog is creating can be seen only by its query.
+            target_table_id = DatabaseCatalog::instance().getTable(
+                {db_name, inner_name}, is_shared_catalog_query ? ContextPtr(create_context) : ContextPtr(getContext()))->getStorageID();
         else
             target_table_id = StorageID(db_name, inner_name);
     }
@@ -952,9 +972,22 @@ void StorageMaterializedView::renameInMemory(const StorageID & new_table_id)
         updateTargetTableId(new_table_id.database_name, std::nullopt);
     }
 
+#if CLICKHOUSE_CLOUD
+    if (is_managed_by_shared_catalog)
+        return;   /// See finishRenameInMemory.
+#endif
+
     if (refresher)
         refresher->rename(new_table_id, getTargetTableId());
 }
+
+#if CLICKHOUSE_CLOUD
+void StorageMaterializedView::finishRenameInMemory(const StorageID &)
+{
+    if (refresher)
+        refresher->rename(getStorageID(), getTargetTableId());
+}
+#endif
 
 void StorageMaterializedView::startup()
 {
@@ -978,6 +1011,12 @@ void StorageMaterializedView::flushAndPrepareForShutdown()
 
 void StorageMaterializedView::shutdown(bool)
 {
+#if CLICKHOUSE_CLOUD
+    /// The dependencies are by name. This view may be shut down after another one has got its name, whose dependency must stay.
+    if (is_managed_by_shared_catalog)
+        return;
+#endif
+
     auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), false);
     const auto & select_query = metadata_snapshot->getSelectQuery();
     /// Make sure the dependency is removed after DETACH TABLE

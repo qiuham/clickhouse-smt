@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Interpreters/Context_fwd.h>
 #include <Interpreters/SharedCatalogReplica.h>
 #include <Interpreters/SharedCatalogState.h>
 #include <Interpreters/SharedCatalogStateFetcher.h>
@@ -14,9 +15,6 @@
 namespace DB
 {
 
-/// S1 gives only these functions, nothing calls them yet. S2 calls them from the start of the server, between the scan of `metadata/*.sql` and
-/// loadMetadata, and stops the fetcher at the shutdown; it also publishes the state and writes the version of this replica afterwards.
-
 /// The third step of the start of a server (G23 design 4.8): checks Keeper, creates the root if it is not there, registers the replica and
 /// reads the whole state. Nothing is published yet, so the conflicts below can still stop the server. Throws if the catalog is unavailable:
 /// the server must not start then. Returns the UUID of the catalog.
@@ -30,6 +28,9 @@ struct CatalogLocalDatabase
     /// Nil if it has none.
     UUID uuid{};
 };
+
+/// All of them except the predefined ones, without loading anything.
+std::vector<CatalogLocalDatabase> readCatalogLocalDatabases(const ContextPtr & context);
 
 /// The databases of this server that have the same name or the same UUID as something in the catalog. If there are any, the server must
 /// not start: neither of the two can be chosen.

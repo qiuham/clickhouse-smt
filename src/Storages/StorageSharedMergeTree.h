@@ -13,6 +13,7 @@
 #include <Storages/SharedMergeTree/MergeMutateIntention.h>
 #include <Storages/SharedMergeTree/ReduceBlockingPartsTask.h>
 #include <Storages/SharedMergeTree/MergeWorker.h>
+#include <Storages/SharedMergeTree/SharedCatalogTable.h>
 #include <Storages/SharedMergeTree/OutdatedPartsQuorumThread.h>
 #include <Storages/SharedMergeTree/PartsKillerThread.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartCheckThread.h>
@@ -187,7 +188,9 @@ public:
         std::unique_ptr<MergeTreeSettings> settings_,
         const SnapshotMountProvenancePtr & snapshot_mount_provenance = nullptr,
         /// The CREATE was executed by another replica of the Replicated database before.
-        bool is_ddl_replay = false);
+        bool is_ddl_replay = false,
+        /// Only for a table of a Shared database.
+        SharedCatalogTablePtr catalog_table_ = nullptr);
 
     ~StorageSharedMergeTree() override;
 
@@ -313,6 +316,11 @@ public:
     void forgetPartUnlocked(const DataPartPtr & part, DataPartsLock & parts_lock);
     /// Forgets (in memory only) the Outdated parts older than `old_parts_lifetime`.
     void forgetOldOutdatedParts();
+
+    /// The Shared Catalog has lost its session, and with it the right to the replica name: another server may take it at any moment. Whatever
+    /// the session of the table itself is, the table is partially shut down when this returns, and stays so until the name is restored.
+    void onReplicaNameLost();
+    void onReplicaNameRestored();
 
     ActionLock getActionLock(StorageActionBlockType action_type) override;
     void onActionLockRemove(StorageActionBlockType action_type) override;
@@ -557,7 +565,8 @@ private:
         std::shared_ptr<IDatabase> database;
         std::optional<LoadStatus> status;
     };
-    /// A non-blocking, exact-type Atomic/Replicated database startup query for recovery before replacing the local .sql.
+    /// A non-blocking, exact-type Atomic/Replicated database startup query for recovery before replacing the local .sql. A table of a
+    /// Shared database waits until it is published.
     DatabaseStartupState getDatabaseStartupState() const;
 
     /// Whether a patch part above the part (`partition_id`, `data_version`) is still unapplied (design 4.3 check 7), judged
@@ -784,10 +793,21 @@ private:
     String readPathOnDisk(const zkutil::ZooKeeperPtr & zookeeper);
     /// Compares the local structure with `{table}/metadata` and `{table}/columns`; returns the version of `metadata`.
     Int32 checkTableStructure(const zkutil::ZooKeeperPtr & zookeeper, const StorageMetadataPtr & metadata_snapshot, bool strict) const;
+    /// CREATE in a Shared database: the root is created together with the record in the catalog. Never joins a table that is there already.
+    String createCatalogTable(const StorageMetadataPtr & metadata_snapshot);
+    /// Every activation in a Shared database: this server must own the replica name. Registers the replica if it is not there, takes it over
+    /// from the previous server with this name. Returns false if the table must stay readonly for now.
+    bool prepareCatalogReplica(const zkutil::ZooKeeperPtr & zookeeper);
+    void registerCatalogReplica(const zkutil::ZooKeeperPtr & zookeeper);
+    bool ownsCatalogReplicaName() const { return !is_replica_name_lost && catalog_table->ownsReplicaName(); }
+    void takeOverCatalogReplica(
+        const zkutil::ZooKeeperPtr & zookeeper, const Coordination::Stat & replica_stat, const Coordination::Stat & creator_stat);
     /// Compares the local CREATE-query structure with one exact metadata + columns pair (an ALTER entry or the latest pair).
     bool tableStructureMatches(
         const StorageMetadataPtr & metadata_snapshot, const String & metadata_str, const String & columns_str) const;
-    void createReplica(const zkutil::ZooKeeperPtr & zookeeper, const StorageMetadataPtr & metadata_snapshot);
+    /// `is_structure_behind`: the structure in Keeper is newer than the local one, whose version is only a lower bound then.
+    void createReplica(
+        const zkutil::ZooKeeperPtr & zookeeper, const StorageMetadataPtr & metadata_snapshot, bool is_structure_behind = false);
     bool tryReleaseBlockNumberLock(const String & path, int64_t czxid, int64_t owner);
     /// Takes the mutex shared with the snapshot commits and refuses the DROP of a table with snapshot locks.
     std::unique_ptr<SnapshotCommitMutexGuard> lockSnapshotsForDrop(const zkutil::ZooKeeperPtr & zookeeper) const;
@@ -915,6 +935,10 @@ private:
     void checkNewStoragePolicy(const StoragePolicyPtr & new_storage_policy) const override;
 
     const TableZnodeInfo zookeeper_info;
+    /// nullptr: not in a Shared database.
+    const SharedCatalogTablePtr catalog_table;
+    /// Between onReplicaNameLost and onReplicaNameRestored.
+    std::atomic<bool> is_replica_name_lost {false};
 
     mutable std::mutex current_zookeeper_mutex;
     mutable zkutil::ZooKeeperPtr current_zookeeper TSA_GUARDED_BY(current_zookeeper_mutex);

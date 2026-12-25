@@ -12,9 +12,14 @@
 #include <Common/escapeForFileName.h>
 
 #include <boost/noncopyable.hpp>
+#include <boost/smart_ptr/atomic_shared_ptr.hpp>
+#include <boost/smart_ptr/shared_ptr.hpp>
 #include <Poco/Logger.h>
 
+#include "config.h"
+
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <list>
@@ -34,6 +39,10 @@ class Exception;
 class ColumnsDescription;
 struct ConstraintsDescription;
 class IDisk;
+#if CLICKHOUSE_CLOUD
+struct SharedCatalogSnapshot;
+struct SharedCatalogDiff;
+#endif
 
 using DatabasePtr = std::shared_ptr<IDatabase>;
 using DatabaseAndTable = std::pair<DatabasePtr, StoragePtr>;
@@ -133,6 +142,20 @@ public:
     DDLGuardPtr getDDLGuard(const String & database, const String & table, const IDatabase * expected_database);
     /// Get an object that protects the database from concurrent DDL queries all tables in the database
     std::unique_lock<SharedMutex> getExclusiveDDLGuardForDatabase(const String & database);
+#if CLICKHOUSE_CLOUD
+    /// The same, but they never wait: return nullptr, or a lock that is not owned, if somebody is in the way.
+    DDLGuardPtr tryGetDDLGuard(const String & database, const String & table);
+    std::unique_lock<SharedMutex> tryGetExclusiveDDLGuardForDatabase(const String & database);
+
+    /// The databases and tables of the Shared Catalog. They are found only there; `databases` has the databases as well, for those who list
+    /// them, and `uuid_map` has the UUIDs of the tables without the tables. nullptr if there is no catalog.
+    boost::shared_ptr<const SharedCatalogSnapshot> getSharedCatalogSnapshot() const;
+    /// Replaces the snapshot, and changes everything else that must agree with it, at one moment. Only memory is changed: nothing is shut
+    /// down, dropped or renamed here. If there is a database of this server with a name from `diff`, changes nothing and returns the name.
+    std::optional<String> publishSharedCatalog(const SharedCatalogDiff & diff, std::unique_ptr<const SharedCatalogSnapshot> snapshot);
+    /// Whether it is this very database that belongs to the catalog, and not another one with the same engine or name.
+    bool isPublishedDatabase(const DatabasePtr & database) const;
+#endif
 
     /// We need special synchronization between DROP/DETACH DATABASE and SYSTEM RESTART REPLICA
     /// because IStorage::flushAndPrepareForShutdown cannot be protected by DDLGuard (and a race with IStorage::startup is possible)
@@ -225,7 +248,10 @@ public:
 
     static String getPathForUUID(const UUID & uuid);
 
+    /// Never returns a database without a table for the UUID of a table, also if the table is not available.
     DatabaseAndTable tryGetByUUID(const UUID & uuid) const;
+    /// What is in the mapping itself. For the locks of the UUIDs.
+    DatabaseAndTable tryGetRawMapping(const UUID & uuid) const;
 
     String getPathForDroppedMetadata(const StorageID & table_id) const;
     String getPathForMetadata(const StorageID & table_id) const;
@@ -291,6 +317,16 @@ private:
     // make emplace(global_context_) compile with private constructor ¯\_(ツ)_/¯.
     static std::unique_ptr<DatabaseCatalog> database_catalog;
 
+#if CLICKHOUSE_CLOUD
+    /// A table that this very query is creating in the Shared Catalog. It is never put into the cache of the query.
+    DatabaseAndTable tryGetTableFromIntentions(const StorageID & table_id, const ContextPtr & local_context) const;
+    /// Looks for the table only in the Shared Catalog, by its UUID if there is one, otherwise by its name. nullopt: neither the table nor its
+    /// database is there. If there is no such table in the database, or it is not available, the table is nullptr, and in the latter case
+    /// `exception` says why.
+    std::optional<DatabaseAndTable> tryGetPublishedTable(
+        const StorageID & table_id, bool check_name, std::optional<Exception> * exception) const;
+#endif
+
     explicit DatabaseCatalog(ContextMutablePtr global_context_);
     void assertDatabaseDoesntExistUnlocked(const String & database_name) const TSA_REQUIRES(databases_mutex);
 
@@ -331,6 +367,13 @@ private:
     Databases databases_without_datalake_catalogs TSA_GUARDED_BY(databases_mutex);
     Databases databases_without_remote TSA_GUARDED_BY(databases_mutex);
     UUIDToStorageMap uuid_map;
+#if CLICKHOUSE_CLOUD
+    /// Replaced only under `databases_mutex`, but read without any mutex. It would be std::atomic<std::shared_ptr>, but libc++ does not have
+    /// it; as in EnabledQuota. load() copies the pointer under a spinlock of this very object; the old value is released outside of it.
+    boost::atomic_shared_ptr<const SharedCatalogSnapshot> shared_catalog_snapshot;
+    /// Without the catalog a lookup does not touch even that.
+    std::atomic<bool> has_shared_catalog_snapshot = false;
+#endif
 
     /// Referential dependencies between tables: table "A" depends on table "B"
     /// if the table "B" is referenced in the definition of the table "A".

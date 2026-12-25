@@ -4,6 +4,7 @@
 #include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/InterpreterFactory.h>
 #include <Interpreters/InterpreterRenameQuery.h>
+#include <Interpreters/SharedDatabaseCatalog.h>
 #include <Storages/IStorage.h>
 #include <Interpreters/executeDDLQueryOnCluster.h>
 #include <Interpreters/QueryLog.h>
@@ -46,6 +47,12 @@ BlockIO InterpreterRenameQuery::execute()
     }
 
     getContext()->checkAccess(getRequiredAccess(rename.database ? RenameType::RenameDatabase : RenameType::RenameTable));
+
+#if CLICKHOUSE_CLOUD
+    /// Before the guards are taken: the query waits for a thread that needs them. Also if only the new name is in a Shared database.
+    if (SharedDatabaseCatalog::shouldReplicateQuery(getContext(), query_ptr))
+        return SharedDatabaseCatalog::instance().tryExecuteDDLQuery(query_ptr, getContext());
+#endif
 
     String current_database = getContext()->getCurrentDatabase();
 

@@ -90,6 +90,7 @@
 #include <Interpreters/ProcessList.h>
 #include <Interpreters/executeQuery.h>
 #include <Interpreters/loadMetadata.h>
+#include <Interpreters/SharedDatabaseCatalog.h>
 #include <Interpreters/registerInterpreters.h>
 #include <Interpreters/JIT/CompiledExpressionCache.h>
 #include <Access/AccessControl.h>
@@ -3734,9 +3735,21 @@ try
         database_catalog.loadMarkedAsDroppedTables();
         database_catalog.createBackgroundTasks();
         /// Then, load remaining databases (some of them maybe be loaded asynchronously)
-        load_metadata_tasks = loadMetadata(global_context, default_database, server_settings[ServerSetting::async_load_databases]);
+        std::string local_default_database = default_database;
+#if CLICKHOUSE_CLOUD
+        /// Before the databases of this server are loaded: if they contradict the catalog, neither is shown. The default database may be there.
+        const bool has_shared_catalog = SharedDatabaseCatalog::isEnabled(config());
+        if (has_shared_catalog)
+            local_default_database = SharedDatabaseCatalog::initialize(global_context, default_database);
+#endif
+        load_metadata_tasks = loadMetadata(global_context, local_default_database, server_settings[ServerSetting::async_load_databases]);
         /// If we need to convert database engines, disable async tables loading
         convertDatabasesEnginesIfNeed(load_metadata_tasks, global_context);
+#if CLICKHOUSE_CLOUD
+        /// The tables of the catalog can use the tables of this server, but not the other way round.
+        if (has_shared_catalog)
+            SharedDatabaseCatalog::instance().loadTables();
+#endif
         database_catalog.startupBackgroundTasks();
         /// After loading validate that default database exists
         database_catalog.assertDatabaseExists(default_database);

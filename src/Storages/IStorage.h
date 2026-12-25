@@ -20,6 +20,7 @@
 #include <Common/TypePromotion.h>
 #include <DataTypes/Serializations/SerializationInfo.h>
 
+#include "config.h"
 #include <expected>
 #include <optional>
 #include <list>
@@ -550,6 +551,11 @@ public:
      * Can be called directly only from DatabaseAtomic.
      */
     virtual void renameInMemory(const StorageID & new_table_id);
+#if CLICKHOUSE_CLOUD
+    /// For a table of the Shared Catalog, whose name is changed together with everything else and under its locks: what renameInMemory must
+    /// not do then, because it notifies somebody or takes locks. Called afterwards without any lock.
+    virtual void finishRenameInMemory(const StorageID & /*old_table_id*/) {}
+#endif
 
     /** ALTER tables in the form of column changes that do not affect the change
       * to Storage or its parameters. Executes under alter lock (lockForAlter).
@@ -675,6 +681,10 @@ public:
     std::atomic<bool> is_dropped{false};
     std::atomic<bool> is_detached{false};
     std::atomic<bool> is_being_restarted{false};
+#if CLICKHOUSE_CLOUD
+    /// The dependencies between the tables, and the names, are maintained by the Shared Catalog, not by the table. Never goes back.
+    std::atomic<bool> is_managed_by_shared_catalog{false};
+#endif
 
     /** A list of tasks to check a validity of data.
       * Each IStorage implementation may interpret this task in its own way.

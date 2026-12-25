@@ -72,9 +72,6 @@ Coordination::Requests makeCatalogRegistrationRequests(
     size_t & active_request);
 
 /// The registration of this server under `replicas` (design 2.6). It never changes the global version of the catalog.
-///
-/// S1 gives only this class. Nothing in the server uses it yet: activate() at the start of the server, writeProgress() after a state is
-/// published and recoverCatalogSession() after the session is lost are connected in S2, together with the published snapshot.
 class CatalogReplica
 {
 public:
@@ -138,7 +135,26 @@ struct CatalogSessionRecovery
     std::function<void()> resume_tables;
 };
 
-/// Throws if something fails: it has to be repeated from the beginning, the tables stay stopped.
+/// Remembers that the recovery has begun until it is complete. The registration is only one of its steps: if a later one fails, the server is
+/// registered already, but the rest has to be done all the same. For one thread.
+class CatalogSessionWatch
+{
+public:
+    /// Recovers if the session is lost, or if the last recovery has failed. An exception of `recover` is thrown further.
+    void check(const std::function<bool()> & is_active, const std::function<void()> & recover)
+    {
+        if (!is_recovering && is_active())
+            return;
+        is_recovering = true;
+        recover();
+        is_recovering = false;
+    }
+
+private:
+    bool is_recovering = false;
+};
+
+/// Throws if something fails: it has to be repeated from the beginning (CatalogSessionWatch), the tables stay stopped.
 void recoverCatalogSession(
     const CatalogSession & session, CatalogReplica & replica, const CatalogSessionRecovery & recovery, const std::function<bool()> & is_cancelled);
 

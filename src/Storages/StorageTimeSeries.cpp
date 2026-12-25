@@ -4,6 +4,10 @@
 #include <DataTypes/DataTypeString.h>
 #include <Core/Settings.h>
 #include <Core/UUID.h>
+#include "config.h"
+#if CLICKHOUSE_CLOUD
+#include <Interpreters/SharedDatabaseCatalog.h>
+#endif
 #include <Interpreters/Context.h>
 #include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/InterpreterCreateQuery.h>
@@ -107,7 +111,13 @@ std::vector<StorageTimeSeries::Target> StorageTimeSeries::buildTargets(
             target.table_id.uuid = inner_table_uuid;
             target.is_inner_table = true;
 
-            if (mode <= LoadingStrictnessLevel::SECONDARY_CREATE)
+            bool need_create = mode <= LoadingStrictnessLevel::SECONDARY_CREATE;
+#if CLICKHOUSE_CLOUD
+            /// If the table is created by its record in the Shared Catalog, its inner tables have records of their own.
+            const auto & shared_catalog_ddl = local_context->getSharedCatalogDDL();
+            need_create &= !shared_catalog_ddl || shared_catalog_ddl->is_initial;
+#endif
+            if (need_create)
             {
                 /// Create the inner target table using the pre-computed inner columns from the create query.
                 auto * inner_columns = create_query.getTargetInnerColumns(target_kind);
@@ -243,7 +253,15 @@ StoragePtr StorageTimeSeries::getTargetTableImpl(ViewTarget::Kind target_kind, c
     /// For inner targets in Atomic databases `target.table_id` has a UUID but no name — look up directly by UUID.
     if (target.table_id.hasUUID())
     {
-        auto res = DatabaseCatalog::instance().tryGetByUUID(target.table_id.uuid).second;
+        StoragePtr res;
+#if CLICKHOUSE_CLOUD
+        /// It is not published yet while the query that creates it is running.
+        if (SharedDatabaseCatalog::initialized())
+            res = SharedDatabaseCatalog::instance().tryGetStorageFromIntentions(
+                StorageID("", "", target.table_id.uuid), local_context);
+        if (!res)
+#endif
+            res = DatabaseCatalog::instance().tryGetByUUID(target.table_id.uuid).second;
         if (!res && throw_if_not_found)
             throw Exception(ErrorCodes::UNKNOWN_TABLE, "The {} inner table {} for TimeSeries table {} doesn't exist",
                             target_kind, target.table_id.getNameForLogs(), getStorageID().getNameForLogs());

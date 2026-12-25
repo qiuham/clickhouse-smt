@@ -10,6 +10,7 @@
 #include <Storages/TableZnodeInfo.h>
 #include "config.h"
 #if CLICKHOUSE_CLOUD
+#include <Interpreters/SharedCatalogDDL.h>
 #include <Storages/StorageSharedMergeTree.h>
 #endif
 
@@ -292,7 +293,13 @@ static TableZnodeInfo extractZooKeeperPathAndReplicaNameFromEngineArgs(
 
     if (has_valid_arguments)
     {
-        bool is_replicated_database = local_context->isDDLOrOnClusterInternal() &&
+#if CLICKHOUSE_CLOUD
+        const auto shared_catalog_ddl = local_context->getSharedCatalogDDL();
+        const bool is_shared_database = shared_catalog_ddl != nullptr;
+#else
+        const bool is_shared_database = false;
+#endif
+        bool is_replicated_database = local_context->isDDLOrOnClusterInternal() && !is_shared_database &&
             DatabaseCatalog::instance().getDatabase(table_id.database_name)->getEngineName() == "Replicated";
 
         /// Get path and name from engine arguments
@@ -336,6 +343,12 @@ static TableZnodeInfo extractZooKeeperPathAndReplicaNameFromEngineArgs(
             ast_zk_path->value = server_settings[ServerSetting::default_replica_path];
             ast_replica_name->value = server_settings[ServerSetting::default_replica_name];
         }
+
+#if CLICKHOUSE_CLOUD
+        if (shared_catalog_ddl && shared_catalog_ddl->is_initial)
+            ast_replica_name->value
+                = shared_catalog_ddl->connection->settings.getReplicaNameArgument(ast_replica_name->value.safeGet<String>());
+#endif
 
         return expand_macro(ast_zk_path, ast_replica_name, ast_zk_path->value.safeGet<String>(), ast_replica_name->value.safeGet<String>());
     }
@@ -1275,7 +1288,8 @@ static StoragePtr create(const StorageFactory::Arguments & args)
             std::move(storage_settings),
             /// Only a table that is created now (RESTORE creates it with SECONDARY_CREATE): an attached one finds its source in Keeper.
             args.mode < LoadingStrictnessLevel::ATTACH ? args.getLocalContext()->getSnapshotMountProvenanceToPersist() : nullptr,
-            /*is_ddl_replay=*/ txn && !txn->isInitialQuery());
+            /*is_ddl_replay=*/ txn && !txn->isInitialQuery(),
+            args.getLocalContext()->getSharedCatalogDDL() ? args.getLocalContext()->getSharedCatalogDDL()->makeTable(args.table_id) : nullptr);
     }
 #endif
 

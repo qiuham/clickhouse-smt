@@ -43,6 +43,11 @@ public:
     /// The bound pooled session was renewed elsewhere (a fence): ask the restarting thread to run the normal
     /// readonly -> partialShutdown -> re-activate cycle for this table.
     void noteSessionLost();
+    /// Shuts the replica down now, not in the background: when it returns, nothing of an activation that was running is left. The table is
+    /// activated again as after a lost session.
+    void stopNow();
+    /// Lets the replica be activated again without waiting for the next attempt. Does nothing before the first one.
+    void resume();
 
     /// G11 (design 3.x): the value written into `is_active` and into the replica flags advertisement (the same session-wide
     /// identifier). The reconciliation task of the storage writes the advertisement with this value, so the advertisement and

@@ -29,10 +29,10 @@ constexpr UInt64 MAX_THREADS = 1000;
 
 constexpr auto REPLACE_ARGS_MACROS_SWITCH = "_functional_tests_helper_shared_catalog_replace_args_macros";
 
-constexpr std::array<std::string_view, 15> KNOWN_KEYS{
+constexpr std::array<std::string_view, 16> KNOWN_KEYS{
     "zookeeper_path", "cluster_name", "replica_name", "replica_group", "cluster_username", "cluster_password", "cluster_secret",
     "state_application_threads", "drop_local_threads", "drop_zookeeper_threads", "max_history_entries", "max_history_bytes",
-    "intention_timeout_seconds", "max_read_batch_entries", "max_read_batch_bytes"};
+    "intention_timeout_seconds", "max_read_batch_entries", "max_read_batch_bytes", "allow_static_cluster_with_same_name"};
 
 String getKey(std::string_view name)
 {
@@ -108,6 +108,7 @@ SharedCatalogSettings SharedCatalogSettings::load(const Poco::Util::AbstractConf
     settings.history_limits.max_bytes = loadNumber(config, "max_history_bytes", settings.history_limits.max_bytes, 1, 1ULL << 30);
     settings.intention_timeout_seconds = loadIntentionTimeout(config);
     settings.read_limits = loadReadLimits(config);
+    settings.allow_static_cluster_with_same_name = config.getBool(getKey("allow_static_cluster_with_same_name"), false);
     settings.replace_replica_name_arguments = config.has(REPLACE_ARGS_MACROS_SWITCH);
     return settings;
 }
@@ -130,7 +131,8 @@ std::map<String, String> SharedCatalogSettings::getPrintable() const
         {"max_history_bytes", std::to_string(history_limits.max_bytes)},
         {"intention_timeout_seconds", std::to_string(intention_timeout_seconds)},
         {"max_read_batch_entries", std::to_string(read_limits.max_entries)},
-        {"max_read_batch_bytes", std::to_string(read_limits.max_bytes)}};
+        {"max_read_batch_bytes", std::to_string(read_limits.max_bytes)},
+        {"allow_static_cluster_with_same_name", std::to_string(allow_static_cluster_with_same_name)}};
 }
 
 String SharedCatalogSettings::getReplicaNameArgument(const String & explicit_replica_name) const

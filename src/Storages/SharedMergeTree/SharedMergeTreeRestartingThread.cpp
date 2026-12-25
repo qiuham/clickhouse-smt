@@ -69,6 +69,27 @@ void SharedMergeTreeRestartingThread::noteSessionLost()
     task->schedule();
 }
 
+void SharedMergeTreeRestartingThread::stopNow()
+{
+    session_lost = true;
+    setReadonly(false);
+    /// An activation may be running: it is waited for, and what it has started is stopped again.
+    std::lock_guard lock(restart_mutex);
+    /// Before the first activation there is nothing to stop, and the task must not run before startup().
+    if (need_stop || first_time)
+        return;
+    session_lost = true;
+    partialShutdown();
+    task->schedule();
+}
+
+void SharedMergeTreeRestartingThread::resume()
+{
+    std::lock_guard lock(restart_mutex);
+    if (!need_stop && !first_time)
+        task->schedule();
+}
+
 int64_t SharedMergeTreeRestartingThread::restart()
 {
     /// The forced restart is serialized with the background activation (agy M3): set the replica readonly (so runImpl() does
@@ -248,6 +269,13 @@ SharedMergeTreeStartupResult SharedMergeTreeRestartingThread::runImpl(bool user_
         /// The host of the replica is known now, so the pin is not taken for a leftover of an interrupted creation any more.
         storage.snapshot_mount_creating_node.reset();
         storage.snapshot_mount_broken = false;
+    }
+    /// The name of the replica may have been lost while the replica was being activated.
+    if (storage.catalog_table && !storage.ownsCatalogReplicaName())
+    {
+        LOG_WARNING(log, "This server is not registered in the Shared Catalog any more, the replica is not activated");
+        partialShutdown();
+        return SharedMergeTreeStartupResult::Failed;
     }
     setNotReadonly();
 
@@ -450,6 +478,9 @@ void SharedMergeTreeRestartingThread::activateReplica()
     /// The instances of the table and of the replica that were just checked (loadReplicaFromKeeper).
     ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(storage.zookeeper_path, -1, storage.table_czxid));
     ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(storage.replica_path, -1, storage.replica_czxid));
+    /// Exactly one server may have the name of the replica, also if the previous one comes back at this very moment (G23 design 4.7).
+    if (storage.catalog_table)
+        storage.catalog_table->addRegistrationChecks(zookeeper, ops);
     /// Exactly one of the activation and the cleanup of a leftover pin succeeds (6c design 5.6).
     if (storage.isSnapshotMount())
         ops.emplace_back(storage.makeCheckSnapshotMountPinRequest());

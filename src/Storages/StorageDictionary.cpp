@@ -316,6 +316,12 @@ void StorageDictionary::renameInMemory(const StorageID & new_table_id)
         remove_repository_callback = external_dictionaries_loader.addConfigRepository(std::move(repository));
         /// Dictionary will be now reloaded lazily.
     }
+#if CLICKHOUSE_CLOUD
+    else if (is_managed_by_shared_catalog)
+    {
+        /// See finishRenameInMemory.
+    }
+#endif
     else
     {
         /// For an atomic database dictionaries are identified inside the ExternalLoader by UUID,
@@ -325,6 +331,14 @@ void StorageDictionary::renameInMemory(const StorageID & new_table_id)
 
     dictionary_name = new_table_id.getFullNameNotQuoted();
 }
+
+#if CLICKHOUSE_CLOUD
+void StorageDictionary::finishRenameInMemory(const StorageID & old_table_id)
+{
+    if (location == Location::SameDatabaseAndNameAsDictionary)
+        getContext()->getExternalDictionariesLoader().reloadConfig(old_table_id.getInternalDictionaryName());
+}
+#endif
 
 void StorageDictionary::checkAlterIsPossible(const AlterCommands & commands, ContextPtr /* context */) const
 {

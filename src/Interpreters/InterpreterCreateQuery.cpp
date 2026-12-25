@@ -89,6 +89,9 @@
 #include <Interpreters/AddDefaultDatabaseVisitor.h>
 #include <Interpreters/parseColumnsListForTableFunction.h>
 #include <Interpreters/TemporaryReplaceTableName.h>
+#if CLICKHOUSE_CLOUD
+#include <Interpreters/SharedDatabaseCatalog.h>
+#endif
 
 #include <Access/Common/AccessRightsElement.h>
 
@@ -338,6 +341,15 @@ BlockIO InterpreterCreateQuery::createDatabase(ASTCreateQuery & create)
                             "The limit (server configuration parameter `max_database_num_to_throw`) is set to {}, the current number of databases is {}",
                             db_num_limit, db_count);
     }
+
+#if CLICKHOUSE_CLOUD
+    /// Nothing of a database of the Shared Catalog is created on this server here. Not for the databases that are loaded or replayed.
+    if (!internal && !is_metadata_replay && !create.attach && SharedDatabaseCatalog::shouldCreateDatabase(getContext(), create))
+    {
+        guard.reset();
+        return SharedDatabaseCatalog::instance().tryExecuteDDLQuery(query_ptr, getContext());
+    }
+#endif
 
     auto default_db_disk = getContext()->getDatabaseDisk();
 
@@ -2203,7 +2215,12 @@ void InterpreterCreateQuery::assertOrSetUUID(ASTCreateQuery & create, const Data
     bool from_path = create.has_attach_from_path;
     bool is_on_cluster = getContext()->isDDLOrOnClusterInternal();
 
-    if (database->getEngineName() == "Replicated" && create.uuid != UUIDHelpers::Nil && !is_replicated_database_internal && !internal && !is_on_cluster && !create.attach)
+    bool restricts_explicit_uuid = database->getEngineName() == "Replicated";
+#if CLICKHOUSE_CLOUD
+    restricts_explicit_uuid |= DatabaseCatalog::instance().isPublishedDatabase(database);
+#endif
+
+    if (restricts_explicit_uuid && create.uuid != UUIDHelpers::Nil && !is_replicated_database_internal && !internal && !is_on_cluster && !create.attach)
     {
         if (getContext()->getSettingsRef()[Setting::database_replicated_allow_explicit_uuid] == 0)
         {
@@ -2238,7 +2255,12 @@ void InterpreterCreateQuery::assertOrSetUUID(ASTCreateQuery & create, const Data
 
     if (database->getUUID() != UUIDHelpers::Nil)
     {
-        if (create.attach && !from_path && create.uuid == UUIDHelpers::Nil)
+#if CLICKHOUSE_CLOUD
+        const bool is_shared_database = DatabaseCatalog::instance().isPublishedDatabase(database);
+#else
+        const bool is_shared_database = false;
+#endif
+        if (create.attach && !from_path && create.uuid == UUIDHelpers::Nil && !is_shared_database)
         {
             throw Exception(ErrorCodes::INCORRECT_QUERY,
                             "Incorrect ATTACH {} query for Atomic database engine. "
@@ -2816,7 +2838,11 @@ BlockIO InterpreterCreateQuery::createTable(ASTCreateQuery & create)
     source_ddl_guard.reset();
 
     /// If table has dependencies - add them to the graph
-    addTableDependencies(create, query_ptr, getContext());
+#if CLICKHOUSE_CLOUD
+    /// A table of the Shared Catalog is not visible yet, and its dependencies are published together with it.
+    if (!getContext()->getSharedCatalogDDL())
+#endif
+        addTableDependencies(create, query_ptr, getContext());
     return fillTableIfNeeded(create);
 }
 
@@ -2876,7 +2902,12 @@ try
 }
 catch (...)
 {
-    if (mode <= LoadingStrictnessLevel::CREATE)
+    bool need_drop = mode <= LoadingStrictnessLevel::CREATE;
+#if CLICKHOUSE_CLOUD
+    /// What is shared is removed by the catalog.
+    need_drop &= !context->getSharedCatalogDDL();
+#endif
+    if (need_drop)
     {
         try
         {
@@ -3073,9 +3104,19 @@ bool InterpreterCreateQuery::doCreateTable(ASTCreateQuery & create,
     /// so we need to check whether the query is initial through getZooKeeperMetadataTransaction()->isInitialQuery()
     bool is_initial_query = !getContext()->isDDLOrOnClusterInternal() ||
                             (getContext()->getZooKeeperMetadataTransaction() && getContext()->getZooKeeperMetadataTransaction()->isInitialQuery());
+#if CLICKHOUSE_CLOUD
+    const auto shared_catalog_ddl = getContext()->getSharedCatalogDDL();
+    is_initial_query |= shared_catalog_ddl && shared_catalog_ddl->is_initial;
+#endif
     bool is_predefined_database = DatabaseCatalog::isPredefinedDatabase(create.getDatabase());
     if (!internal && is_initial_query && !is_predefined_database)
         throwIfTooManyEntities(create);
+
+#if CLICKHOUSE_CLOUD
+    /// The UUID stays locked until the table is published or given up, not until the end of this function.
+    if (shared_catalog_ddl)
+        SharedDatabaseCatalog::instance().beginObject(getContext(), query_ptr, std::move(uuid_lock));
+#endif
 
     StoragePtr res;
     /// NOTE: CREATE query may be rewritten by Storage creator or table function

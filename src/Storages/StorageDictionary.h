@@ -98,6 +98,9 @@ public:
     void startup() override;
 
     void renameInMemory(const StorageID & new_table_id) override;
+#if CLICKHOUSE_CLOUD
+    void finishRenameInMemory(const StorageID & old_table_id) override;
+#endif
 
     void checkAlterIsPossible(const AlterCommands & commands, ContextPtr /* context */) const override;
 

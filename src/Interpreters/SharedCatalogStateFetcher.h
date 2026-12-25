@@ -74,8 +74,6 @@ struct CatalogStateSnapshot
   * If the state cannot be read, the catalog becomes unavailable: the last state stays, DDL queries are refused, and every minute there is
   * another round of attempts to read the whole state. If Keeper has an older state than this server, nothing is read any more until the server is restarted: somebody
   * must look at what has happened to the data of Keeper.
-  *
-  * S1 gives only this class. The server creates it, starts and stops it, publishes what `on_new_state` gets and calls setAppliedVersion in S2.
   */
 class CatalogStateFetcher
 {

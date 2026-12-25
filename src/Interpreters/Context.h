@@ -72,6 +72,7 @@ class ColumnsDescription;
 struct ContextSharedPart;
 #if CLICKHOUSE_CLOUD
 struct SnapshotMountProvenance;
+struct SharedCatalogDDL;
 class StatelessWorkersProvider;
 class SharedMergeTreeServerThread;
 class SnapshotDeadLockReclaimer;
@@ -760,6 +761,10 @@ protected:
                                                     /// to DatabaseOnDisk::commitCreateTable(...) or IStorage::alter(...) without changing
                                                     /// thousands of signatures.
                                                     /// And I hope it will be replaced with more common Transaction sometime.
+#if CLICKHOUSE_CLOUD
+    /// The same for the Shared Catalog. Every copy of the context must have it.
+    std::shared_ptr<const SharedCatalogDDL> shared_catalog_ddl;
+#endif
     std::optional<UUID> parent_table_uuid; /// See comment on setParentTable().
     StopToken ddl_query_cancellation; // See comment on setDDLQueryCancellation().
     Coordination::Requests ddl_additional_checks_on_enqueue; // See comment on setDDLAdditionalChecksOnEnqueue().
@@ -1257,6 +1262,9 @@ public:
     void setSnapshotMountProvenanceToPersist(std::shared_ptr<const SnapshotMountProvenance> provenance);
     std::shared_ptr<const SnapshotMountProvenance> getSnapshotMountProvenanceToPersist() const { return snapshot_mount_provenance_to_persist; }
     void setVersionToWaitSharedCatalog(UInt64 version) const;
+    /// Only for the queries that the Shared Catalog itself executes, and for the tables that it creates by their records.
+    void setSharedCatalogDDL(std::shared_ptr<const SharedCatalogDDL> ddl) { shared_catalog_ddl = std::move(ddl); }
+    const std::shared_ptr<const SharedCatalogDDL> & getSharedCatalogDDL() const { return shared_catalog_ddl; }
     std::shared_ptr<StatelessWorkersProvider> getStatelessWorkersProvider() const;
     /// The server-wide threads of SharedMergeTree (PartsKillerThread, SnapshotCleanerThread): created when the first table asks
     /// for them, stopped and destroyed by the shutdown of the server (as the schedule pools).

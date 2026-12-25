@@ -1,0 +1,119 @@
+#pragma once
+
+#include <Interpreters/SharedCatalogRecord.h>
+#include <Storages/IStorage_fwd.h>
+
+#include <map>
+#include <memory>
+#include <optional>
+
+
+namespace DB
+{
+
+class IDatabase;
+using DatabasePtr = std::shared_ptr<IDatabase>;
+class TemporaryLockForUUIDDirectory;
+
+/// Nobody can create another table or database with the UUID while anybody holds it: the slot, the published snapshots and the queue of the
+/// objects that are being closed. The last one to go unlocks the UUID (G23 design 4.6).
+using UUIDReservation = std::shared_ptr<TemporaryLockForUUIDDirectory>;
+
+/// Whether an object made from `old_record` is still right for `new_record`, maybe after a change in memory.
+bool canUpdateCatalogObjectInPlace(const CatalogRecord & old_record, const CatalogRecord & new_record);
+
+/// The object of a UUID on this server. There is never more than one that is alive: a new one is made only after the old one is destroyed.
+struct CatalogLocalSlot
+{
+    enum class State : UInt8
+    {
+        Building,    /// There is no object, it can be made.
+        Ready,
+        Releasing,   /// The object is not needed any more, but somebody still uses it.
+        Failed,      /// It could not be made.
+    };
+
+    UUIDReservation reservation;
+    /// Of the object that is there or was the last one. Every object has its own number.
+    UInt64 object_generation = 0;
+    State state = State::Building;
+    /// What the catalog wants now; nullptr: nothing.
+    CatalogObjectPtr want;
+
+    /// The object, only if Ready: one of the two.
+    DatabasePtr database;
+    StoragePtr storage;
+
+    /// Only if Failed.
+    String error;
+    size_t failures = 0;
+    UInt64 retry_at_ms = 0;
+};
+
+/// What is taken out of a slot to be closed. The storage goes before the reservation.
+struct CatalogReleasedObject
+{
+    UUIDReservation reservation;
+    UUID uuid{};
+    UInt64 object_generation = 0;
+    DatabasePtr database;
+    StoragePtr storage;
+};
+
+/** The slots of all objects of the catalog on this server (the table of the transitions is in the G23 design, 4.6).
+  * Only for the thread that applies the state of the catalog.
+  */
+class CatalogLocalSlots
+{
+public:
+    static constexpr UInt64 MIN_RETRY_DELAY_MS = 100;
+    static constexpr UInt64 MAX_RETRY_DELAY_MS = 60 * 1000;
+
+    const std::map<UUID, CatalogLocalSlot> & getAll() const { return slots; }
+    const CatalogLocalSlot * tryGet(const UUID & uuid) const;
+
+    /// The catalog wants the object. A new slot needs a reservation: `reserve` makes it and may throw, then nothing is changed.
+    /// Returns the object that must be closed first, if its definition was changed.
+    template <typename Reserve>
+    std::optional<CatalogReleasedObject> want(const UUID & uuid, const CatalogObjectPtr & object, UInt64 now_ms, const Reserve & reserve)
+    {
+        auto it = slots.find(uuid);
+        if (it == slots.end())
+        {
+            UUIDReservation reservation = reserve();
+            it = slots.emplace(uuid, CatalogLocalSlot{}).first;
+            it->second.reservation = std::move(reservation);
+        }
+        return wantExisting(it->second, uuid, object, now_ms);
+    }
+    /// The catalog does not want the object any more. Returns it if there is one.
+    std::optional<CatalogReleasedObject> unwant(const UUID & uuid);
+
+    /// For an object that was created by a query of this server.
+    void adopt(const UUID & uuid, const CatalogObjectPtr & object, UUIDReservation reservation, StoragePtr storage);
+
+    /// The outcome of the creation; the slot is Building.
+    void setBuilt(const UUID & uuid, DatabasePtr database, StoragePtr storage);
+    void setFailed(const UUID & uuid, String error, UInt64 now_ms);
+
+    /// The object that was taken from the slot is destroyed. Returns false if the message is about another object: it is ignored.
+    bool onReleased(const UUID & uuid, UInt64 object_generation);
+
+    /// The failed objects are tried again at once.
+    void retryFailedNow();
+    /// When the first of the failed objects must be tried again, nullopt if there are none.
+    std::optional<UInt64> getNextRetryTime() const;
+
+    void clear() { slots.clear(); }
+
+private:
+    std::optional<CatalogReleasedObject> wantExisting(
+        CatalogLocalSlot & slot, const UUID & uuid, const CatalogObjectPtr & object, UInt64 now_ms);
+    static CatalogReleasedObject release(CatalogLocalSlot & slot, const UUID & uuid);
+
+    /// Ordered, so that everything is done in the same order every time.
+    std::map<UUID, CatalogLocalSlot> slots;
+    UInt64 last_object_generation = 0;
+};
+
+}
