@@ -4,6 +4,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
 #include <Disks/IDisk.h>
 #include <Common/Logger_fwd.h>
+#include <Common/ZooKeeper/EphemeralNodeGuard.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 
 #include <functional>
@@ -52,6 +53,19 @@ struct SharedMergeTreeRemoval
   * any more: nothing was removed after that, and the caller must not try again with them. Keeper errors and a cancellation are thrown.
   */
 bool removeSharedTable(const SharedMergeTreeRemoval & removal);
+
+/// removeSharedTable with the credentials of Atomic and Replicated databases: the instance of the root and the own `{table}/dropped/lock`,
+/// which goes together with the root.
+bool removeSharedTableUnderDropLock(
+    const zkutil::ZooKeeperPtr & zookeeper, const String & zookeeper_path, int64_t root_czxid, zkutil::EphemeralNodeGuard & drop_lock,
+    const DiskPtr & disk, const String & expected_path_on_disk, const std::function<bool()> & is_cancelled, const LoggerPtr & log);
+
+/// Takes `dropped/lock` of a table without replicas in an Atomic or a Replicated database and removes what is left of it, without an
+/// object of the table. Its directory is proved from the nodes of the table and must be on `disk`; throws and removes nothing if it cannot
+/// be. Returns false if the removal has to be tried again, true also if another replica does it.
+bool removeLeftoversOfDroppedTable(
+    const zkutil::ZooKeeperPtr & zookeeper, const String & zookeeper_path, int64_t root_czxid, const DiskPtr & disk,
+    const std::function<bool()> & is_cancelled, const LoggerPtr & log);
 
 /// Step 1 (SharedMergeTreeSnapshotMount.cpp). Returns false if one of `checks` failed. Throws if `snapshot_mount`
 /// is malformed: nothing is removed then.

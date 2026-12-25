@@ -406,6 +406,74 @@ bool removeSharedTable(const SharedMergeTreeRemoval & removal)
     return TableRemover(removal).run();
 }
 
+bool removeSharedTableUnderDropLock(
+    const zkutil::ZooKeeperPtr & zookeeper, const String & zookeeper_path, int64_t root_czxid, zkutil::EphemeralNodeGuard & drop_lock,
+    const DiskPtr & disk, const String & expected_path_on_disk, const std::function<bool()> & is_cancelled, const LoggerPtr & log)
+{
+    const SharedMergeTreeRemoval removal{
+        .zookeeper = zookeeper,
+        .zookeeper_path = zookeeper_path,
+        .disk = disk,
+        .expected_path_on_disk = expected_path_on_disk,
+        .credentials = {
+            .checks = {zkutil::makeCheckInstanceRequest(zookeeper_path, root_czxid), drop_lock.makeCheckRequest()},
+            .final_requests = {zkutil::makeRemoveRequest(drop_lock.getPath(), -1)}},
+        .is_cancelled = is_cancelled,
+        .log = log};
+    if (!removeSharedTable(removal))
+    {
+        LOG_WARNING(log, "Table {} was not completely removed from ZooKeeper, a concurrent operation removes it", zookeeper_path);
+        return false;
+    }
+    drop_lock.detach();   /// Removed together with the root.
+    LOG_INFO(log, "Table {} was successfully removed from ZooKeeper", zookeeper_path);
+    return true;
+}
+
+bool removeLeftoversOfDroppedTable(
+    const zkutil::ZooKeeperPtr & zookeeper, const String & zookeeper_path, int64_t root_czxid, const DiskPtr & disk,
+    const std::function<bool()> & is_cancelled, const LoggerPtr & log)
+{
+    const String drop_lock_path = fs::path(zookeeper_path) / "dropped" / "lock";
+    auto code = Coordination::Error::ZOK;
+    const auto lock_czxid = zkutil::EphemeralNodeGuard::tryCreateNode(zookeeper, drop_lock_path, code);
+    if (!lock_czxid)
+    {
+        /// The multi that creates the new table decides whether the path is free.
+        LOG_WARNING(log, "The leftovers from table {} were removed or are being removed by another replica ({})", zookeeper_path, code);
+        return true;
+    }
+    zkutil::EphemeralNodeGuard drop_lock(zookeeper, drop_lock_path, *lock_czxid);
+
+    /// Under the lock: the same root, and what it says about its directory. `path_on_disk` is created together with the root and removed
+    /// together with it, so it belongs to this instance; the credentials check the root and the lock in every request that follows.
+    const auto nodes = readSharedMergeTreeRootNodes(zookeeper, zookeeper_path);
+    if (!nodes.root_czxid || *nodes.root_czxid != root_czxid || !nodes.is_dropped || nodes.has_replicas || nodes.catalog_owner)
+    {
+        LOG_WARNING(log, "Table {} was changed before its leftovers could be removed", zookeeper_path);
+        return false;
+    }
+    if (!nodes.path_on_disk || nodes.path_on_disk->empty())
+        throw Exception(ErrorCodes::CORRUPTED_DATA,
+            "The leftovers of table {} are not removed: they have no `path_on_disk`, so it is not known where its files are. "
+            "Find the directory and restore the node", zookeeper_path);
+    /// The leftovers may be on another disk than this table. Without a mark (made by an older version) only the directory itself
+    /// proves that it is this one.
+    const auto * metadata_storage = getKeeperMetadataStorage(disk);
+    if (!metadata_storage)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Disk {} does not keep its metadata in Keeper", disk->getName());
+    const String disk_root = metadata_storage->getZooKeeperPath();
+    const bool is_this_disk = nodes.dropped_data.empty()
+        ? zookeeper->exists(metadata_storage->keeperPath(*nodes.path_on_disk)) : nodes.dropped_data == disk_root;
+    if (!is_this_disk)
+        throw Exception(ErrorCodes::CORRUPTED_DATA,
+            "The leftovers of table {} are not removed: nothing proves that directory {} was on disk {} ({} in Keeper), the removal was "
+            "started for a disk at '{}'. Create the table on that disk, or check the directory and remove the leftovers by hand",
+            zookeeper_path, *nodes.path_on_disk, disk->getName(), disk_root, nodes.dropped_data);
+    return removeSharedTableUnderDropLock(
+        zookeeper, zookeeper_path, root_czxid, drop_lock, disk, *nodes.path_on_disk, is_cancelled, log);
+}
+
 size_t getDiskRemovalBatchSize(const zkutil::ZooKeeper & zookeeper, size_t path_bytes, size_t max_files)
 {
     size_t batch_size = std::max<size_t>(1, max_files);

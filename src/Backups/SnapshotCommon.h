@@ -413,6 +413,41 @@ inline std::optional<String> tryGetMountIdFromHolderName(std::string_view name)
 /// once and in a fixed order. A backslash and a newline in a value are escaped. Anything else is a parse failure.
 inline constexpr std::string_view SNAPSHOT_MOUNT_RECORD_HEADER = "format version: 1";
 
+inline void appendEscapedRecordValue(String & data, std::string_view value)
+{
+    for (char c : value)
+    {
+        if (c == '\\')
+            data += "\\\\";
+        else if (c == '\n')
+            data += "\\n";
+        else
+            data += c;
+    }
+}
+
+inline std::optional<String> tryUnescapeRecordValue(std::string_view escaped)
+{
+    String value;
+    for (size_t i = 0; i < escaped.size(); ++i)
+    {
+        if (escaped[i] != '\\')
+        {
+            value += escaped[i];
+            continue;
+        }
+        if (++i == escaped.size())
+            return std::nullopt;
+        if (escaped[i] == '\\')
+            value += '\\';
+        else if (escaped[i] == 'n')
+            value += '\n';
+        else
+            return std::nullopt;
+    }
+    return value;
+}
+
 inline String serializeSnapshotMountRecord(std::initializer_list<std::pair<std::string_view, std::string_view>> fields)
 {
     String data(SNAPSHOT_MOUNT_RECORD_HEADER);
@@ -421,15 +456,7 @@ inline String serializeSnapshotMountRecord(std::initializer_list<std::pair<std::
     {
         data += key;
         data += ": ";
-        for (char c : value)
-        {
-            if (c == '\\')
-                data += "\\\\";
-            else if (c == '\n')
-                data += "\\n";
-            else
-                data += c;
-        }
+        appendEscapedRecordValue(data, value);
         data += '\n';
     }
     return data;
@@ -464,24 +491,10 @@ inline std::optional<std::vector<String>> tryParseSnapshotMountRecord(
             return std::nullopt;
         line->remove_prefix(2);
 
-        String value;
-        for (size_t i = 0; i < line->size(); ++i)
-        {
-            if ((*line)[i] != '\\')
-            {
-                value += (*line)[i];
-                continue;
-            }
-            if (++i == line->size())
-                return std::nullopt;
-            if ((*line)[i] == '\\')
-                value += '\\';
-            else if ((*line)[i] == 'n')
-                value += '\n';
-            else
-                return std::nullopt;
-        }
-        values.push_back(std::move(value));
+        auto value = tryUnescapeRecordValue(*line);
+        if (!value)
+            return std::nullopt;
+        values.push_back(std::move(*value));
     }
     if (!data.empty())
         return std::nullopt;

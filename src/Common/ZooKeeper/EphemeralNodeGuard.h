@@ -10,6 +10,9 @@
 namespace zkutil
 {
 
+/// A CheckStat request that compares only the given fields (-1: not compared).
+Coordination::RequestPtr makeCheckInstanceRequest(const String & path, int64_t czxid, int32_t version = -1, int64_t ephemeral_owner = -1);
+
 /// An ephemeral node that this session created, known as the instance (czxid, owner) it was created as.
 ///
 /// EphemeralNodeHolder removes its node by path. That is wrong for a lock that a multi may have removed already: somebody else may

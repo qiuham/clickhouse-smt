@@ -9,6 +9,15 @@
 namespace zkutil
 {
 
+Coordination::RequestPtr makeCheckInstanceRequest(const String & path, int64_t czxid, int32_t version, int64_t ephemeral_owner)
+{
+    Coordination::Stat stat{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    stat.czxid = czxid;
+    stat.version = version;
+    stat.ephemeralOwner = ephemeral_owner;
+    return makeCheckRequest(path, -1, /*not_exists=*/ false, stat);
+}
+
 EphemeralNodeGuard::EphemeralNodeGuard(ZooKeeperPtr zookeeper_, String path_, int64_t czxid_)
     : zookeeper(std::move(zookeeper_))
     , path(std::move(path_))
@@ -48,10 +57,7 @@ std::optional<int64_t> EphemeralNodeGuard::tryCreateNode(const ZooKeeperPtr & zo
 
 Coordination::RequestPtr EphemeralNodeGuard::makeCheckRequest() const
 {
-    Coordination::Stat stat{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
-    stat.czxid = czxid;
-    stat.ephemeralOwner = owner;
-    return zkutil::makeCheckRequest(path, -1, /*not_exists=*/ false, stat);
+    return makeCheckInstanceRequest(path, czxid, /*version=*/ -1, owner);
 }
 
 bool EphemeralNodeGuard::release() noexcept

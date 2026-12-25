@@ -24,8 +24,6 @@ namespace ErrorCodes
 namespace
 {
 
-constexpr std::string_view SELF_CZXID = "self";
-
 /// `path_on_disk` has a trailing slash.
 bool isSafePathOnDisk(String path)
 {
@@ -54,6 +52,26 @@ SnapshotMountSourceInfo takeDiskIdentity(std::vector<String> & values, size_t be
     return disk;
 }
 
+}
+
+String serializeInstanceCzxid(std::optional<int64_t> czxid)
+{
+    return czxid ? std::to_string(*czxid) : String(INSTANCE_CZXID_SELF);
+}
+
+bool tryParseInstanceCzxid(std::string_view text, std::optional<int64_t> & czxid)
+{
+    if (text == INSTANCE_CZXID_SELF)
+    {
+        czxid.reset();
+        return true;
+    }
+    int64_t value = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (error != std::errc{} || end != text.data() + text.size() || value <= 0)
+        return false;
+    czxid = value;
+    return true;
 }
 
 String serializeCatalogOwner(const SharedMergeTreeCatalogOwner & owner)
@@ -91,7 +109,7 @@ std::optional<SharedMergeTreeCatalogOwner> tryParseCatalogOwner(std::string_view
 
 String serializeSharedMergeTreeInstance(const SharedMergeTreeInstance & instance)
 {
-    const String root_czxid = instance.root_czxid ? std::to_string(*instance.root_czxid) : String(SELF_CZXID);
+    const String root_czxid = serializeInstanceCzxid(instance.root_czxid);
     return serializeSnapshotMountRecord({
         {"zookeeper_path", instance.zookeeper_path},
         {"path_on_disk", instance.path_on_disk},
@@ -116,15 +134,8 @@ std::optional<SharedMergeTreeInstance> tryParseSharedMergeTreeInstance(std::stri
     instance.zookeeper_path = std::move((*values)[0]);
     instance.path_on_disk = std::move((*values)[1]);
     instance.disk = takeDiskIdentity(*values, 2);
-    const String & czxid = (*values)[8];
-    if (czxid != SELF_CZXID)
-    {
-        int64_t value = 0;
-        const auto [end, error] = std::from_chars(czxid.data(), czxid.data() + czxid.size(), value);
-        if (error != std::errc{} || end != czxid.data() + czxid.size() || value <= 0)
-            return std::nullopt;
-        instance.root_czxid = value;
-    }
+    if (!tryParseInstanceCzxid((*values)[8], instance.root_czxid))
+        return std::nullopt;
     if (!isSafeSnapshotMountKeeperPath(instance.zookeeper_path) || !isSafePathOnDisk(instance.path_on_disk)
         || !isDiskIdentityValid(instance.disk))
         return std::nullopt;

@@ -1068,7 +1068,9 @@ StorageSharedMergeTree::TablePathState StorageSharedMergeTree::prepareTablePath(
     if (nodes.root_czxid && nodes.is_dropped)
     {
         LOG_WARNING(log, "Removing leftovers from table {} (this might take several minutes)", zookeeper_path);
-        if (!removeLeftovers(zookeeper, *nodes.root_czxid))
+        logUncommittableSnapshotLocks(zookeeper);
+        if (!removeLeftoversOfDroppedTable(zookeeper, zookeeper_path, *nodes.root_czxid, getSharedDisk(),
+                [] { return DatabaseCatalog::instance().isShuttingDown(); }, log.load()))
         {
             /// Someone is recursively removing table right now, we cannot create new table until old one is removed
             return TablePathState::BeingRemoved;
@@ -1083,48 +1085,6 @@ void StorageSharedMergeTree::throwTableOfSharedCatalog(bool table_is_dropped) co
         throw Exception(ErrorCodes::ABORTED, "The table at {} in Keeper belongs to a Shared database and is being dropped by it", zookeeper_path);
     throw Exception(ErrorCodes::BAD_ARGUMENTS,
         "The table at {} in Keeper belongs to a Shared database, it cannot be used in another database", zookeeper_path);
-}
-
-bool StorageSharedMergeTree::removeLeftovers(const zkutil::ZooKeeperPtr & zookeeper, int64_t root_czxid)
-{
-    const String drop_lock_path = fs::path(zookeeper_path) / "dropped" / "lock";
-    auto code = Coordination::Error::ZOK;
-    const auto lock_czxid = zkutil::EphemeralNodeGuard::tryCreateNode(zookeeper, drop_lock_path, code);
-    if (!lock_czxid)
-    {
-        /// The multi that creates the new table decides whether the path is free.
-        LOG_WARNING(log, "The leftovers from table {} were removed or are being removed by another replica ({})", zookeeper_path, code);
-        return true;
-    }
-    zkutil::EphemeralNodeGuard drop_lock(zookeeper, drop_lock_path, *lock_czxid);
-
-    /// Under the lock: the same root, and what it says about its directory. `path_on_disk` is created together with the root and removed
-    /// together with it, so it belongs to this instance; the credentials check the root and the lock in every request that follows.
-    const auto nodes = readSharedMergeTreeRootNodes(zookeeper, zookeeper_path);
-    if (!nodes.root_czxid || *nodes.root_czxid != root_czxid || !nodes.is_dropped || nodes.has_replicas || nodes.catalog_owner)
-    {
-        LOG_WARNING(log, "Table {} was changed before its leftovers could be removed", zookeeper_path);
-        return false;
-    }
-    if (!nodes.path_on_disk || nodes.path_on_disk->empty())
-        throw Exception(ErrorCodes::CORRUPTED_DATA,
-            "The leftovers of table {} are not removed: they have no `path_on_disk`, so it is not known where its files are. "
-            "Find the directory and restore the node", zookeeper_path);
-    /// The leftovers may be on another disk than this table. Without a mark (made by an older version) only the directory itself
-    /// proves that it is this one.
-    const auto disk = getSharedDisk();
-    const auto * metadata_storage = getKeeperMetadataStorage(disk);
-    if (!metadata_storage)
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Disk {} does not keep its metadata in Keeper", disk->getName());
-    const String disk_root = metadata_storage->getZooKeeperPath();
-    const bool is_this_disk = nodes.dropped_data.empty()
-        ? zookeeper->exists(metadata_storage->keeperPath(*nodes.path_on_disk)) : nodes.dropped_data == disk_root;
-    if (!is_this_disk)
-        throw Exception(ErrorCodes::CORRUPTED_DATA,
-            "The leftovers of table {} are not removed: nothing proves that directory {} was on disk {} ({} in Keeper), the removal was "
-            "started for a disk at '{}'. Create the table on that disk, or check the directory and remove the leftovers by hand",
-            zookeeper_path, *nodes.path_on_disk, disk->getName(), disk_root, nodes.dropped_data);
-    return removeDroppedTable(zookeeper, root_czxid, drop_lock, *nodes.path_on_disk);
 }
 
 void StorageSharedMergeTree::addCreateTableRequests(
@@ -1628,7 +1588,8 @@ void StorageSharedMergeTree::dropTableWithoutReplicas(
     ops.emplace_back(makeCheckStatRequest(zookeeper_path, -1, table_czxid));
     ops.emplace_back(drop_mutex.makeCheckRequest());
     ops.emplace_back(zkutil::makeRemoveRequest(table_path / "replicas", -1));
-    /// Its data says which disk has the directory, for whoever finishes the removal if this server does not (removeLeftovers).
+    /// Its data says which disk has the directory, for whoever finishes the removal if this server does not
+    /// (removeLeftoversOfDroppedTable).
     ops.emplace_back(zkutil::makeCreateRequest(
         table_path / "dropped", getSharedDisk()->getMetadataStorage()->getZooKeeperPath(), zkutil::CreateMode::Persistent));
     const size_t drop_lock_idx = ops.size();
@@ -1678,8 +1639,7 @@ void StorageSharedMergeTree::dropTableWithoutReplicas(
     }
 }
 
-bool StorageSharedMergeTree::removeDroppedTable(
-    const zkutil::ZooKeeperPtr & zookeeper, int64_t root_czxid, zkutil::EphemeralNodeGuard & drop_lock, const String & expected_path_on_disk)
+void StorageSharedMergeTree::logUncommittableSnapshotLocks(const zkutil::ZooKeeperPtr & zookeeper) const
 {
     /// Design 4.7: a diagnostic re-check. Any lock appearing here belongs to a snapshot that cannot commit (its revalidation sees
     /// `dropped`), so this only logs and continues: aborting here would leave the table half-removed.
@@ -1687,25 +1647,14 @@ bool StorageSharedMergeTree::removeDroppedTable(
     const String locks_root = std::string(SNAPSHOT_ROOT_PATH) + "/" + toString(getStorageID().uuid);
     if (zookeeper->tryGetChildren(locks_root, locks) == Coordination::Error::ZOK && !locks.empty())
         LOG_ERROR(log, "Concurrent uncommittable snapshot locks appeared for table {} during DROP; deleting anyway", zookeeper_path);
+}
 
-    const SharedMergeTreeRemoval removal{
-        .zookeeper = zookeeper,
-        .zookeeper_path = zookeeper_path,
-        .disk = getSharedDisk(),
-        .expected_path_on_disk = expected_path_on_disk,
-        .credentials = {
-            .checks = {makeCheckStatRequest(zookeeper_path, -1, root_czxid), drop_lock.makeCheckRequest()},
-            .final_requests = {zkutil::makeRemoveRequest(drop_lock.getPath(), -1)}},
-        .is_cancelled = [] { return DatabaseCatalog::instance().isShuttingDown(); },
-        .log = log.load()};
-    if (!removeSharedTable(removal))
-    {
-        LOG_WARNING(log, "Table {} was not completely removed from ZooKeeper, a concurrent operation removes it", zookeeper_path);
-        return false;
-    }
-    drop_lock.detach();   /// Removed together with the root.
-    LOG_INFO(log, "Table {} was successfully removed from ZooKeeper", zookeeper_path);
-    return true;
+bool StorageSharedMergeTree::removeDroppedTable(
+    const zkutil::ZooKeeperPtr & zookeeper, int64_t root_czxid, zkutil::EphemeralNodeGuard & drop_lock, const String & expected_path_on_disk)
+{
+    logUncommittableSnapshotLocks(zookeeper);
+    return removeSharedTableUnderDropLock(zookeeper, zookeeper_path, root_czxid, drop_lock, getSharedDisk(), expected_path_on_disk,
+        [] { return DatabaseCatalog::instance().isShuttingDown(); }, log.load());
 }
 
 void StorageSharedMergeTree::releaseBlockNumberLock(const String & path, int64_t czxid, int64_t owner)

@@ -767,9 +767,6 @@ private:
     enum class TablePathState : uint8_t { Exists, Free, BeingRemoved };
     TablePathState prepareTablePath(const zkutil::ZooKeeperPtr & zookeeper);
     [[noreturn]] void throwTableOfSharedCatalog(bool table_is_dropped) const;
-    /// Takes `dropped/lock` of a table without replicas and removes what is left of it. Its directory is proved from the nodes of the table;
-    /// throws and removes nothing if it cannot be. Returns false if the removal has to be tried again, true also if another replica does it.
-    bool removeLeftovers(const zkutil::ZooKeeperPtr & zookeeper, int64_t root_czxid);
     void addCreateTableRequests(Coordination::Requests & ops, const StorageMetadataPtr & metadata_snapshot, const String & path_on_disk) const;
     void addCreateReplicaRequests(Coordination::Requests & ops, const StorageMetadataPtr & metadata_snapshot) const;
     /// Whether the replica with this `creator_info` was created for this table (its UUID). For a table that mounts a snapshot also by this
@@ -799,7 +796,9 @@ private:
     /// If there is no replica left: replaces `replicas` by `dropped` with its `lock`, releases `drop_mutex` and removes the table.
     void dropTableWithoutReplicas(
         const zkutil::ZooKeeperPtr & zookeeper, SnapshotCommitMutexGuard & drop_mutex, const String & expected_path_on_disk);
-    /// removeSharedTable with the credentials of Atomic and Replicated databases: the instance of the root and the own `dropped/lock`.
+    /// Only a message in the log.
+    void logUncommittableSnapshotLocks(const zkutil::ZooKeeperPtr & zookeeper) const;
+    /// removeSharedTableUnderDropLock for this table.
     /// `path_on_disk` must be `expected_path_on_disk`. Returns whether the table was removed completely.
     bool removeDroppedTable(const zkutil::ZooKeeperPtr & zookeeper, int64_t root_czxid, zkutil::EphemeralNodeGuard & drop_lock,
         const String & expected_path_on_disk);

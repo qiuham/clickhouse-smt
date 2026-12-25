@@ -29,6 +29,14 @@ struct SharedMergeTreeCatalogOwner
 String serializeCatalogOwner(const SharedMergeTreeCatalogOwner & owner);
 std::optional<SharedMergeTreeCatalogOwner> tryParseCatalogOwner(std::string_view data);
 
+/// How the czxid of a node is written by the very multi that creates the node: it is not known yet.
+inline constexpr std::string_view INSTANCE_CZXID_SELF = "self";
+
+/// nullopt is written as INSTANCE_CZXID_SELF.
+String serializeInstanceCzxid(std::optional<int64_t> czxid);
+/// Returns false if the text is neither INSTANCE_CZXID_SELF nor a positive number.
+bool tryParseInstanceCzxid(std::string_view text, std::optional<int64_t> & czxid);
+
 /// The only shared entity of a table: where its nodes and its files are (G23 design 2.2). What it says is the proof for the removal.
 struct SharedMergeTreeInstance
 {
