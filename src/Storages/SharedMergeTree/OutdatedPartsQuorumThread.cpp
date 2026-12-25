@@ -332,7 +332,7 @@ size_t OutdatedPartsQuorumThread::cleanupUnusedPatches(const zkutil::ZooKeeperPt
         ops.emplace_back(zkutil::makeSetRequest(table_path / "parts", "", -1));
         ops.emplace_back(zkutil::makeSetRequest(table_path / "virtual_parts", "", -1));
         Coordination::Responses responses;
-        code = zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
+        code = tryFencedMulti(zookeeper, storage.getWriteBarrier(), ops, responses, /*check_session_valid=*/ true);
         if (code == Coordination::Error::ZOK)
             LOG_INFO(log, "Removed the unused patch part {} of partition {}", patch->name, orig);
         /// ZBADVERSION / ZNONODE: the patch record changed or was removed meanwhile (a normal race). Any other user error
@@ -511,7 +511,7 @@ void OutdatedPartsQuorumThread::runImpl()
         }
         try
         {
-            SharedMergeTreeSink::clearOldMemoIds(zookeeper, storage.zookeeper_path,
+            SharedMergeTreeSink::clearOldMemoIds(zookeeper, storage.getWriteBarrier(),
                 (*settings)[MergeTreeSetting::shared_merge_tree_memo_ids_remove_timeout_seconds], log);
             noteCleanup("memo ids", true);
         }
@@ -665,7 +665,7 @@ void OutdatedPartsQuorumThread::moveToCondemned(
 
         ProfileEvents::increment(ProfileEvents::SharedMergeTreeOutdatedPartsConfirmationRequest);
         Coordination::Responses responses;
-        auto code = zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
+        auto code = tryFencedMulti(zookeeper, storage.getWriteBarrier(), ops, responses, /*check_session_valid=*/ true);
         if (code == Coordination::Error::ZOK)
         {
             ProfileEvents::increment(ProfileEvents::SharedMergeTreeMergePartsMovedToCondemned, to_create.size());

@@ -153,7 +153,9 @@ void MergeCoordinator::runElection()
             {
                 /// The node counts only with its czxid (the term): if it cannot be read, the node is removed (by its holder)
                 /// and the next run creates a new one, so that a node without a term never blocks the election.
-                auto node = zkutil::EphemeralNodeHolder::createSequential(dir / ELECTION_PREFIX, *zookeeper, storage.replica_name);
+                const String created = fencedCreate(
+                    zookeeper, storage.getWriteBarrier(), dir / ELECTION_PREFIX, storage.replica_name, zkutil::CreateMode::EphemeralSequential);
+                auto node = zkutil::EphemeralNodeHolder::existing(created, *zookeeper);
                 Coordination::Stat stat;
                 if (!zookeeper->exists(node->getPath(), &stat) || stat.czxid <= 0)
                     throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot read the merge coordinator election node {} just created", node->getPath());

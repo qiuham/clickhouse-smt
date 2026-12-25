@@ -123,8 +123,11 @@ inline size_t estimateSnapshotMountRequestBytes(size_t path_and_data_bytes) { re
 /// Removes all holders of one mount under the lock tree of its source table, and the lock parents this leaves empty. For the DROP
 /// of the mounted table and for a creation that failed; as for everybody, only if neither the pin nor the guard exists.
 /// It looks for the holders in the lock tree: the parts of a table whose data was not published are not in its `parts`.
-void removeSnapshotMountHolders(
-    const zkutil::ZooKeeperPtr & zookeeper, const String & source_table_uuid, const SnapshotMountHolder & mount, const LoggerPtr & log);
+/// `credentials` are additional checks of the caller, in every removal of a holder. Returns false if one of them failed: nothing more
+/// was removed then.
+bool removeSnapshotMountHolders(
+    const zkutil::ZooKeeperPtr & zookeeper, const String & source_table_uuid, const SnapshotMountHolder & mount, const LoggerPtr & log,
+    const Coordination::Requests & credentials = {});
 
 /// A child of a lock parent `{table_uuid}/{part}`: a snapshot lock, or a holder of a mount.
 struct SnapshotLockChild

@@ -1,6 +1,7 @@
 #include <Storages/StorageSharedMergeTree.h>
 
 #include <Storages/SharedMergeTree/KeeperMultiRead.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeTableRemoval.h>
 #include <Storages/SharedMergeTree/SnapshotMountReplay.h>
 #include <Backups/BackupsHelper.h>
 #include <Backups/IBackup.h>
@@ -560,7 +561,9 @@ bool StorageSharedMergeTree::decideSnapshotMountCreated(SnapshotMountHolders & h
             if (zookeeper->exists(creating_path))
                 ops.emplace_back(zkutil::makeRemoveRequest(creating_path, -1));
             ops.emplace_back(zkutil::makeCreateRequest(creating_path, "", zkutil::CreateMode::Ephemeral));
-            const auto code = zookeeper->tryMulti(ops, responses);
+            const SharedMergeTreeWriteBarrier barrier{
+                .table_path = zookeeper_path, .table_czxid = table_stat.czxid, .table_name = getStorageID().getNameForLogs()};
+            const auto code = tryFencedMulti(zookeeper, barrier, ops, responses);
             if (code == Coordination::Error::ZOK)
             {
                 snapshot_mount_creating_node = holdEphemeralNode(creating_path, zookeeper);
@@ -578,6 +581,12 @@ bool StorageSharedMergeTree::decideSnapshotMountCreated(SnapshotMountHolders & h
                 throw;
             }
             error = e.message();
+        }
+        catch (...)
+        {
+            /// The table is being dropped already: whoever drops it removes the holders.
+            holders.release();
+            throw;
         }
     }
 
@@ -795,7 +804,7 @@ bool StorageSharedMergeTree::tryPublishMountedParts(
         if (is_last && !is_ready)
             ops.emplace_back(zkutil::makeCreateRequest(ready_path, "", zkutil::CreateMode::Persistent));
 
-        const auto code = zookeeper->tryMulti(ops, responses);
+        const auto code = tryFencedMulti(zookeeper, getWriteBarrier(), ops, responses);
         if (code != Coordination::Error::ZOK)
         {
             const size_t failed = zkutil::getFailedOpIndex(code, responses);
@@ -823,38 +832,47 @@ bool StorageSharedMergeTree::tryPublishMountedParts(
     return true;
 }
 
-void StorageSharedMergeTree::removeSnapshotMountPinAndHolders(const zkutil::ZooKeeperPtr & zookeeper)
+bool removeSnapshotMountPinAndHolders(
+    const zkutil::ZooKeeperPtr & zookeeper, const String & zookeeper_path, const Coordination::Requests & checks, const LoggerPtr & log)
 {
     /// From Keeper, not from the memory: a CREATE at the same path removes the remains of another table here.
     String data;
     if (!zookeeper->tryGet(fs::path(zookeeper_path) / SNAPSHOT_MOUNT_TABLE_NODE, data))
-        return;
+        return true;
     const auto source = tryParseSnapshotMountSourceInfo(data);
     if (!source)
-    {
-        LOG_ERROR(log, "Node {}/{} is malformed: the pin of the table is left to the cleanup of the snapshot locks",
-            zookeeper_path, SNAPSHOT_MOUNT_TABLE_NODE);
-        return;
-    }
+        /// Nothing else says which pin and holders belong to the table. Without the node nobody would ever find them, so nothing is removed.
+        throw Exception(ErrorCodes::CORRUPTED_DATA,
+            "Table {} is not removed: its node `{}` is malformed, so its pin and holders in the locks of the snapshots are not known. "
+            "Restore the node", zookeeper_path, SNAPSHOT_MOUNT_TABLE_NODE);
 
     /// The pin first: while it exists, nobody removes a holder. The name of the pin is unique, so it is never one of another table.
     const String pin_path = snapshotMountPinPath(source->snapshot_id, source->mount_id);
-    const auto code = zookeeper->tryRemove(pin_path);
-    if (code != Coordination::Error::ZOK && code != Coordination::Error::ZNONODE)
-        throw zkutil::KeeperException::fromPath(code, pin_path);
+    Coordination::Requests ops = checks;
+    ops.emplace_back(zkutil::makeRemoveRequest(pin_path, -1));
+    Coordination::Responses responses;
+    const auto code = zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
+    if (code != Coordination::Error::ZOK)
+    {
+        if (zkutil::getFailedOpIndex(code, responses) < checks.size())
+        {
+            LOG_WARNING(log, "This server has no right to remove table {} any more ({}), its pin {} stays", zookeeper_path, code, pin_path);
+            return false;
+        }
+        /// ZNONODE: removed before the previous removal stopped.
+        if (code != Coordination::Error::ZNONODE)
+            throw zkutil::KeeperException::fromPath(code, pin_path);
+    }
     fiu_do_on(FailPoints::smt_snapshot_mount_drop_fail_after_pin,
     {
         throw Exception(ErrorCodes::ABORTED, "Injected failure after the pin of the table was removed");
     });
 
-    try
-    {
-        removeSnapshotMountHolders(zookeeper, source->source_table_uuid, {source->snapshot_id, source->mount_id}, log.load());
-    }
-    catch (const Coordination::Exception &)
-    {
-        tryLogCurrentException(log, "Cannot remove the holders of the dropped table, the cleanup of the snapshot locks will", LogsLevel::warning);
-    }
+    /// `snapshot_mount` is still there: what fails here is done by the next attempt.
+    if (removeSnapshotMountHolders(zookeeper, source->source_table_uuid, {source->snapshot_id, source->mount_id}, log, checks))
+        return true;
+    LOG_WARNING(log, "This server has no right to remove table {} any more, the holders of its mount that are left stay", zookeeper_path);
+    return false;
 }
 
 }

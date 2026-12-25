@@ -436,6 +436,8 @@ void SharedMergeTreeMergeMutateTask::commit()
     const size_t mutation_check_end = ops.size();
     ops.emplace_back(zkutil::makeSetRequest(partition_path, "", -1));
     ops.emplace_back(zkutil::makeSetRequest(table_path / "virtual_parts", "", -1));
+    const size_t barrier_idx = ops.size();
+    storage.getWriteBarrier().addTo(ops);
 
     fiu_do_on(FailPoints::smt_commit_merge_change_version_before_op,
     {
@@ -511,8 +513,20 @@ void SharedMergeTreeMergeMutateTask::commit()
                 .zookeeper = zookeeper.get(),
                 .additional_requests = ops,
             };
-            may_be_sent = true;
-            send_outcome = getKeeperOutcome(part->getDataPartStorage().tryCommitTransaction(options));
+            const bool was_sent_before = std::exchange(may_be_sent, true);
+            try
+            {
+                send_outcome = getKeeperOutcome(part->getDataPartStorage().tryCommitTransaction(options));
+            }
+            catch (...)
+            {
+                /// Thrown while the files were staged, before anything was sent: as below, refused as a whole.
+                if (!isTableDroppedException())
+                    throw;
+                may_be_sent = was_sent_before;
+                send_outcome.code = Coordination::Error::ZNONODE;
+                send_outcome.barrier_failed = true;
+            }
         }
         catch (...)
         {
@@ -537,13 +551,17 @@ void SharedMergeTreeMergeMutateTask::commit()
             /// Refused as a whole. Every earlier send of these objects was proved not committed before this one was made.
             outcome = Outcome::NotCommitted;
             failure_reason = fmt::format("{}", send_outcome.code);
-            if (Coordination::isUserError(send_outcome.code) && !send_outcome.responses.empty())
+            if (send_outcome.barrier_failed)
+                failure_reason = "the table is dropped or is being dropped";
+            else if (Coordination::isUserError(send_outcome.code) && !send_outcome.responses.empty())
             {
                 const size_t failed = zkutil::getFailedOpIndex(send_outcome.code, send_outcome.responses);
                 if (failed >= send_outcome.first_additional_request_idx)
                 {
                     const size_t failed_additional = failed - send_outcome.first_additional_request_idx;
-                    if (failed_additional >= mutation_check_idx && failed_additional < mutation_check_end)
+                    if (failed_additional >= barrier_idx)
+                        failure_reason = "the table is dropped or is being dropped";
+                    else if (failed_additional >= mutation_check_idx && failed_additional < mutation_check_end)
                         failure_reason = "a mutation entry was killed or truncated, or the partition is another instance";
                     else if (failed_additional >= intention_check_idx && failed_additional < intention_check_idx + 2)
                     {

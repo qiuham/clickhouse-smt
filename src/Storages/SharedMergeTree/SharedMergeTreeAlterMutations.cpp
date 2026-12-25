@@ -152,10 +152,12 @@ std::optional<Coordination::Error> commitWithDatabaseDDL(
     std::exception_ptr error;
     try
     {
-        code = keeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
+        code = tryFencedMulti(keeper, storage.getWriteBarrier(), ops, responses, /*check_session_valid=*/ true);
     }
     catch (...)
     {
+        if (isTableDroppedException())
+            throw;
         /// Does not prove that nothing was sent.
         const auto * keeper_error = current_exception_cast<const Coordination::Exception *>();
         if (!keeper_error || !Coordination::isHardwareError(keeper_error->code))
@@ -554,7 +556,7 @@ void StorageSharedMergeTree::mutateImpl(
         }
         else try
         {
-            rc = zookeeper->tryMulti(requests, responses, /*check_session_valid=*/ true);
+            rc = tryFencedMulti(zookeeper, getWriteBarrier(), requests, responses, /*check_session_valid=*/ true);
         }
         catch (const Coordination::Exception & e)
         {
@@ -872,7 +874,7 @@ void StorageSharedMergeTree::alterImpl(
         else try
         {
             ops.insert(ops.end(), definition.begin(), definition.end());
-            rc = zookeeper->tryMulti(ops, results, /*check_session_valid=*/ true);
+            rc = tryFencedMulti(zookeeper, getWriteBarrier(), ops, results, /*check_session_valid=*/ true);
         }
         catch (const Coordination::Exception & e)
         {

@@ -971,7 +971,7 @@ CancellationCode SharedMergeTreeMutations::kill(const zkutil::ZooKeeperPtr & zoo
                 zkutil::makeSetRequest(mutationsPath(storage), "", -1),
             };
             Coordination::Responses responses;
-            auto code = zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
+            auto code = tryFencedMulti(zookeeper, storage.getWriteBarrier(), ops, responses, /*check_session_valid=*/ true);
             if (code != Coordination::Error::ZOK)
             {
                 /// A conflict or an unknown outcome: read the entry again (the KILL is idempotent).
@@ -1135,7 +1135,8 @@ void SharedMergeTreeMutations::truncate(const zkutil::ZooKeeperPtr & zookeeper)
         if (history.closed < max_alter_version)
         {
             history.closed = max_alter_version;
-            const auto code = zookeeper->trySet(history_path, history.toString(), history_stat.version, &history_stat);
+            const auto code = tryFencedSet(
+                zookeeper, storage.getWriteBarrier(), history_path, history.toString(), history_stat.version, &history_stat);
             if (code == Coordination::Error::ZBADVERSION)
                 return;   /// Another leader truncates: a later round.
             if (code != Coordination::Error::ZOK)
@@ -1166,7 +1167,7 @@ void SharedMergeTreeMutations::truncate(const zkutil::ZooKeeperPtr & zookeeper)
     }
     ops.emplace_back(zkutil::makeSetRequest(mutationsPath(storage), "", -1));
     Coordination::Responses responses;
-    auto code = zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
+    auto code = tryFencedMulti(zookeeper, storage.getWriteBarrier(), ops, responses, /*check_session_valid=*/ true);
     if (code == Coordination::Error::ZOK)
         LOG_INFO(log, "Removed {} finished mutations", remove_count);
     /// ZBADVERSION / ZNONODE: an entry, the partition version or the history changed or was removed meanwhile (a normal race).
@@ -1531,7 +1532,7 @@ void SharedMergeTreeMutations::publishReplicaMetadataVersion(
         ops.emplace_back(zkutil::makeSetRequest(replica_path / "metadata", metadata_str, -1));
         ops.emplace_back(zkutil::makeSetRequest(replica_path / "columns", columns_str, -1));
     }
-    zookeeper->multi(ops, /*check_session_valid=*/ true);
+    fencedMulti(zookeeper, storage.getWriteBarrier(), ops, /*check_session_valid=*/ true);
     published_replica_metadata_version.store(version, std::memory_order_relaxed);
 }
 

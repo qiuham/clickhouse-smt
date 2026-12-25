@@ -179,7 +179,7 @@ void ReduceBlockingPartsTask::cleanupEmptyPartitions()
         ops.emplace_back(zkutil::makeSetRequest(table_path / "parts", "", -1));
         ops.emplace_back(zkutil::makeSetRequest(table_path / "virtual_parts", "", -1));
         Coordination::Responses responses;
-        auto code = zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
+        auto code = tryFencedMulti(zookeeper, storage.getWriteBarrier(), ops, responses, /*check_session_valid=*/ true);
         if (code == Coordination::Error::ZOK)
         {
             LOG_INFO(log, "Removed the empty partition {}", partition_id);
@@ -303,7 +303,7 @@ bool ReduceBlockingPartsTask::clearCoveredPatches(const zkutil::ZooKeeperPtr & z
             ops.emplace_back(zkutil::makeSetRequest(partition_path, "", -1));
             ops.emplace_back(zkutil::makeSetRequest(table_path / "virtual_parts", "", -1));
             Coordination::Responses responses;
-            zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
+            tryFencedMulti(zookeeper, storage.getWriteBarrier(), ops, responses, /*check_session_valid=*/ true);
         }
         return true;   /// Covered intentions seen: the range stays, the next round re-reads.
     }
@@ -332,7 +332,7 @@ bool ReduceBlockingPartsTask::clearCoveredPatches(const zkutil::ZooKeeperPtr & z
             ops.emplace_back(zkutil::makeSetRequest(table_path / "parts", "", -1));
             ops.emplace_back(zkutil::makeSetRequest(table_path / "virtual_parts", "", -1));
             Coordination::Responses responses;
-            zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
+            tryFencedMulti(zookeeper, storage.getWriteBarrier(), ops, responses, /*check_session_valid=*/ true);
         }
         return true;   /// Covered patches seen: the range stays; a clean re-read with none left lets it go.
     }
@@ -673,7 +673,7 @@ bool ReduceBlockingPartsTask::reduceRange(
             ops.emplace_back(zkutil::makeSetRequest(partition_path, "", -1));
             ops.emplace_back(zkutil::makeSetRequest(table_path / "virtual_parts", "", -1));
             Coordination::Responses responses;
-            code = zookeeper->tryMulti(ops, responses);
+            code = tryFencedMulti(zookeeper, storage.getWriteBarrier(), ops, responses);
             if (code == Coordination::Error::ZOK)
                 progress = true;
             else if (!Coordination::isUserError(code) && !Coordination::isHardwareError(code))
@@ -707,7 +707,7 @@ bool ReduceBlockingPartsTask::reduceRange(
                 ops.emplace_back(zkutil::makeSetRequest(partition_path, "", -1));
                 ops.emplace_back(zkutil::makeSetRequest(table_path / "virtual_parts", "", -1));
                 Coordination::Responses responses;
-                code = zookeeper->tryMulti(ops, responses);
+                code = tryFencedMulti(zookeeper, storage.getWriteBarrier(), ops, responses);
                 if (code == Coordination::Error::ZOK)
                     progress = true;
                 else if (!Coordination::isUserError(code) && !Coordination::isHardwareError(code))
@@ -777,7 +777,7 @@ bool ReduceBlockingPartsTask::reduceRange(
         ops.emplace_back(zkutil::makeSetRequest(partition_path, "", -1));
         ops.emplace_back(zkutil::makeSetRequest(table_path / "virtual_parts", "", -1));
         Coordination::Responses responses;
-        code = zookeeper->tryMulti(ops, responses);
+        code = tryFencedMulti(zookeeper, storage.getWriteBarrier(), ops, responses);
         if (code == Coordination::Error::ZOK)
         {
             LOG_INFO(log, "Removed the drop range {} of partition {}", range_name, partition_id);

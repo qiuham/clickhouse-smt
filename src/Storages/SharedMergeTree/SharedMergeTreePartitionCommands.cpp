@@ -75,6 +75,7 @@ namespace FailPoints
     extern const char smt_commit_write_zk_fail_before_op[];
     extern const char smt_commit_write_zk_fail_after_op[];
     extern const char smt_clone_partition_pause_before_commit[];
+    extern const char smt_write_barrier_pause_before_send[];
 }
 
 namespace ErrorCodes
@@ -87,6 +88,7 @@ namespace ErrorCodes
     extern const int NO_SUCH_DATA_PART;
     extern const int PART_IS_TEMPORARILY_LOCKED;
     extern const int SUPPORT_IS_DISABLED;
+    extern const int TABLE_IS_DROPPED;
     extern const int TABLE_IS_PERMANENTLY_READ_ONLY;
     extern const int TABLE_IS_READ_ONLY;
     extern const int TIMEOUT_EXCEEDED;
@@ -228,6 +230,8 @@ struct OutcomeCheck
     std::optional<SharedMergeTreePublishMemo> memo = {};
     /// The task of a Replicated database in the same multi.
     DatabaseDDLOperations * database_ddl = nullptr;
+    /// The other table of a cross-table command: the write barrier of the source table and of the target table are both in the multi.
+    const StorageSharedMergeTree * other_table = nullptr;
 
     void addInstance(const String & block_numbers_path, int64_t czxid, Coordination::Requests & ops)
     {
@@ -326,6 +330,10 @@ Coordination::Error commitCommand(
     const Coordination::Requests & ops, OutcomeCheck & check, const std::function<void()> & mark_unlocked,
     std::optional<size_t> * failed_op = nullptr)
 {
+    std::vector<SharedMergeTreeWriteBarrier> barriers{storage.getWriteBarrier()};
+    if (check.other_table && check.other_table != &storage)
+        barriers.push_back(check.other_table->getWriteBarrier());
+
     for (size_t attempt = 0;; ++attempt)
     {
         /// The current session of the table; after a lost answer the old one may be finalized (only the restarting thread
@@ -342,6 +350,9 @@ Coordination::Error commitCommand(
         Coordination::Requests requests = ops;
         if (check.memo)
             check.memo->addRequests(requests, what);
+        const size_t barrier_begin = requests.size();
+        for (const auto & barrier : barriers)
+            barrier.addTo(requests);
 
         auto code = Coordination::Error::ZOPERATIONTIMEOUT;
         Coordination::Responses responses;
@@ -354,15 +365,24 @@ Coordination::Error commitCommand(
                 TransactionCommitOptionsVariant options = MetaInKeeperCommitOptions<ZooKeeperWithFaultInjection>{
                     .need_rollback_blobs = false, .may_retry = true, .zookeeper = keeper.get(), .additional_requests = requests};
                 auto outcome = getKeeperOutcome(transaction->tryCommit(options));
+                /// The table requests with the same barrier come first, so this is a directory that was closed or dropped before the send.
+                if (outcome.barrier_failed)
+                    throw Exception(ErrorCodes::TABLE_IS_DROPPED,
+                        "{} was not applied: a table it writes is dropped or is being dropped, or is closed on this server ({})", what, outcome.code);
                 code = outcome.code;
                 responses = std::move(outcome.responses);
                 first_request = outcome.first_additional_request_idx;
             }
             else
+            {
+                FailPointInjection::pauseFailPoint(FailPoints::smt_write_barrier_pause_before_send);
                 code = keeper->tryMulti(requests, responses, /*check_session_valid=*/ true);
+            }
         }
         catch (...)
         {
+            if (isTableDroppedException())
+                throw;
             /// Does not prove that nothing was sent.
             const auto * keeper_error = current_exception_cast<const Coordination::Exception *>();
             if (!keeper_error || !Coordination::isHardwareError(keeper_error->code))
@@ -386,6 +406,8 @@ Coordination::Error commitCommand(
             if (failed < first_request)
                 return code;   /// A request of the disk.
             const size_t failed_request = failed - first_request;
+            /// Thrown here: the codes are those of a conflict, which many commands try again.
+            throwIfBarrierRefused(barriers, barrier_begin, failed_request, code);
             /// Before any conflict of the table is looked for: the requests of the database have the same error codes.
             if (check.database_ddl && check.database_ddl->contains(failed_request))
                 check.database_ddl->throwRefused(what, code);
@@ -976,6 +998,8 @@ std::optional<PartitionCommandResultInfo> StorageSharedMergeTree::attachSharedPa
         }
         catch (...)
         {
+            if (isTableDroppedException())
+                throw;   /// The directory is gone with the table, no other query has taken it.
             metadata->invalidateCache(source_dir);
             if (!metadata->existsDirectory(source_dir))
             {
@@ -1573,6 +1597,8 @@ PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
             }
             catch (...)
             {
+                if (isTableDroppedException())
+                    throw;   /// The directory is gone with the table, no other query has taken it.
                 /// Consumed by a concurrent ATTACH or DROP DETACHED: nothing to do. Still there: it stays a candidate, so the
                 /// covering part must not be attached over it.
                 metadata->invalidateCache(source);
@@ -1786,6 +1812,7 @@ bool StorageSharedMergeTree::replacePartitionFromById(
 
         auto transaction = metadata->createTransaction();
         OutcomeCheck check{.versioned = {alter_version}, .locks = {}, .instances = {}, .proof_records = {}};
+        check.other_table = &source;
         Coordination::Requests ops;
         ops.emplace_back(setVersioned(alter_version));
         ops.emplace_back(checkStructureVersion(*this, structures.target));
@@ -1968,6 +1995,7 @@ void StorageSharedMergeTree::movePartitionToTable(const StoragePtr & dest_table,
         auto transaction = metadata->createTransaction();
         const String range_path = fs::path(zookeeper_path) / "parts" / partition_id / range.name;
         OutcomeCheck check{.versioned = {alter_version, dest_alter_version}, .locks = {range.lock_ref}, .instances = {}, .proof_records = {range_path}};
+        check.other_table = dest.get();
         Coordination::Requests ops;
         ops.emplace_back(setVersioned(alter_version));
         ops.emplace_back(setVersioned(dest_alter_version));

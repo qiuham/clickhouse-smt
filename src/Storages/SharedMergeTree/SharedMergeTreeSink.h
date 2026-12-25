@@ -14,6 +14,7 @@ namespace DB
 {
 
 class StorageSharedMergeTree;
+struct SharedMergeTreeWriteBarrier;
 
 /// The memo id M of one publish and its bucket `memo_ids/<B>` (design 5.3): created by the publish multi itself, it decides
 /// whether a multi with an unknown outcome was applied, also after the published parts were merged away. Used by the inserts and
@@ -27,7 +28,7 @@ struct SharedMergeTreePublishMemo
     Coordination::Stat bucket_stat;
 
     /// Opens the bucket of the current time. Returns false if it is closed already.
-    bool chooseBucket(const ZooKeeperWithFaultInjectionPtr & zookeeper, const String & zookeeper_path);
+    bool chooseBucket(const ZooKeeperWithFaultInjectionPtr & zookeeper, const SharedMergeTreeWriteBarrier & barrier);
     /// Two requests: the check of the open bucket instance, then the creation of the memo node with `value`.
     void addRequests(Coordination::Requests & ops, const String & value) const;
     /// After the session fence: whether the multi was applied; nullopt if it cannot be decided. Throws on a hardware error.
@@ -68,7 +69,7 @@ public:
     /// `shared_merge_tree_memo_ids_remove_timeout_seconds`), with Keeper time only. Returns the number of removed buckets.
     /// The memo protocol belongs to the writer, as ReplicatedMergeTreeCleanupThread::clearOldBlocks to the deduplication.
     static size_t clearOldMemoIds(
-        const zkutil::ZooKeeperPtr & zookeeper, const String & zookeeper_path, Int64 remove_timeout_seconds, LoggerPtr log);
+        const zkutil::ZooKeeperPtr & zookeeper, const SharedMergeTreeWriteBarrier & barrier, Int64 remove_timeout_seconds, LoggerPtr log);
 
 private:
     struct PartToCommit

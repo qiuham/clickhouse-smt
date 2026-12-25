@@ -180,7 +180,7 @@ BrokenSet readBrokenSet(const StorageSharedMergeTree & storage, const zkutil::Zo
     {
         /// An old table without the node: create the (empty) root, then read it again. The empty root is allowed to stay; the
         /// partition parents are created only inside a detach multi, never here (design phase 2 block 4).
-        zookeeper->createIfNotExists(root, "");
+        fencedCreateIfNotExists(zookeeper, storage.getWriteBarrier(), root, "");
         partitions = zookeeper->getChildren(root, &root_stat);
     }
     else if (code != Coordination::Error::ZOK)
@@ -826,7 +826,7 @@ void SharedMergeTreePartCheckThread::runImpl()
         Coordination::Error code = Coordination::Error::ZOPERATIONTIMEOUT;
         try
         {
-            code = zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
+            code = tryFencedMulti(zookeeper, storage.getWriteBarrier(), ops, responses, /*check_session_valid=*/ true);
         }
         catch (const Coordination::Exception & e)
         {

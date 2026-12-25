@@ -109,21 +109,33 @@ TEST(LightweightSnapshot, LockRecordParseFailures)
 TEST(LightweightSnapshot, CommitRecordRoundTrip)
 {
     const String info = "S3('https://s3.example', 'snap-1')";
-    const String data = serializeSnapshotCommitRecord(info);
-    EXPECT_EQ(static_cast<UInt8>(data[0]), 1);
+    constexpr int64_t czxid = 0x1122334455667788;
+    const String data = serializeSnapshotCommitRecord(info, czxid);
+    EXPECT_EQ(static_cast<UInt8>(data[0]), 2);
+    EXPECT_EQ(static_cast<UInt8>(data[1]), 0x88);
 
     const auto parsed = tryParseSnapshotCommitRecord(data);
     ASSERT_TRUE(parsed.has_value());
     EXPECT_EQ(parsed->info, info);
+    EXPECT_EQ(parsed->creation_czxid, czxid);
+
+    /// Two creations with the same id and info: the records differ.
+    EXPECT_NE(data, serializeSnapshotCommitRecord(info, czxid + 1));
+
+    /// Version 1, without the identity of the creation.
+    const auto old = tryParseSnapshotCommitRecord(String("\1\3abc"));
+    ASSERT_TRUE(old.has_value());
+    EXPECT_EQ(old->info, "abc");
+    EXPECT_EQ(old->creation_czxid, 0);
 
     /// Empty info.
-    const auto empty = tryParseSnapshotCommitRecord(serializeSnapshotCommitRecord(""));
+    const auto empty = tryParseSnapshotCommitRecord(serializeSnapshotCommitRecord("", 1));
     ASSERT_TRUE(empty.has_value());
     EXPECT_TRUE(empty->info.empty());
 
     /// A multi-byte UTF-8 info round-trips byte-for-byte.
     const String utf8 = "快照\xE4\xB8\xAD\xE6\x96\x87";
-    const auto utf8_parsed = tryParseSnapshotCommitRecord(serializeSnapshotCommitRecord(utf8));
+    const auto utf8_parsed = tryParseSnapshotCommitRecord(serializeSnapshotCommitRecord(utf8, 1));
     ASSERT_TRUE(utf8_parsed.has_value());
     EXPECT_EQ(utf8_parsed->info, utf8);
 }
@@ -132,9 +144,14 @@ TEST(LightweightSnapshot, CommitRecordParseFailures)
 {
     EXPECT_FALSE(tryParseSnapshotCommitRecord("").has_value());
     /// Wrong version.
-    String wrong = serializeSnapshotCommitRecord("x");
-    wrong[0] = 2;
+    String wrong = serializeSnapshotCommitRecord("x", 1);
+    wrong[0] = 3;
     EXPECT_FALSE(tryParseSnapshotCommitRecord(wrong).has_value());
+    /// The identity of the creation is cut off, or is not a czxid.
+    EXPECT_FALSE(tryParseSnapshotCommitRecord(serializeSnapshotCommitRecord("", 1).substr(0, 8)).has_value());
+    EXPECT_FALSE(tryParseSnapshotCommitRecord(serializeSnapshotCommitRecord("", 1).substr(0, 9)).has_value());
+    EXPECT_FALSE(tryParseSnapshotCommitRecord(serializeSnapshotCommitRecord("x", 0)).has_value());
+    EXPECT_FALSE(tryParseSnapshotCommitRecord(serializeSnapshotCommitRecord("x", -1)).has_value());
     /// Truncated length prefix (no info bytes follow the varint).
     String truncated(1, '\1');
     truncated.push_back(5);   /// claims 5 bytes of info, none present
@@ -149,11 +166,11 @@ TEST(LightweightSnapshot, CommitRecordParseFailures)
         overflow.push_back(static_cast<char>(0xFF));
     EXPECT_FALSE(tryParseSnapshotCommitRecord(overflow).has_value());
     /// Trailing garbage after the declared info length is rejected.
-    String trailing = serializeSnapshotCommitRecord("x");
+    String trailing = serializeSnapshotCommitRecord("x", 1);
     trailing.push_back('!');
     EXPECT_FALSE(tryParseSnapshotCommitRecord(trailing).has_value());
     /// A length that exceeds the remaining bytes is rejected.
-    String too_long = serializeSnapshotCommitRecord("abc");
+    String too_long = serializeSnapshotCommitRecord("abc", 1);
     too_long.resize(too_long.size() - 1);
     EXPECT_FALSE(tryParseSnapshotCommitRecord(too_long).has_value());
 }

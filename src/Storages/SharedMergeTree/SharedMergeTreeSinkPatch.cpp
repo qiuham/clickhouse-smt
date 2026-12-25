@@ -296,7 +296,7 @@ void SharedMergeTreeSinkPatch::commit(const std::shared_ptr<DatabaseDDLOperation
     memo.id = toString(UUIDHelpers::generateV4());
     auto choose_memo_bucket = [&]
     {
-        if (!memo.chooseBucket(zookeeper, storage.zookeeper_path))
+        if (!memo.chooseBucket(zookeeper, storage.getWriteBarrier()))
             throw Exception(ErrorCodes::ABORTED, "The memo bucket of the current time is closed already (clock skew?)");
     };
     choose_memo_bucket();
@@ -306,6 +306,8 @@ void SharedMergeTreeSinkPatch::commit(const std::shared_ptr<DatabaseDDLOperation
     /// The Create requests of the first patch partitions, so a ZNODEEXISTS can be attributed to them (openai M2).
     std::vector<size_t> dir_create_indices;
     size_t memo_check_idx = 0;
+    const auto barrier = storage.getWriteBarrier();
+    size_t barrier_idx = 0;
     auto build_ops = [&]
     {
         dir_create_indices.clear();
@@ -365,6 +367,8 @@ void SharedMergeTreeSinkPatch::commit(const std::shared_ptr<DatabaseDDLOperation
             database_ddl->addTo(ops);
         memo_check_idx = ops.size();
         memo.addRequests(ops, published.front().part->temp_part->part->name);
+        barrier_idx = ops.size();
+        barrier.addTo(ops);
         return ops;
     };
 
@@ -478,6 +482,12 @@ void SharedMergeTreeSinkPatch::commit(const std::shared_ptr<DatabaseDDLOperation
         }
         catch (...)
         {
+            if (isTableDroppedException())
+            {
+                /// Thrown while the files were staged, before anything was sent.
+                disk_transaction = std::move(transaction);
+                throw;
+            }
             /// Does not prove that nothing was sent: decided by the memo id below.
             tryLogCurrentException(log, "Failed to commit the patch parts");
             outcome = {};
@@ -486,6 +496,11 @@ void SharedMergeTreeSinkPatch::commit(const std::shared_ptr<DatabaseDDLOperation
         const auto code = outcome.code;
         if (code == Coordination::Error::ZOK)
             return finish_committed();
+        if (outcome.barrier_failed)
+        {
+            disk_transaction = std::move(transaction);
+            barrier.throwDropped(code);
+        }
 
         /// Refused as in SharedMergeTreeSink: a user error in the responses of the server, or ZBADARGUMENTS (refused before it
         /// was sent, for example bigger than `max_request_size`).
@@ -531,6 +546,7 @@ void SharedMergeTreeSinkPatch::commit(const std::shared_ptr<DatabaseDDLOperation
         if (failed_request < outcome.first_additional_request_idx)
             break;
         failed_idx = failed_request - outcome.first_additional_request_idx;
+        throwIfBarrierRefused({&barrier, 1}, barrier_idx, *failed_idx, code);
         LOG_INFO(log, "The multi of the lightweight update was refused by request {}: {}, {}", *failed_idx, ops[*failed_idx]->getPath(), code);
         /// First: the requests of the database have the same error codes as the conflicts of the table.
         if (database_ddl && database_ddl->contains(*failed_idx))

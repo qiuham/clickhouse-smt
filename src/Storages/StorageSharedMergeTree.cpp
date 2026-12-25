@@ -2,8 +2,10 @@
 
 #include <Storages/SharedMergeTree/SharedMergeTreeMergeMutateTask.h>
 #include <Storages/SharedMergeTree/PartsKillerThread.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeInstance.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsRemover.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeTableRemoval.h>
 #include <Storages/SharedMergeTree/SnapshotMountReplay.h>
 #include <Storages/MergeTree/MergeTreeDataPartBuilder.h>
 #include <Storages/MergeTree/MergeTreeDataSelectExecutor.h>
@@ -35,6 +37,7 @@
 #include <IO/ReadHelpers.h>
 #include <IO/WriteHelpers.h>
 #include <Processors/QueryPlan/QueryPlan.h>
+#include <Common/ZooKeeper/EphemeralNodeGuard.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/ZooKeeper/ZooKeeperPathUtils.h>
@@ -55,6 +58,7 @@
 #include <Backups/IBackupEntry.h>
 #include <Backups/IRestoreCoordination.h>
 #include <Backups/RestorerFromBackup.h>
+#include <Backups/SnapshotCommitMutexGuard.h>
 #include <Backups/SnapshotCommon.h>
 #include <Backups/SnapshotCreationGuard.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
@@ -66,7 +70,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <thread>
 
 
 namespace ProfileEvents
@@ -176,7 +179,6 @@ namespace ErrorCodes
     extern const int NOT_INITIALIZED;
     extern const int REPLICA_ALREADY_EXISTS;
     extern const int PART_IS_TEMPORARILY_LOCKED;
-    extern const int QUERY_WAS_CANCELLED;
     extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_PERMANENTLY_READ_ONLY;
     extern const int TABLE_IS_READ_ONLY;
@@ -328,40 +330,6 @@ String objectStorageEndpoint(const DiskPtr & disk)
 {
     const auto storage = disk->getObjectStorage();
     return storage ? storage->getDescription() : String();
-}
-
-/// The shared `commit_mutex` of design 4.7, acquired and released by a last-replica DROP; the same ephemeral node a snapshot
-/// commit holds across its revalidation and commit.
-///
-/// Creates `/clickhouse/snapshot` on first use (a plain DROP of a table that never saw a snapshot must not fail with ZNONODE).
-/// The wait for a concurrent holder is strictly serializing (a holder can be a whole table removal), so it is bounded only by
-/// the caller's cancellation and the Keeper session; it never bypasses the mutex on a timeout.
-zkutil::EphemeralNodeHolderPtr acquireSnapshotCommitMutex(
-    const zkutil::ZooKeeperPtr & zookeeper, const std::function<bool()> & is_cancelled)
-{
-    const String root = std::string(SNAPSHOT_ROOT_PATH);
-    const auto root_code = zookeeper->tryCreate(root, "", zkutil::CreateMode::Persistent);
-    if (root_code != Coordination::Error::ZOK && root_code != Coordination::Error::ZNODEEXISTS)
-        throw zkutil::KeeperException::fromPath(root_code, root);
-
-    const String mutex_path = root + "/" + std::string(SNAPSHOT_COMMIT_MUTEX_NAME);
-    for (;;)
-    {
-        if (is_cancelled && is_cancelled())
-            throw Exception(ErrorCodes::QUERY_WAS_CANCELLED, "Cancelled while waiting for the snapshot commit mutex");
-        if (zookeeper->expired())
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "The Keeper session expired while waiting for the snapshot commit mutex");
-
-        const auto code = zookeeper->tryCreate(mutex_path, "", zkutil::CreateMode::Ephemeral);
-        if (code == Coordination::Error::ZOK)
-            return zkutil::EphemeralNodeHolder::existing(mutex_path, *zookeeper);
-        if (code == Coordination::Error::ZNODEEXISTS)
-        {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            continue;
-        }
-        throw zkutil::KeeperException::fromPath(code, mutex_path);
-    }
 }
 
 /// G09 (design 5.x): the soft limit of the registry of locally merged parts. Hitting it triggers one pass that removes only
@@ -557,6 +525,7 @@ StorageSharedMergeTree::~StorageSharedMergeTree()
         tryLogCurrentException(log);
     }
     unregisterBlobsListTable();
+    table_barrier_registration.reset();
 
     /// As StorageReplicatedMergeTree: the assignee stops before the members are destroyed even if shutdown threw (finish is
     /// idempotent). The interserver endpoints must not stay registered pointing at this storage if shutdown threw before it
@@ -688,7 +657,19 @@ void StorageSharedMergeTree::initializeSharedDirectory(const String & path_on_di
                 getStorageID().getNameForLogs(), relative_data_path, path_on_disk);
         return;
     }
-    initializeDirectoriesAndFormatVersion(path_on_disk, /*attach=*/ true, date_column_name_for_initialization);
+    /// Before the first write there: the creation of the directories must not bring back the directory of a removed table. Also for a
+    /// table that mounts a snapshot, which has directories of its own.
+    registerTableBarrier(path_on_disk);
+    try
+    {
+        initializeDirectoriesAndFormatVersion(path_on_disk, /*attach=*/ true, date_column_name_for_initialization);
+    }
+    catch (...)
+    {
+        /// The table does not work with the directory: only its own registration goes, the next attempt makes a new one.
+        table_barrier_registration.reset();
+        throw;
+    }
     shared_directory_initialized = true;
     /// The format of the new parts (design 4.7): the disk reads the settings when it creates a part directory of this table. A table
     /// that mounts a snapshot creates none, and must not take the place of the source table there.
@@ -718,6 +699,28 @@ void StorageSharedMergeTree::invalidateMetadataCache(const String & path, bool r
     {
         tryLogCurrentException(log, "Cannot invalidate the metadata cache of " + path);
     }
+}
+
+void StorageSharedMergeTree::registerTableBarrier(const String & path_on_disk)
+{
+    /// The one of a previous attempt goes first: both have the same owner.
+    table_barrier_registration.reset();
+    auto disk = getSharedDisk();
+    auto * metadata_storage = getKeeperMetadataStorage(disk);
+    if (!metadata_storage)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The shared disk of a SharedMergeTree table is not a Keeper disk");
+    /// A member, not only a call at shutdown: it also works for a constructor that throws, which has no destructor. Set first, so that
+    /// nothing can fail between the registration and this; without a registration it does nothing.
+    table_barrier_registration = [disk, metadata_storage, path_on_disk, owner = this] { metadata_storage->unregisterTableBarrier(path_on_disk, owner); };
+    metadata_storage->registerTableBarrier(path_on_disk, zookeeper_path, table_czxid, this);
+}
+
+SharedMergeTreeWriteBarrier StorageSharedMergeTree::getWriteBarrier() const
+{
+    const int64_t czxid = table_czxid;
+    if (!czxid)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Table {} was not opened in Keeper yet", getStorageID().getNameForLogs());
+    return {.table_path = zookeeper_path, .table_czxid = czxid, .table_name = getStorageID().getNameForLogs()};
 }
 
 void StorageSharedMergeTree::registerBlobsListTable()
@@ -1042,7 +1045,7 @@ void StorageSharedMergeTree::runReplicaFlagsReconciliation()
         /// The lifecycle may have changed while the Keeper answers were awaited: never write after the task was stopped.
         if (!replicaFlagsReconciliationRunnable())
             return;
-        zookeeper->multi(ops);
+        fencedMulti(zookeeper, getWriteBarrier(), ops);
     }
     catch (...)
     {
@@ -1052,38 +1055,76 @@ void StorageSharedMergeTree::runReplicaFlagsReconciliation()
 
 StorageSharedMergeTree::TablePathState StorageSharedMergeTree::prepareTablePath(const zkutil::ZooKeeperPtr & zookeeper)
 {
-    const fs::path table_path = zookeeper_path;
+    const auto nodes = readSharedMergeTreeRootNodes(zookeeper, zookeeper_path);
+    /// Never joined, and its remains are never removed: only its catalog may do that.
+    if (nodes.catalog_owner)
+        throwTableOfSharedCatalog(nodes.is_dropped);
 
     /// As StorageReplicatedMergeTree: `replicas` exists only while the table exists and is not being removed.
-    if (zookeeper->exists(table_path / "replicas"))
+    if (nodes.has_replicas)
         return TablePathState::Exists;
 
     /// As StorageReplicatedMergeTree::createTableIfNotExistsAttempt: leftovers of an incompletely dropped table.
-    if (zookeeper->exists(table_path / "dropped"))
+    if (nodes.root_czxid && nodes.is_dropped)
     {
         LOG_WARNING(log, "Removing leftovers from table {} (this might take several minutes)", zookeeper_path);
-        String drop_lock_path = table_path / "dropped" / "lock";
-        Coordination::Error code = zookeeper->tryCreate(drop_lock_path, "", zkutil::CreateMode::Ephemeral);
-
-        if (code == Coordination::Error::ZNONODE || code == Coordination::Error::ZNODEEXISTS)
+        if (!removeLeftovers(zookeeper, *nodes.root_czxid))
         {
-            LOG_WARNING(log, "The leftovers from table {} were removed by another replica", zookeeper_path);
-        }
-        else if (code != Coordination::Error::ZOK)
-        {
-            throw Coordination::Exception::fromPath(code, drop_lock_path);
-        }
-        else
-        {
-            auto metadata_drop_lock = zkutil::EphemeralNodeHolder::existing(drop_lock_path, *zookeeper);
-            if (!removeTableNodesFromZooKeeper(zookeeper, metadata_drop_lock, /*expected_path_on_disk=*/ {}))
-            {
-                /// Someone is recursively removing table right now, we cannot create new table until old one is removed
-                return TablePathState::BeingRemoved;
-            }
+            /// Someone is recursively removing table right now, we cannot create new table until old one is removed
+            return TablePathState::BeingRemoved;
         }
     }
     return TablePathState::Free;
+}
+
+void StorageSharedMergeTree::throwTableOfSharedCatalog(bool table_is_dropped) const
+{
+    if (table_is_dropped)
+        throw Exception(ErrorCodes::ABORTED, "The table at {} in Keeper belongs to a Shared database and is being dropped by it", zookeeper_path);
+    throw Exception(ErrorCodes::BAD_ARGUMENTS,
+        "The table at {} in Keeper belongs to a Shared database, it cannot be used in another database", zookeeper_path);
+}
+
+bool StorageSharedMergeTree::removeLeftovers(const zkutil::ZooKeeperPtr & zookeeper, int64_t root_czxid)
+{
+    const String drop_lock_path = fs::path(zookeeper_path) / "dropped" / "lock";
+    auto code = Coordination::Error::ZOK;
+    const auto lock_czxid = zkutil::EphemeralNodeGuard::tryCreateNode(zookeeper, drop_lock_path, code);
+    if (!lock_czxid)
+    {
+        /// The multi that creates the new table decides whether the path is free.
+        LOG_WARNING(log, "The leftovers from table {} were removed or are being removed by another replica ({})", zookeeper_path, code);
+        return true;
+    }
+    zkutil::EphemeralNodeGuard drop_lock(zookeeper, drop_lock_path, *lock_czxid);
+
+    /// Under the lock: the same root, and what it says about its directory. `path_on_disk` is created together with the root and removed
+    /// together with it, so it belongs to this instance; the credentials check the root and the lock in every request that follows.
+    const auto nodes = readSharedMergeTreeRootNodes(zookeeper, zookeeper_path);
+    if (!nodes.root_czxid || *nodes.root_czxid != root_czxid || !nodes.is_dropped || nodes.has_replicas || nodes.catalog_owner)
+    {
+        LOG_WARNING(log, "Table {} was changed before its leftovers could be removed", zookeeper_path);
+        return false;
+    }
+    if (!nodes.path_on_disk || nodes.path_on_disk->empty())
+        throw Exception(ErrorCodes::CORRUPTED_DATA,
+            "The leftovers of table {} are not removed: they have no `path_on_disk`, so it is not known where its files are. "
+            "Find the directory and restore the node", zookeeper_path);
+    /// The leftovers may be on another disk than this table. Without a mark (made by an older version) only the directory itself
+    /// proves that it is this one.
+    const auto disk = getSharedDisk();
+    const auto * metadata_storage = getKeeperMetadataStorage(disk);
+    if (!metadata_storage)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Disk {} does not keep its metadata in Keeper", disk->getName());
+    const String disk_root = metadata_storage->getZooKeeperPath();
+    const bool is_this_disk = nodes.dropped_data.empty()
+        ? zookeeper->exists(metadata_storage->keeperPath(*nodes.path_on_disk)) : nodes.dropped_data == disk_root;
+    if (!is_this_disk)
+        throw Exception(ErrorCodes::CORRUPTED_DATA,
+            "The leftovers of table {} are not removed: nothing proves that directory {} was on disk {} ({} in Keeper), the removal was "
+            "started for a disk at '{}'. Create the table on that disk, or check the directory and remove the leftovers by hand",
+            zookeeper_path, *nodes.path_on_disk, disk->getName(), disk_root, nodes.dropped_data);
+    return removeDroppedTable(zookeeper, root_czxid, drop_lock, *nodes.path_on_disk);
 }
 
 void StorageSharedMergeTree::addCreateTableRequests(
@@ -1091,6 +1132,8 @@ void StorageSharedMergeTree::addCreateTableRequests(
 {
     /// Parents before children (design 5.1). Partitions (parts/{p}, block_numbers/{p}) come with their first block number.
     const fs::path table_path = zookeeper_path;
+    /// Before the root, so that a table of a Shared database at this path refuses the multi by this request (G23 design 5.2).
+    ops.emplace_back(zkutil::makeCheckRequest(table_path / CATALOG_OWNER_TABLE_NODE, -1, /*not_exists=*/ true));
     ops.emplace_back(zkutil::makeCreateRequest(zookeeper_path, "", zkutil::CreateMode::Persistent));
     ops.emplace_back(zkutil::makeCreateRequest(table_path / "metadata",
         ReplicatedMergeTreeTableMetadata(*this, metadata_snapshot).toString(), zkutil::CreateMode::Persistent));
@@ -1108,13 +1151,14 @@ String StorageSharedMergeTree::createTableAndReplicaIfNotExist(const StorageMeta
 {
     auto zookeeper = getZooKeeper();
     const fs::path table_path = zookeeper_path;
-    zookeeper->createAncestors(zookeeper_path);
 
     for (size_t i = 0; i < 1000; ++i)
     {
         if (auto process_list_element = getContext()->getProcessListElementSafe())
             process_list_element->checkTimeLimit();
 
+        /// Every round: a concurrent DROP may remove the empty ancestors after it removes the table.
+        zookeeper->createAncestors(zookeeper_path);
         const auto path_state = prepareTablePath(zookeeper);
         if (path_state == TablePathState::Exists)
             break;
@@ -1134,6 +1178,13 @@ String StorageSharedMergeTree::createTableAndReplicaIfNotExist(const StorageMeta
         {
             LOG_INFO(log, "Created table {} with data in {}", zookeeper_path, path_on_disk);
             break;
+        }
+        if (code == Coordination::Error::ZNONODE)
+        {
+            /// The ancestors were removed again by a concurrent DROP between createAncestors and the multi.
+            LOG_INFO(log, "Table {} ancestors were removed by a concurrent DROP, retrying", zookeeper_path);
+            sleepForMilliseconds(100);
+            continue;
         }
         if (code != Coordination::Error::ZNODEEXISTS)
             zkutil::KeeperMultiException::check(code, ops, responses);
@@ -1274,6 +1325,9 @@ String StorageSharedMergeTree::readPathOnDisk(const zkutil::ZooKeeperPtr & zooke
             "The table at {} in Keeper is not a SharedMergeTree table of this version (no `path_on_disk`, or it has `manifests`)",
             zookeeper_path);
 
+    if (zookeeper->exists(table_path / CATALOG_OWNER_TABLE_NODE))
+        throwTableOfSharedCatalog(zookeeper->exists(table_path / "dropped"));
+
     /// The instance of the table this replica works with; a new instance under the same path is another table.
     if (table_czxid && table_czxid != table_stat.czxid)
         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
@@ -1384,12 +1438,15 @@ void StorageSharedMergeTree::createReplica(const zkutil::ZooKeeperPtr & zookeepe
         const size_t pin_check_idx = isSnapshotMount() ? ops.size() : std::numeric_limits<size_t>::max();
         if (isSnapshotMount())
             ops.emplace_back(makeCheckSnapshotMountPinRequest());
+        /// A table of a Shared database is never joined (G23 design 5.2).
+        const size_t owner_check_idx = ops.size();
+        ops.emplace_back(zkutil::makeCheckRequest(fs::path(zookeeper_path) / CATALOG_OWNER_TABLE_NODE, -1, /*not_exists=*/ true));
         const size_t replica_create_idx = ops.size();
         addCreateReplicaRequests(ops, current_metadata);
 
         Coordination::Responses responses;
         fiu_do_on(FailPoints::smt_sleep_in_constructor, { sleepForSeconds(5); });
-        auto code = zookeeper->tryMulti(ops, responses);
+        auto code = tryFencedMulti(zookeeper, getWriteBarrier(), ops, responses);
         if (code == Coordination::Error::ZOK)
             return record_replica_instance();
 
@@ -1423,6 +1480,9 @@ void StorageSharedMergeTree::createReplica(const zkutil::ZooKeeperPtr & zookeepe
             throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS, "Replica {} already exists", replica_path);
         }
 
+        if (failed_idx == owner_check_idx)
+            throwTableOfSharedCatalog(/*table_is_dropped=*/ false);
+
         if (failed_idx == pin_check_idx)
             throw SnapshotMountUnavailable(ErrorCodes::TABLE_IS_READ_ONLY,
                 "Pin {} of table {} was removed during CREATE", getSnapshotMountPinPath(), zookeeper_path);
@@ -1435,14 +1495,15 @@ void StorageSharedMergeTree::createReplica(const zkutil::ZooKeeperPtr & zookeepe
     UNREACHABLE();
 }
 
-bool StorageSharedMergeTree::dropReplica(const zkutil::ZooKeeperPtr & zookeeper, const String & expected_path_on_disk)
+void StorageSharedMergeTree::dropReplica(
+    const zkutil::ZooKeeperPtr & zookeeper, SnapshotCommitMutexGuard & drop_mutex, const String & expected_path_on_disk)
 {
     const fs::path table_path = zookeeper_path;
 
     if (!zookeeper->exists(replica_path))
     {
         LOG_INFO(log, "Removing replica {} does not exist", replica_path);
-        return false;
+        return;
     }
 
     /// The order of StorageReplicatedMergeTree::dropReplica (R:1588-1632): the nodes of the replica first (one multi here; the
@@ -1464,7 +1525,7 @@ bool StorageSharedMergeTree::dropReplica(const zkutil::ZooKeeperPtr & zookeeper,
         catch (const Coordination::Exception & e)
         {
             if (e.code == Coordination::Error::ZNONODE)
-                return false;   /// The replica vanished concurrently: nothing is left to remove.
+                return;   /// The replica vanished concurrently: nothing is left to remove.
             throw;
         }
 
@@ -1541,42 +1602,69 @@ bool StorageSharedMergeTree::dropReplica(const zkutil::ZooKeeperPtr & zookeeper,
         zookeeper->trySet(table_path / "replicas", "", -1);
     LOG_INFO(log, "Removed replica {}", replica_path);
 
-    /// From here as StorageReplicatedMergeTree::dropReplica.
+    dropTableWithoutReplicas(zookeeper, drop_mutex, expected_path_on_disk);
+}
+
+void StorageSharedMergeTree::dropTableWithoutReplicas(
+    const zkutil::ZooKeeperPtr & zookeeper, SnapshotCommitMutexGuard & drop_mutex, const String & expected_path_on_disk)
+{
+    const fs::path table_path = zookeeper_path;
+
+    /// As StorageReplicatedMergeTree::dropReplica.
     Strings replicas;
     if (Coordination::Error::ZOK != zookeeper->tryGetChildren(table_path / "replicas", replicas) || !replicas.empty())
-        return false;
+        return;
 
     LOG_INFO(log, "{} is the last replica, will remove table", replica_path);
 
     /// Removing `replicas` makes this server the only one that removes the table; `dropped` with its ephemeral `lock` protects
     /// the removal against a concurrent creation of a new table at this path (see StorageReplicatedMergeTree::dropReplica).
+    /// From here on nobody can write anything of the table (SharedMergeTreeWriteBarrier), and no snapshot of it can be committed.
     Coordination::Requests ops;
     Coordination::Responses responses;
-    String drop_lock_path = table_path / "dropped" / "lock";
+    const String drop_lock_path = table_path / "dropped" / "lock";
+    constexpr size_t table_check_idx = 0;
+    constexpr size_t mutex_check_idx = 1;
+    ops.emplace_back(makeCheckStatRequest(zookeeper_path, -1, table_czxid));
+    ops.emplace_back(drop_mutex.makeCheckRequest());
     ops.emplace_back(zkutil::makeRemoveRequest(table_path / "replicas", -1));
-    ops.emplace_back(zkutil::makeCreateRequest(table_path / "dropped", "", zkutil::CreateMode::Persistent));
-    ops.emplace_back(zkutil::makeCreateRequest(drop_lock_path, "", zkutil::CreateMode::Ephemeral));
-    Coordination::Error code = zookeeper->tryMulti(ops, responses);
-
-    if (code == Coordination::Error::ZNONODE || code == Coordination::Error::ZNODEEXISTS)
-    {
-        LOG_WARNING(log, "Table {} is already started to be removing by another replica right now", replica_path);
-        return false;
-    }
-    if (code == Coordination::Error::ZNOTEMPTY)
-    {
-        LOG_WARNING(log, "Another replica was suddenly created, will keep the table {}", replica_path);
-        return false;
-    }
+    /// Its data says which disk has the directory, for whoever finishes the removal if this server does not (removeLeftovers).
+    ops.emplace_back(zkutil::makeCreateRequest(
+        table_path / "dropped", getSharedDisk()->getMetadataStorage()->getZooKeeperPath(), zkutil::CreateMode::Persistent));
+    const size_t drop_lock_idx = ops.size();
+    zkutil::EphemeralNodeGuard::addCreateRequests(ops, drop_lock_path);
+    const auto code = zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
     if (code != Coordination::Error::ZOK)
+    {
+        const size_t failed_idx = zkutil::getFailedOpIndex(code, responses);
+        if (failed_idx == mutex_check_idx)
+            throw Exception(ErrorCodes::ABORTED, "The snapshot commit mutex was lost during the removal of table {}. You can retry this error", zookeeper_path);
+        if (failed_idx == table_check_idx || code == Coordination::Error::ZNONODE || code == Coordination::Error::ZNODEEXISTS)
+        {
+            LOG_WARNING(log, "Table {} is already started to be removing by another replica right now", replica_path);
+            return;
+        }
+        if (code == Coordination::Error::ZNOTEMPTY)
+        {
+            LOG_WARNING(log, "Another replica was suddenly created, will keep the table {}", replica_path);
+            return;
+        }
         zkutil::KeeperMultiException::check(code, ops, responses);
+    }
 
-    auto metadata_drop_lock = zkutil::EphemeralNodeHolder::existing(drop_lock_path, *zookeeper);
+    /// Owned at once: nothing between the multi and this can lose the lock.
+    zkutil::EphemeralNodeGuard drop_lock(
+        zookeeper, drop_lock_path, zkutil::EphemeralNodeGuard::getCreatedCzxid(responses, drop_lock_idx));
+
+    /// A snapshot that revalidates its locks after this sees `dropped`. The removal may take minutes: the snapshots and the removals of
+    /// other tables do not wait for it.
+    drop_mutex.release();
+
     LOG_INFO(log, "Removing table {} (this might take several minutes)", zookeeper_path);
     /// The directory this table worked with: removed only if `path_on_disk` still names it.
     /// As StorageReplicatedMergeTree::dropZookeeperReplica: the empty ancestors of the table path go after a complete removal,
     /// on the DROP path only (a CREATE that removes the remains of a dropped table keeps its own ancestors).
-    if (removeTableNodesFromZooKeeper(zookeeper, metadata_drop_lock, expected_path_on_disk))
+    if (removeDroppedTable(zookeeper, table_czxid, drop_lock, expected_path_on_disk))
     {
         try
         {
@@ -1588,78 +1676,34 @@ bool StorageSharedMergeTree::dropReplica(const zkutil::ZooKeeperPtr & zookeeper,
                 zookeeper_info.path, getCurrentExceptionMessage(false));
         }
     }
-    return true;
 }
 
-bool StorageSharedMergeTree::removeTableNodesFromZooKeeper(
-    const zkutil::ZooKeeperPtr & zookeeper, const zkutil::EphemeralNodeHolderPtr & metadata_drop_lock, const String & expected_path_on_disk)
+bool StorageSharedMergeTree::removeDroppedTable(
+    const zkutil::ZooKeeperPtr & zookeeper, int64_t root_czxid, zkutil::EphemeralNodeGuard & drop_lock, const String & expected_path_on_disk)
 {
-    const fs::path table_path = zookeeper_path;
+    /// Design 4.7: a diagnostic re-check. Any lock appearing here belongs to a snapshot that cannot commit (its revalidation sees
+    /// `dropped`), so this only logs and continues: aborting here would leave the table half-removed.
+    Strings locks;
+    const String locks_root = std::string(SNAPSHOT_ROOT_PATH) + "/" + toString(getStorageID().uuid);
+    if (zookeeper->tryGetChildren(locks_root, locks) == Coordination::Error::ZOK && !locks.empty())
+        LOG_ERROR(log, "Concurrent uncommittable snapshot locks appeared for table {} during DROP; deleting anyway", zookeeper_path);
 
-    /// There are no replicas any more, so nobody reads the parts of the source table through this one.
-    removeSnapshotMountPinAndHolders(zookeeper);
-
-    /// The shared directory goes at the point where StorageReplicatedMergeTree removes the nodes of the table, and before
-    /// them, while `path_on_disk` still names it: if this stops, the next CREATE at this path finishes it.
-    String path_on_disk;
-    if (zookeeper->tryGet(table_path / "path_on_disk", path_on_disk) && !path_on_disk.empty())
+    const SharedMergeTreeRemoval removal{
+        .zookeeper = zookeeper,
+        .zookeeper_path = zookeeper_path,
+        .disk = getSharedDisk(),
+        .expected_path_on_disk = expected_path_on_disk,
+        .credentials = {
+            .checks = {makeCheckStatRequest(zookeeper_path, -1, root_czxid), drop_lock.makeCheckRequest()},
+            .final_requests = {zkutil::makeRemoveRequest(drop_lock.getPath(), -1)}},
+        .is_cancelled = [] { return DatabaseCatalog::instance().isShuttingDown(); },
+        .log = log.load()};
+    if (!removeSharedTable(removal))
     {
-        if (!expected_path_on_disk.empty() && path_on_disk != expected_path_on_disk)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Table {} works in directory {}, but its directory in Keeper is {}",
-                zookeeper_path, expected_path_on_disk, path_on_disk);
-        auto disk = getSharedDisk();
-        disk->getMetadataStorage()->invalidateCache(path_on_disk);
-        if (disk->existsDirectory(path_on_disk))
-        {
-            /// Design 4.7: a diagnostic re-check right before the directory removal. The commit mutex guarantees that any lock
-            /// appearing here belongs to a snapshot that cannot commit (it could not take the mutex during this DROP), so this
-            /// only logs and continues: aborting here would leave the table half-removed.
-            Strings locks;
-            const String locks_root = std::string(SNAPSHOT_ROOT_PATH) + "/" + toString(getStorageID().uuid);
-            if (zookeeper->tryGetChildren(locks_root, locks) == Coordination::Error::ZOK && !locks.empty())
-                LOG_ERROR(log, "Concurrent uncommittable snapshot locks appeared for table {} during DROP; deleting anyway",
-                    zookeeper_path);
-
-            LOG_INFO(log, "Removing directory {} of table {} from disk {}", path_on_disk, zookeeper_path, disk->getName());
-            disk->removeRecursiveWithLimit(path_on_disk);
-        }
-    }
-
-    /// From here as StorageReplicatedMergeTree::removeTableNodesFromZooKeeper.
-    Strings children;
-    Coordination::Error code = zookeeper->tryGetChildren(zookeeper_path, children);
-    if (code == Coordination::Error::ZNONODE)
-    {
-        LOG_WARNING(log, "Table {} was already removed from ZooKeeper, looks like a concurrent operation removed it", zookeeper_path);
-        return true;
-    }
-
-    for (const auto & child : children)
-        if (child != "dropped")
-            zookeeper->tryRemoveRecursive(table_path / child);
-
-    Coordination::Requests ops;
-    Coordination::Responses responses;
-    ops.emplace_back(zkutil::makeRemoveRequest(metadata_drop_lock->getPath(), -1));
-    ops.emplace_back(zkutil::makeRemoveRequest(table_path / "dropped", -1));
-    ops.emplace_back(zkutil::makeRemoveRequest(zookeeper_path, -1));
-    code = zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
-
-    if (code == Coordination::Error::ZNONODE)
-    {
-        LOG_WARNING(log, "Table {} was not completely removed from ZooKeeper, some nodes were already removed by a concurrent operation", zookeeper_path);
+        LOG_WARNING(log, "Table {} was not completely removed from ZooKeeper, a concurrent operation removes it", zookeeper_path);
         return false;
     }
-    if (code == Coordination::Error::ZNOTEMPTY)
-    {
-        LOG_ERROR(log, "Table was not completely removed from ZooKeeper, {} still exists and may contain some garbage,"
-            "but someone is removing it right now.", zookeeper_path);
-        return false;
-    }
-    if (code != Coordination::Error::ZOK)
-        zkutil::KeeperMultiException::check(code, ops, responses);
-
-    metadata_drop_lock->setAlreadyRemoved();
+    drop_lock.detach();   /// Removed together with the root.
     LOG_INFO(log, "Table {} was successfully removed from ZooKeeper", zookeeper_path);
     return true;
 }
@@ -1862,6 +1906,8 @@ void StorageSharedMergeTree::shutdown(bool)
     /// After the background tasks are stopped: a merge or insert finishing in partialShutdown() still writes its part in the
     /// format of the table.
     unregisterBlobsListTable();
+    /// Nothing of this table is written any more. DROP comes after this, it only removes.
+    table_barrier_registration.reset();
     replica_set.unregisterMetrics();
     reported_outdated_parts.set(0);
     reported_condemned_parts.set(0);
@@ -2316,7 +2362,8 @@ void StorageSharedMergeTree::drop()
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::drop");
     /// Known to have nothing in Keeper (the replica is not there): nothing to remove. Unknown (Keeper was not reachable so
-    /// far) is not "nothing": the replica may be there.
+    /// far) is not "nothing": the replica may be there. Also the case after a DROP that stopped behind the removal of the replica: what
+    /// is left of the table is removed by the next CREATE at its path (prepareTablePath), not by a repeated DROP.
     if (has_metadata_in_zookeeper.has_value() && !*has_metadata_in_zookeeper)
         return;
 
@@ -2345,18 +2392,26 @@ void StorageSharedMergeTree::drop()
         expected_path_on_disk = readPathOnDisk(zookeeper);
     }
 
+    /// The parts belong to all replicas; only the last one removes them, under the removal lock (dropReplica). The local
+    /// objects of the parts do not touch the shared disk when they are destroyed.
+    auto drop_mutex = lockSnapshotsForDrop(zookeeper);
+    dropReplica(zookeeper, *drop_mutex, expected_path_on_disk);
+}
+
+std::unique_ptr<SnapshotCommitMutexGuard> StorageSharedMergeTree::lockSnapshotsForDrop(const zkutil::ZooKeeperPtr & zookeeper) const
+{
     /// The DROP gate of design 4.7: acquire the commit mutex shared with the snapshot commit, then refuse the DROP when this
     /// table still has live snapshot locks (also in-progress ones: they are written under `{table_uuid}` before the commit).
-    /// The mutex stays held through `dropReplica` (and `removeTableNodesFromZooKeeper`), so a snapshot that starts meanwhile
-    /// cannot pass its revalidation and commit between the lock check and the removal; it is released by RAII at the end.
+    /// The mutex is held until `dropped` is created (dropTableWithoutReplicas checks it in the same multi), so a snapshot that starts
+    /// meanwhile cannot pass its revalidation and commit between the lock check and the removal.
     /// The wait is cancellable only by the query itself (a cancelled DROP) and by the Keeper session: the table's own
     /// `shutdown_called`/`shutdown_prepared_called` flags are NOT a cancellation signal here — InterpreterDropQuery runs
     /// `flushAndShutdown` before `drop()`, so they are already set for every normal DROP.
-    auto drop_mutex = acquireSnapshotCommitMutex(zookeeper, [this]()
+    auto drop_mutex = SnapshotCommitMutexGuard::acquire(zookeeper, SnapshotCommitMutexGuard::MAX_WAIT_MS_OF_DROP, [this]()
     {
         if (const auto process_list_element = getContext()->getProcessListElementSafe())
             return !process_list_element->checkTimeLimitSoft();
-        return false;
+        return DatabaseCatalog::instance().isShuttingDown();
     });
     const String locks_root = std::string(SNAPSHOT_ROOT_PATH) + "/" + toString(getStorageID().uuid);
     Strings locks;
@@ -2366,10 +2421,7 @@ void StorageSharedMergeTree::drop()
             "Table {} has live snapshot locks; unlock the snapshots before DROP", getStorageID().getNameForLogs());
     if (locks_code != Coordination::Error::ZOK && locks_code != Coordination::Error::ZNONODE)
         throw zkutil::KeeperException::fromPath(locks_code, locks_root);
-
-    /// The parts belong to all replicas; only the last one removes them, under the removal lock (dropReplica). The local
-    /// objects of the parts do not touch the shared disk when they are destroyed.
-    dropReplica(zookeeper, expected_path_on_disk);
+    return drop_mutex;
 }
 
 MutationCounters StorageSharedMergeTree::getMutationCounters() const
@@ -2494,7 +2546,7 @@ void StorageSharedMergeTree::createPartitionIfNotExists(const String & partition
         ops.push_back(zkutil::makeSetRequest(table_path / "parts", "", -1));
 
         Coordination::Responses responses;
-        Coordination::Error code = zookeeper->tryMulti(ops, responses);
+        Coordination::Error code = tryFencedMulti(zookeeper, getWriteBarrier(), ops, responses);
         if (code != Coordination::Error::ZOK && code != Coordination::Error::ZNODEEXISTS)
             zkutil::KeeperMultiException::check(code, ops, responses);
     }
@@ -2505,7 +2557,7 @@ void StorageSharedMergeTree::createPartitionIfNotExists(const String & partition
         ops.push_back(zkutil::makeCreateRequest(table_path / "parts" / partition_id, "", zkutil::CreateMode::Persistent));
         ops.push_back(zkutil::makeSetRequest(table_path / "parts", "", -1));
         Coordination::Responses responses;
-        Coordination::Error code = zookeeper->tryMulti(ops, responses);
+        Coordination::Error code = tryFencedMulti(zookeeper, getWriteBarrier(), ops, responses);
         if (code != Coordination::Error::ZOK && code != Coordination::Error::ZNODEEXISTS)
             zkutil::KeeperMultiException::check(code, ops, responses);
     }
@@ -2540,7 +2592,7 @@ EphemeralLockInZooKeeper StorageSharedMergeTree::allocatePatchBlockNumber(
         ops.push_back(zkutil::makeSetRequest(table_path / "block_numbers", "", -1));
 
         Coordination::Responses responses;
-        Coordination::Error code = zookeeper->tryMulti(ops, responses);
+        Coordination::Error code = tryFencedMulti(zookeeper, getWriteBarrier(), ops, responses);
         if (code != Coordination::Error::ZOK && code != Coordination::Error::ZNODEEXISTS)
             zkutil::KeeperMultiException::check(code, ops, responses);
     }
@@ -3334,7 +3386,7 @@ void StorageSharedMergeTree::releaseIntention(const IntentionState & state_to_re
             ops.emplace_back(zkutil::makeSetRequest(fs::path(zookeeper_path) / "virtual_parts", "", -1));
 
             Coordination::Responses responses;
-            const auto code = zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
+            const auto code = tryFencedMulti(zookeeper, getWriteBarrier(), ops, responses, /*check_session_valid=*/ true);
             if (code == Coordination::Error::ZOK)
             {
                 LOG_DEBUG(log, "Released intention {}", state.intention.result_name);
@@ -3356,6 +3408,8 @@ void StorageSharedMergeTree::releaseIntention(const IntentionState & state_to_re
     }
     catch (...)
     {
+        if (isTableDroppedException())
+            return;   /// It goes with the table.
         tryLogCurrentException(log, "Cannot release intention " + state.intention.result_name);
     }
     keep_for_retry();

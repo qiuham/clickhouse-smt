@@ -10,9 +10,6 @@
 #include <Interpreters/ProcessList.h>
 #include <Storages/StorageSharedMergeTree.h>
 
-#include <chrono>
-#include <thread>
-
 namespace DB
 {
 
@@ -20,7 +17,6 @@ namespace ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
     extern const int LOGICAL_ERROR;
-    extern const int QUERY_WAS_CANCELLED;
 }
 
 namespace
@@ -29,11 +25,6 @@ namespace
 String snapshotCommittedRoot()
 {
     return std::string(SNAPSHOT_ROOT_PATH) + "/" + std::string(SNAPSHOT_COMMITTED_NAME);
-}
-
-String snapshotCommitMutexPath()
-{
-    return std::string(SNAPSHOT_ROOT_PATH) + "/" + std::string(SNAPSHOT_COMMIT_MUTEX_NAME);
 }
 
 }
@@ -53,11 +44,13 @@ SnapshotCreationGuard::SnapshotCreationGuard(
     /// `checkMaxHeldSnapshots`, which is the path the tests exercise.)
     const String in_progress_path = snapshotInProgressPath(snapshot_id);
     const String committed_path = snapshotCommittedRoot() + "/" + snapshot_id;
-    const auto code = zookeeper->tryCreate(in_progress_path, "", zkutil::CreateMode::Ephemeral);
+    auto code = Coordination::Error::ZOK;
+    const auto in_progress_czxid = zkutil::EphemeralNodeGuard::tryCreateNode(zookeeper, in_progress_path, code);
     if (code == Coordination::Error::ZNODEEXISTS)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Snapshot {} is already being created", snapshot_id);
-    if (code != Coordination::Error::ZOK)
+    if (!in_progress_czxid)
         throw zkutil::KeeperException::fromPath(code, in_progress_path);
+    in_progress = std::make_unique<zkutil::EphemeralNodeGuard>(zookeeper, in_progress_path, *in_progress_czxid);
 
     /// The authoritative duplicate-id check, AFTER our in_progress reservation (agy round 3): between the entry check and this
     /// reservation, another creator could have committed the same id and removed its in_progress marker. Once WE hold the
@@ -65,7 +58,7 @@ SnapshotCreationGuard::SnapshotCreationGuard(
     /// the committed marker now closes the race: if it is there, we remove our fresh reservation and fail.
     if (zookeeper->exists(committed_path))
     {
-        zookeeper->tryRemove(in_progress_path);
+        in_progress->release();
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Snapshot {} already exists; unlock it before creating another one", snapshot_id);
     }
 }
@@ -97,31 +90,12 @@ void SnapshotCreationGuard::recordLock(SnapshotWrittenLock && lock)
 
 void SnapshotCreationGuard::acquireCommitMutex()
 {
-    const String mutex_path = snapshotCommitMutexPath();
-    for (;;)
+    /// The strict serialization with a concurrent last-replica DROP (design 4.7), which holds the mutex until `dropped` is
+    /// created. The wait is bounded only by the query cancellation and the Keeper session. Never bypass the mutex.
+    commit_mutex = SnapshotCommitMutexGuard::acquire(zookeeper, /*max_wait_ms=*/ std::nullopt, [this]
     {
-        /// The strict serialization with a concurrent last-replica DROP (design 4.7) means the wait can last as long as a
-        /// whole table removal; it is bounded only by the query cancellation and the Keeper session. Never bypass the mutex.
-        if (process_list_element && !process_list_element->checkTimeLimitSoft())
-            throw Exception(ErrorCodes::QUERY_WAS_CANCELLED, "Cancelled while waiting for the snapshot commit mutex");
-        if (zookeeper->expired())
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "The Keeper session expired while waiting for the snapshot commit mutex");
-
-        const auto code = zookeeper->tryCreate(mutex_path, "", zkutil::CreateMode::Ephemeral);
-        if (code == Coordination::Error::ZOK)
-        {
-            owns_mutex.store(true, std::memory_order_release);
-            return;
-        }
-        if (code == Coordination::Error::ZNODEEXISTS)
-        {
-            /// Held by a concurrent snapshot commit or a last-replica DROP. The ephemeral node vanishes when its session
-            /// ends, so a short wait and a retry cannot spin forever on a live holder.
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            continue;
-        }
-        throw zkutil::KeeperException::fromPath(code, mutex_path);
-    }
+        return process_list_element && !process_list_element->checkTimeLimitSoft();
+    });
 }
 
 void SnapshotCreationGuard::revalidateAll()
@@ -154,17 +128,19 @@ void SnapshotCreationGuard::checkMaxHeldSnapshots()
 SnapshotCommitOutcome SnapshotCreationGuard::commit(const String & info)
 {
     const String committed_path = snapshotCommittedRoot() + "/" + snapshot_id;
-    const String in_progress_path = snapshotInProgressPath(snapshot_id);
-    const String mutex_path = snapshotCommitMutexPath();
+    /// With the identity of this creation: the multi below checks the same instance of `in_progress/{id}`.
+    const String commit_record = serializeSnapshotCommitRecord(info, in_progress->getCzxid());
+    if (!commit_mutex)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Snapshot {} is committed without the commit mutex", snapshot_id);
 
     Coordination::Requests ops;
-    /// The commit must run with the mutex it still owns, and the in-progress marker must still be ours: a session loss
-    /// (or a reconnect that adopted a foreign node) fails the CheckStat and no committed marker is written.
-    ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(mutex_path, -1, -1, zookeeper->getClientID()));
-    ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(in_progress_path, -1, -1, zookeeper->getClientID()));
-    ops.emplace_back(zkutil::makeCreateRequest(committed_path, serializeSnapshotCommitRecord(info), zkutil::CreateMode::Persistent));
-    ops.emplace_back(zkutil::makeRemoveRequest(in_progress_path, -1));
-    ops.emplace_back(zkutil::makeRemoveRequest(mutex_path, -1));
+    /// The commit must run with the mutex it still owns, and the in-progress marker must still be ours, both as the instances that
+    /// were created: otherwise the CheckStat fails and no committed marker is written.
+    ops.emplace_back(commit_mutex->makeCheckRequest());
+    ops.emplace_back(in_progress->makeCheckRequest());
+    ops.emplace_back(zkutil::makeCreateRequest(committed_path, commit_record, zkutil::CreateMode::Persistent));
+    ops.emplace_back(zkutil::makeRemoveRequest(in_progress->getPath(), -1));
+    ops.emplace_back(zkutil::makeRemoveRequest(commit_mutex->getPath(), -1));
 
     Coordination::Responses responses;
     Coordination::Error code = Coordination::Error::ZOK;
@@ -175,11 +151,13 @@ SnapshotCommitOutcome SnapshotCreationGuard::commit(const String & info)
     catch (...)
     {
         /// A connection / session loss: the multi may have applied with only the reply lost. Re-read to prove the outcome.
-        return proveCommitOutcome();
+        return proveCommitOutcome(commit_record);
     }
 
     if (code == Coordination::Error::ZOK)
     {
+        in_progress->detach();
+        commit_mutex->detach();
         disarm();
         return SnapshotCommitOutcome::Committed;
     }
@@ -191,41 +169,50 @@ SnapshotCommitOutcome SnapshotCreationGuard::commit(const String & info)
     return SnapshotCommitOutcome::DefinitelyFailed;
 }
 
-SnapshotCommitOutcome SnapshotCreationGuard::proveCommitOutcome()
+SnapshotCommitOutcome SnapshotCreationGuard::proveCommitOutcome(const String & commit_record)
 {
     const String committed_path = snapshotCommittedRoot() + "/" + snapshot_id;
-    const String in_progress_path = snapshotInProgressPath(snapshot_id);
-
-    bool committed_exists = false;
-    bool in_progress_exists = false;
     try
     {
-        committed_exists = zookeeper->exists(committed_path);
-        in_progress_exists = zookeeper->exists(in_progress_path);
+        /// Only in the session that sent the multi: it handles requests in order, so these reads are after the multi, applied or not.
+        if (zookeeper->expired())
+            return SnapshotCommitOutcome::Unknown;
+        const Strings paths{committed_path, in_progress->getPath()};
+        auto nodes = zookeeper->tryGet(paths);
+        for (size_t i = 0; i < paths.size(); ++i)
+            if (nodes[i].error != Coordination::Error::ZOK && nodes[i].error != Coordination::Error::ZNONODE)
+                return SnapshotCommitOutcome::Unknown;
+        if (zookeeper->expired())
+            return SnapshotCommitOutcome::Unknown;
+
+        const auto & committed = nodes[0];
+        const auto & marker = nodes[1];
+        /// The instance of `in_progress/{id}` identifies this creation: its czxid is unique, and the multi removes exactly it.
+        /// It is still there: the multi did not apply. The rollback may delete this guard's orphaned locks without the committed fence.
+        if (marker.error == Coordination::Error::ZOK && marker.stat.czxid == in_progress->getCzxid()
+            && marker.stat.ephemeralOwner == in_progress->getOwner())
+        {
+            commit_definitely_failed.store(true, std::memory_order_release);
+            return SnapshotCommitOutcome::DefinitelyFailed;
+        }
+        /// It is gone, and the commit point names this very creation. One of another creation has another czxid in its record, even with
+        /// the same id and info (committed after ours was unlocked, or after our marker was lost).
+        if (committed.error == Coordination::Error::ZOK && committed.data == commit_record)
+        {
+            in_progress->detach();
+            commit_mutex->detach();
+            disarm();
+            return SnapshotCommitOutcome::Committed;
+        }
+        /// The commit point is not there (it may have been committed and unlocked already) or is of another creation. Nothing is proven.
+        return SnapshotCommitOutcome::Unknown;
     }
     catch (...)
     {
         /// The re-read itself failed: nothing can be proven.
+        tryLogCurrentException(log, "Cannot read the outcome of the commit of snapshot " + snapshot_id);
         return SnapshotCommitOutcome::Unknown;
     }
-
-    if (!zookeeper->expired())
-    {
-        /// The committed marker can only be created by the multi that also removed its own `in_progress` reservation. If it
-        /// exists, `in_progress` is gone and this session is still alive, this very multi is the only possible creator.
-        if (committed_exists && !in_progress_exists)
-        {
-            disarm();
-            return SnapshotCommitOutcome::Committed;
-        }
-        /// The marker is provably absent (or still reserved by a live in_progress): this multi did not commit. The rollback
-        /// may delete this guard's orphaned locks without the committed fence.
-        commit_definitely_failed.store(true, std::memory_order_release);
-        return SnapshotCommitOutcome::DefinitelyFailed;
-    }
-
-    /// The session expired: the reads cannot prove which state this multi left behind.
-    return SnapshotCommitOutcome::Unknown;
 }
 
 void SnapshotCreationGuard::rollback() noexcept
@@ -281,24 +268,9 @@ void SnapshotCreationGuard::rollback() noexcept
             }
         }
 
-        {
-            const String in_progress_path = snapshotInProgressPath(snapshot_id);
-            Coordination::Requests ops;
-            Coordination::Responses responses;
-            ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(in_progress_path, -1, -1, zookeeper->getClientID()));
-            ops.emplace_back(zkutil::makeRemoveRequest(in_progress_path, -1));
-            zookeeper->tryMulti(ops, responses);
-        }
-
-        if (owns_mutex.load(std::memory_order_acquire))
-        {
-            const String mutex_path = snapshotCommitMutexPath();
-            Coordination::Requests ops;
-            Coordination::Responses responses;
-            ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(mutex_path, -1, -1, zookeeper->getClientID()));
-            ops.emplace_back(zkutil::makeRemoveRequest(mutex_path, -1));
-            zookeeper->tryMulti(ops, responses);
-        }
+        in_progress->release();
+        if (commit_mutex)
+            commit_mutex->release();
     }
     catch (...)
     {

@@ -2,6 +2,7 @@
 
 #include "config.h"
 
+#include <Backups/SnapshotCommitMutexGuard.h>
 #include <Backups/SnapshotCommon.h>
 #include <Common/ZooKeeper/Types.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
@@ -82,7 +83,7 @@ private:
     void rollback() noexcept;
     /// Re-reads the commit point after an uncertain multi to prove whether this very multi committed (design 4.1 stage 5, the
     /// lost-reply oracle). Only disarms when the proof is positive.
-    SnapshotCommitOutcome proveCommitOutcome();
+    SnapshotCommitOutcome proveCommitOutcome(const String & commit_record);
 
     zkutil::ZooKeeperPtr zookeeper;
     String snapshot_id;
@@ -90,7 +91,10 @@ private:
     QueryStatusPtr process_list_element;
 
     std::atomic<bool> armed{true};
-    std::atomic<bool> owns_mutex{false};
+    /// Both known by their instances (czxid), not only by the session: other operations of this server use the same session. The instance of
+    /// `in_progress/{id}` is also what identifies this very creation, see proveCommitOutcome.
+    std::unique_ptr<zkutil::EphemeralNodeGuard> in_progress;
+    std::unique_ptr<SnapshotCommitMutexGuard> commit_mutex;
     /// Set by `commit` before it returns DefinitelyFailed: the multi provably did not apply, so this guard's locks are orphaned
     /// and the rollback must delete them without the `checkNotExists(committed/{id})` fence (a foreign committed marker of the
     /// same id would otherwise keep them alive forever).

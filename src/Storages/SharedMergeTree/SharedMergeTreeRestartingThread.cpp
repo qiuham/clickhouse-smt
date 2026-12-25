@@ -412,9 +412,7 @@ void SharedMergeTreeRestartingThread::activateReplica()
     /// G11: a replica registered by an older version may have no `flags` node. Ensure it before anything is created under it
     /// (the advertisement in the multi below); it is also what the reconciliation and dropReplica list.
     const String flags_path = fs::path(storage.replica_path) / "flags";
-    if (const auto code = zookeeper->tryCreate(flags_path, "", zkutil::CreateMode::Persistent);
-        code != Coordination::Error::ZOK && code != Coordination::Error::ZNODEEXISTS)
-        throw Coordination::Exception::fromPath(code, flags_path);
+    fencedCreateIfNotExists(zookeeper, storage.getWriteBarrier(), flags_path, "");
 
     /// G11: remove a leftover advertisement of this server before re-declaring it. Two cases are safe to remove:
     ///   * the same session (owner == our client id), whatever the value (a lost multi answer may have left a malformed one);
@@ -465,7 +463,7 @@ void SharedMergeTreeRestartingThread::activateReplica()
 
     try
     {
-        zookeeper->multi(ops);
+        fencedMulti(zookeeper, storage.getWriteBarrier(), ops);
     }
     catch (const Coordination::Exception & e)
     {

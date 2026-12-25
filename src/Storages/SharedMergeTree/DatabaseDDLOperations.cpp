@@ -142,7 +142,7 @@ SharedMergeTreePublishMemo makePublishMemo(const StorageSharedMergeTree & storag
     SharedMergeTreePublishMemo memo;
     memo.id = toString(UUIDHelpers::generateV4());
     auto keeper = ZooKeeperWithFaultInjection::createInstance(0, 0, zookeeper, "SharedMergeTreeDatabaseDDL", databaseDDLLog());
-    if (!memo.chooseBucket(keeper, storage.zookeeper_path))
+    if (!memo.chooseBucket(keeper, storage.getWriteBarrier()))
         throw Exception(ErrorCodes::ABORTED, "The memo bucket of the current time is closed already (clock skew?)");
     return memo;
 }

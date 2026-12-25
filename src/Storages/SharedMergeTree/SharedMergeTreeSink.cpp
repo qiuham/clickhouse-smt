@@ -121,11 +121,11 @@ struct CommitState
 
 }
 
-bool SharedMergeTreePublishMemo::chooseBucket(const ZooKeeperWithFaultInjectionPtr & zookeeper, const String & zookeeper_path)
+bool SharedMergeTreePublishMemo::chooseBucket(const ZooKeeperWithFaultInjectionPtr & zookeeper, const SharedMergeTreeWriteBarrier & barrier)
 {
     const time_t bucket_start = time(nullptr) / MEMO_BUCKET_SECONDS * MEMO_BUCKET_SECONDS;
-    const String path = fs::path(zookeeper_path) / "memo_ids" / toString(bucket_start);
-    zookeeper->createIfNotExists(path, MEMO_BUCKET_OPEN);
+    const String path = fs::path(barrier.table_path) / "memo_ids" / toString(bucket_start);
+    fencedCreateIfNotExists(zookeeper, barrier, path, String(MEMO_BUCKET_OPEN));
     Coordination::Stat stat;
     if (zookeeper->get(path, &stat) != MEMO_BUCKET_OPEN)
         return false;
@@ -612,7 +612,7 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
 
         auto choose_memo_bucket = [&]
         {
-            if (state.memo.chooseBucket(zookeeper, storage.zookeeper_path))
+            if (state.memo.chooseBucket(zookeeper, storage.getWriteBarrier()))
                 return true;
             retries_ctl.setUserError(Exception(ErrorCodes::UNEXPECTED_ZOOKEEPER_ERROR,
                 "The memo bucket of the current time is closed already (clock skew?)"));
@@ -782,6 +782,9 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
                 ops.emplace_back(zkutil::makeRemoveRequest(state.lock_path, -1));
                 const size_t bucket_check_idx = ops.size();
                 state.memo.addRequests(ops, part->name);
+                const size_t barrier_idx = ops.size();
+                const auto barrier = storage.getWriteBarrier();
+                barrier.addTo(ops);
 
                 fiu_do_on(FailPoints::smt_commit_exception_before_op,
                 {
@@ -800,7 +803,23 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
                 };
                 /// From here an exception does not prove that nothing was sent.
                 state.publish = PublishState::MaybeSent;
-                auto outcome = getKeeperOutcome(part->getDataPartStorage().tryCommitTransaction(options));
+                MetaInKeeperCommitOutcome outcome;
+                try
+                {
+                    outcome = getKeeperOutcome(part->getDataPartStorage().tryCommitTransaction(options));
+                }
+                catch (...)
+                {
+                    /// Thrown while the files were staged, before anything was sent.
+                    if (isTableDroppedException())
+                        state.publish = PublishState::NotSent;
+                    throw;
+                }
+                if (outcome.barrier_failed)
+                {
+                    state.publish = PublishState::NotSent;
+                    barrier.throwDropped(outcome.code);
+                }
 
                 if (outcome.code == Coordination::Error::ZOK)
                 {
@@ -854,6 +873,7 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
                 }
 
                 const size_t failed_additional_idx = failed_idx - outcome.first_additional_request_idx;
+                throwIfBarrierRefused({&barrier, 1}, barrier_idx, failed_additional_idx, outcome.code);
                 const String failed_path = ops.at(failed_additional_idx)->getPath();
 
                 if (failed_additional_idx == bucket_check_idx)
@@ -1047,9 +1067,9 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
 
 
 size_t SharedMergeTreeSink::clearOldMemoIds(
-    const zkutil::ZooKeeperPtr & zookeeper, const String & zookeeper_path, Int64 remove_timeout_seconds, LoggerPtr log)
+    const zkutil::ZooKeeperPtr & zookeeper, const SharedMergeTreeWriteBarrier & barrier, Int64 remove_timeout_seconds, LoggerPtr log)
 {
-    const fs::path memo_ids_path = fs::path(zookeeper_path) / "memo_ids";
+    const fs::path memo_ids_path = fs::path(barrier.table_path) / "memo_ids";
     Strings bucket_names;
     if (zookeeper->tryGetChildren(memo_ids_path, bucket_names) != Coordination::Error::ZOK || bucket_names.empty())
         return 0;
@@ -1105,7 +1125,7 @@ size_t SharedMergeTreeSink::clearOldMemoIds(
             ops.push_back(StorageSharedMergeTree::makeCheckStatRequest(bucket.path, bucket.stat.version, bucket.stat.czxid));
             ops.push_back(zkutil::makeSetRequest(bucket.path, MEMO_BUCKET_CLOSED, bucket.stat.version));
             Coordination::Responses close_responses;
-            const auto close_code = zookeeper->tryMulti(ops, close_responses);
+            const auto close_code = tryFencedMulti(zookeeper, barrier, ops, close_responses);
             if (close_code != Coordination::Error::ZOK)
             {
                 /// ZBADVERSION: the bucket changed (closed or re-created); ZNONODE: it was removed. Both are someone else's

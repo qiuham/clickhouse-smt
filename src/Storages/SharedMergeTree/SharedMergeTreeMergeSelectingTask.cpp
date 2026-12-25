@@ -875,7 +875,7 @@ ClaimedIntentionPtr SharedMergeTreeMergeSelectingTask::claim(
     storage.registerLiveIntention(intention.id);
     claimed->registered_live = true;
     Coordination::Responses responses;
-    auto code = zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
+    auto code = tryFencedMulti(zookeeper, storage.getWriteBarrier(), ops, responses, /*check_session_valid=*/ true);
     if (code != Coordination::Error::ZOK && !Coordination::isHardwareError(code))
     {
         ProfileEvents::increment(ProfileEvents::SharedMergeTreeMergeMutationAssignmentFailedWithConflict);
@@ -954,7 +954,7 @@ void SharedMergeTreeMergeSelectingTask::takeOverIntentions()
             claimed->registered_live = true;
 
             Coordination::Responses responses;
-            Coordination::Error code = zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
+            Coordination::Error code = tryFencedMulti(zookeeper, storage.getWriteBarrier(), ops, responses, /*check_session_valid=*/ true);
             fiu_do_on(FailPoints::smt_takeover_fake_hardware_error_after_set, { code = Coordination::Error::ZOPERATIONTIMEOUT; });
             if (code != Coordination::Error::ZOK && !Coordination::isHardwareError(code))
                 continue;

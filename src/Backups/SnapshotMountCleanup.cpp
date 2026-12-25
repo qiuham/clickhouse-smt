@@ -393,7 +393,7 @@ SnapshotMountHolderRemoval removeOrphanSnapshotMountHolder(
     zkutil::addCheckNotExistsRequest(ops, *zookeeper, pin_path);
     zkutil::addCheckNotExistsRequest(ops, *zookeeper, guard_path);
     ops.emplace_back(zkutil::makeRemoveRequest(holder_path, holder_version));
-    const auto code = zookeeper->tryMulti(ops, responses);
+    const auto code = zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ !fence.empty());
     if (code == Coordination::Error::ZOK)
         return SnapshotMountHolderRemoval::Removed;
     if (zkutil::getFailedOpIndex(code, responses) < fence.size())
@@ -407,14 +407,15 @@ size_t getSnapshotMountBatchBytes(const zkutil::ZooKeeper & zookeeper)
     return max_request_size ? std::max<size_t>(1024, max_request_size / 2) : 512 * 1024;
 }
 
-void removeSnapshotMountHolders(
-    const zkutil::ZooKeeperPtr & zookeeper, const String & source_table_uuid, const SnapshotMountHolder & mount, const LoggerPtr & log)
+bool removeSnapshotMountHolders(
+    const zkutil::ZooKeeperPtr & zookeeper, const String & source_table_uuid, const SnapshotMountHolder & mount, const LoggerPtr & log,
+    const Coordination::Requests & credentials)
 {
     const String table_root = std::string(SNAPSHOT_ROOT_PATH) + "/" + source_table_uuid;
     Strings parts;
     const auto list_code = zookeeper->tryGetChildren(table_root, parts);
     if (list_code == Coordination::Error::ZNONODE)
-        return;
+        return true;
     if (list_code != Coordination::Error::ZOK)
         throw zkutil::KeeperException::fromPath(list_code, table_root);
 
@@ -447,7 +448,7 @@ void removeSnapshotMountHolders(
     const size_t max_batch_bytes = getSnapshotMountBatchBytes(*zookeeper);
     for (size_t begin = 0; begin < held.size();)
     {
-        Coordination::Requests ops;
+        Coordination::Requests ops = credentials;
         Coordination::Responses responses;
         zkutil::addCheckNotExistsRequest(ops, *zookeeper, snapshotMountPinPath(mount.snapshot_id, mount.mount_id));
         zkutil::addCheckNotExistsRequest(ops, *zookeeper, snapshotMountGuardPath(mount.mount_id));
@@ -461,18 +462,23 @@ void removeSnapshotMountHolders(
             bytes += estimateSnapshotMountRequestBytes(path.size());
         }
 
-        const auto code = zookeeper->tryMulti(ops, responses);
+        const auto code = zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ !credentials.empty());
         if (code != Coordination::Error::ZOK)
         {
-            if (zkutil::getFailedOpIndex(code, responses) < fence_size)
+            const size_t failed = zkutil::getFailedOpIndex(code, responses);
+            if (failed < credentials.size())
+                return false;
+            if (failed < fence_size)
             {
                 LOG_INFO(log, "Mount {} of snapshot {} exists or is being created, its holders stay", mount.mount_id, mount.snapshot_id);
-                return;
+                return true;
             }
             /// Usually the reclaimer has just removed some of them.
             LOG_DEBUG(log, "Holders of mount {} are changed concurrently ({}), removing them one by one", mount.mount_id, code);
             for (size_t i = begin; i < end; ++i)
-                removeOrphanSnapshotMountHolder(zookeeper, paths[held[i].part_index], mount, held[i].version);
+                if (removeOrphanSnapshotMountHolder(zookeeper, paths[held[i].part_index], mount, held[i].version, credentials)
+                    == SnapshotMountHolderRemoval::FenceFailed)
+                    return false;
         }
         begin = end;
     }
@@ -486,6 +492,7 @@ void removeSnapshotMountHolders(
     for (size_t i = 0; i < parents.size(); ++i)
         if (stats[i].error == Coordination::Error::ZOK && stats[i].stat.numChildren == 0)
             removeEmptySnapshotLockParent(zookeeper, parents[i], table_root);
+    return true;
 }
 
 std::optional<std::vector<SnapshotLockChild>> readSnapshotLockChildren(

@@ -16,10 +16,13 @@
 
 #include <Poco/Util/AbstractConfiguration.h>
 
+#include <atomic>
 #include <functional>
 #include <set>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
 
 
 namespace DB
@@ -99,6 +102,31 @@ public:
     /// `object_storage` makes the copies of a hard link between the two formats (design 4.5: no object is shared across them).
     void registerBlobsListTable(const String & table_path, BlobsListSettingsGetter getter, ObjectStoragePtr object_storage);
     void unregisterBlobsListTable(const String & table_path);
+
+    /// The write barrier of the directories of SharedMergeTree tables (G23 design 5.4 (d)). Every table registers its directory
+    /// `shared_merge_tree/<uuid>` before it writes there for the first time and unregisters it when it is closed, also a table that
+    /// mounts a snapshot (which is not in the tables of blobs.list). A commit that writes into a registered directory checks in its multi
+    /// that `keeper_table_path` is still the instance `root_czxid` and has no `dropped`. A write into a directory that is not registered,
+    /// or whose barrier has failed once, throws TABLE_IS_DROPPED when it is staged, before anything is sent: otherwise a late write
+    /// would create the directory of a removed table again, and nobody would know of it. Removals are not checked.
+    ///
+    /// Several tables of this server may have one directory (two replicas): each is an `owner`, the last one removes the registration.
+    void registerTableBarrier(const String & table_dir, const String & keeper_table_path, int64_t root_czxid, const void * owner);
+    void unregisterTableBarrier(const String & table_dir, const void * owner);
+
+    struct TableBarrier
+    {
+        String keeper_table_path;
+        int64_t root_czxid = 0;
+        std::set<const void *> owners;   /// Under table_barriers_mutex.
+        std::atomic<bool> rejected{false};
+    };
+    using TableBarrierPtr = std::shared_ptr<TableBarrier>;
+    using TableBarriers = std::map<String, TableBarrierPtr>;   /// By the normalized directory of the table.
+
+    /// The directory of the table that `path` is in (or is), by whole path components, the longest match; nullopt if none. A FREEZE copy
+    /// `shadow/<name>/...` is not in the directory of the table. `is_table_path`: it is below `shared_merge_tree`, so it has to be in one.
+    static std::optional<String> findTableDirectory(const TableBarriers & barriers, const String & path, bool & is_table_path);
 
     /// The files of a cached `blobs.list` part, relative to the part directory, without Keeper (the peer fetch of step 11).
     /// Returns false if the part is not cached in this format.
@@ -243,6 +271,10 @@ private:
     std::optional<BlobsListTableState> findBlobsListTable(const String & path, bool only_new_part_location) const;
     /// Whether a directory created at `path` is a new `blobs.list` part.
     bool isNewBlobsListPart(const String & path) const;
+    /// For a write to `path`: adds the barrier of its table to `barriers`; throws TABLE_IS_DROPPED if the write must not happen.
+    void addTableBarrierForWrite(const String & path, TableBarriers & barriers) const;
+    /// Whether the staged barriers are still those of open tables.
+    bool areTableBarriersActual(const TableBarriers & barriers) const;
     ObjectStoragePtr objectStorageForCopy(const String & path_from, const String & path_to) const;
     /// Forgets the `blobs.list` nodes that may hold `keeper_path` (its own, its parent's, its grandparent's) and their parses.
     void invalidateBlobsListsAbove(const String & keeper_path);
@@ -288,6 +320,9 @@ private:
     mutable std::mutex blobs_list_tables_mutex;
     /// By the normalized table directory.
     std::map<String, BlobsListTable> blobs_list_tables;
+
+    mutable std::mutex table_barriers_mutex;
+    TableBarriers table_barriers;
 
     struct ParsedBlobsList
     {
@@ -452,12 +487,19 @@ private:
     /// anything (and nested decomposition calls must suppress re-recording, as createDirectoryRecursive() does); a missed
     /// recording makes the replayed multi differ from the original one.
     void recordOperation(const std::function<void()> & operation);
+    /// First in every operation that creates or changes something at `path` (not in the ones that only remove): the write barrier.
+    void stageWrite(const String & path);
+    /// A transaction for the removal of a table must not write anything: TABLE_IS_DROPPED, which tryCommit() returns as `barrier_failed`.
+    void checkTableDropOptions(const TransactionCommitOptionsVariant & options) const;
     void replayOperations();
 
     MetadataStorageFromKeeper & storage;
     zkutil::ZooKeeperPtr zookeeper;
 
     std::map<String, StagedNode> nodes;
+    /// The tables whose directories this transaction writes.
+    MetadataStorageFromKeeper::TableBarriers table_barriers;
+    bool has_writes = false;
     StoredObjects objects_to_remove;
     /// Net refcount change per object (incrementBlobRefCount, decrementBlobRefCount).
     std::map<String, Int64> refcount_changes;

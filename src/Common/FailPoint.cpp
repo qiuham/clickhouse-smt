@@ -351,6 +351,13 @@ static struct InitFiu
     PAUSEABLE_ONCE(smt_snapshot_mount_pause_before_publish) \
     ONCE(smt_snapshot_mount_fail_between_batches) \
     ONCE(smt_snapshot_mount_drop_fail_after_pin) \
+    ONCE(smt_table_removal_fail_after_replicas) \
+    ONCE(smt_table_removal_fail_after_nodes) \
+    ONCE(smt_table_removal_fail_after_directory) \
+    PAUSEABLE_ONCE(smt_write_barrier_pause_before_send) \
+    PAUSEABLE_ONCE(smt_disk_barrier_pause_before_commit) \
+    PAUSEABLE_ONCE(smt_table_removal_pause_before_nodes) \
+    PAUSEABLE_ONCE(smt_table_removal_pause_before_directory) \
     PAUSEABLE(smt_snapshot_mount_pause_part_load) \
     PAUSEABLE_ONCE(smt_snapshot_backup_pause_after_holder) \
     PAUSEABLE_ONCE(smt_snapshot_backup_pause_before_copy) \

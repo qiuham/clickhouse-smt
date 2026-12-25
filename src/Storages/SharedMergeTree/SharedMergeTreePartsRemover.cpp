@@ -2,6 +2,7 @@
 
 #include <Storages/StorageSharedMergeTree.h>
 #include <Storages/SharedMergeTree/OutdatedPartsQuorumThread.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeTableRemoval.h>
 #include <Storages/SharedMergeTree/KeeperMultiRead.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Disks/DiskCommitTransactionOptions.h>
@@ -362,7 +363,18 @@ SharedMergeTreePartsRemover::Result SharedMergeTreePartsRemover::processPart(
     }
 
     /// Take the record (design 3.1, 6.3 item 4).
-    auto code = zookeeper->tryCreate(lock_path, storage.replica_name, zkutil::CreateMode::Ephemeral);
+    const auto barrier = storage.getWriteBarrier();
+    auto code = Coordination::Error::ZOK;
+    try
+    {
+        code = tryFencedCreate(zookeeper, barrier, lock_path, storage.replica_name, zkutil::CreateMode::Ephemeral);
+    }
+    catch (...)
+    {
+        if (!isTableDroppedException())
+            throw;
+        return Result::Skipped;   /// Its files go with the table.
+    }
     if (code == Coordination::Error::ZNODEEXISTS)
     {
         if (kind == Kind::Condemned)
@@ -400,7 +412,7 @@ SharedMergeTreePartsRemover::Result SharedMergeTreePartsRemover::processPart(
             ops.emplace_back(zkutil::makeCreateRequest(fs::path(storage.zookeeper_path) / "snapshot_parts" / name, value, zkutil::CreateMode::Persistent));
             ProfileEvents::increment(ProfileEvents::SharedMergeTreeCondemnedPartsKillRequest);
             Coordination::Responses responses;
-            code = zookeeper->tryMulti(ops, responses, /*check_session_valid=*/ true);
+            code = tryFencedMulti(zookeeper, barrier, ops, responses, /*check_session_valid=*/ true);
             if (code == Coordination::Error::ZOK)
             {
                 LOG_DEBUG(log, "Part {} is held by a snapshot, moved to snapshot parts", name);
@@ -451,7 +463,7 @@ SharedMergeTreePartsRemover::Result SharedMergeTreePartsRemover::removeDirectory
             .zookeeper = zookeeper.get(),
             .additional_requests = requests,
         };
-        return getKeeperOutcome(transaction->tryCommit(options)).code;
+        return getKeeperOutcome(transaction->tryCommit(options));
     };
 
     Coordination::Requests last = checks;
@@ -479,7 +491,7 @@ SharedMergeTreePartsRemover::Result SharedMergeTreePartsRemover::removeDirectory
         Coordination::Stat staged_stat;
         if (!zookeeper->exists(dir_node, &staged_stat) || staged_stat.czxid != dir_stat.czxid)
             return {};
-        return send(transaction, last);
+        return send(transaction, last).code;
     };
     auto code = try_whole();
     if (!code)
@@ -501,40 +513,14 @@ SharedMergeTreePartsRemover::Result SharedMergeTreePartsRemover::removeDirectory
     Coordination::Requests middle = checks;
     middle.push_back(StorageSharedMergeTree::makeCheckStatRequest(dir_node, -1, dir_stat.czxid));
 
-    size_t batch_size = std::max<size_t>(1, entries.size() / 2);
-    if (UInt64 limit = zookeeper->getArgs().max_request_size)
-    {
-        /// Estimated from the request bytes: a check, a removal and a queue entry per file.
-        size_t bytes_per_entry = 256 + 3 * dir_node.size();
-        batch_size = std::min(batch_size, std::max<size_t>(1, limit / 2 / bytes_per_entry));
-    }
+    const size_t batch_size = getDiskRemovalBatchSize(*zookeeper, dir_node.size(), entries.size() / 2);
     LOG_INFO(log, "Part {} is too big for one multi, removing {} files in batches of {}", name, entries.size(), batch_size);
-
-    size_t done = 0;
-    while (done < entries.size())
+    const auto batches = removeDiskEntriesInBatches(
+        *metadata, entries, batch_size, [&](const MetadataTransactionPtr & transaction) { return send(transaction, middle); });
+    if (batches.code != Coordination::Error::ZOK)
     {
-        const size_t end = std::min(entries.size(), done + batch_size);
-        auto transaction = metadata->createTransaction();
-        for (size_t i = done; i < end; ++i)
-        {
-            if (entries[i].second)
-                transaction->removeRecursive(entries[i].first, {});   /// Empty by now; nothing if it is gone.
-            else
-                transaction->unlinkFile(entries[i].first, /*if_exists=*/ true, /*should_remove_objects=*/ true);
-        }
-        auto batch_code = send(transaction, middle);
-        if (batch_code == Coordination::Error::ZOK)
-        {
-            done = end;
-            continue;
-        }
-        if (batch_code == Coordination::Error::ZBADARGUMENTS && batch_size > 1)
-        {
-            batch_size = std::max<size_t>(1, batch_size / 2);
-            continue;
-        }
         LOG_WARNING(log, "Batch of files of part {} not removed or not known to be removed ({}); the record stays, the rest is "
-            "listed again by the next round", name, batch_code);
+            "listed again by the next round", name, batches.code);
         return Result::Failed;
     }
 

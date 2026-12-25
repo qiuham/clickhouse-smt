@@ -61,6 +61,7 @@ namespace DB
 namespace FailPoints
 {
     extern const char meta_in_keeper_create_metadata_failure[];
+    extern const char smt_disk_barrier_pause_before_commit[];
 }
 
 namespace
@@ -82,6 +83,7 @@ namespace ErrorCodes
     extern const int CANNOT_RMDIR;
     extern const int LOGICAL_ERROR;
     extern const int FAULT_INJECTED;
+    extern const int TABLE_IS_DROPPED;
 }
 
 namespace
@@ -94,6 +96,10 @@ constexpr UInt64 DEFAULT_OLD_TRANSACTIONS_DELAY_SEC = 60;
 constexpr std::string_view BLOB_MANAGER_NODE = "_blob_manager";
 constexpr std::string_view PENDING_COPIES_NODE = "pending_copies";
 constexpr std::string_view TRANSACTIONS_NODE = "_transactions";
+/// The directories of all SharedMergeTree tables are the children of this one (StorageSharedMergeTree::createTableAndReplicaIfNotExist).
+constexpr std::string_view TABLES_DIRECTORY_PREFIX = "shared_merge_tree/";
+/// CheckStat of the root of the table and CheckNotExists of its `dropped`.
+constexpr size_t REQUESTS_PER_TABLE_BARRIER = 2;
 
 bool isServiceNode(std::string_view name)
 {
@@ -363,6 +369,83 @@ void MetadataStorageFromKeeper::unregisterBlobsListTable(const String & table_pa
 {
     std::lock_guard lock(blobs_list_tables_mutex);
     blobs_list_tables.erase(normalizeRelative(table_path));
+}
+
+void MetadataStorageFromKeeper::registerTableBarrier(
+    const String & table_dir, const String & keeper_table_path, int64_t root_czxid, const void * owner)
+{
+    /// Complete before it gets into the map: an exception leaves no entry without an owner.
+    auto new_barrier = std::make_shared<TableBarrier>();
+    new_barrier->keeper_table_path = keeper_table_path;
+    new_barrier->root_czxid = root_czxid;
+    new_barrier->owners.insert(owner);
+
+    std::lock_guard lock(table_barriers_mutex);
+    const auto [it, inserted] = table_barriers.emplace(normalizeRelative(table_dir), new_barrier);
+    if (inserted)
+        return;
+    const auto & barrier = it->second;
+    if (barrier->keeper_table_path != keeper_table_path || barrier->root_czxid != root_czxid)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "Directory {} on disk {} belongs to table {} (czxid {}), table {} (czxid {}) cannot use it",
+            table_dir, name, barrier->keeper_table_path, barrier->root_czxid, keeper_table_path, root_czxid);
+    barrier->owners.insert(owner);
+}
+
+void MetadataStorageFromKeeper::unregisterTableBarrier(const String & table_dir, const void * owner)
+{
+    std::lock_guard lock(table_barriers_mutex);
+    auto it = table_barriers.find(normalizeRelative(table_dir));
+    if (it == table_barriers.end())
+        return;
+    it->second->owners.erase(owner);
+    if (it->second->owners.empty())
+        table_barriers.erase(it);
+}
+
+std::optional<String> MetadataStorageFromKeeper::findTableDirectory(const TableBarriers & barriers, const String & path, bool & is_table_path)
+{
+    const String relative = normalizeRelative(path);
+    is_table_path = relative.starts_with(TABLES_DIRECTORY_PREFIX);
+    /// The path itself, then its parents: the first one found is the longest match.
+    for (size_t end = relative.size(); end != String::npos && end > 0; end = relative.rfind('/', end - 1))
+        if (String directory = relative.substr(0, end); barriers.contains(directory))
+            return directory;
+    return std::nullopt;
+}
+
+void MetadataStorageFromKeeper::addTableBarrierForWrite(const String & path, TableBarriers & barriers) const
+{
+    TableBarrierPtr barrier;
+    bool is_table_path = false;
+    {
+        std::lock_guard lock(table_barriers_mutex);
+        if (auto directory = findTableDirectory(table_barriers, path, is_table_path))
+        {
+            barrier = table_barriers.at(*directory);
+            if (!barrier->rejected)
+            {
+                barriers.insert_or_assign(std::move(*directory), std::move(barrier));
+                return;
+            }
+        }
+    }
+    if (barrier)
+        throw Exception(ErrorCodes::TABLE_IS_DROPPED,
+            "Cannot write {} on disk {}: table {} in Keeper is dropped or is being dropped", path, name, barrier->keeper_table_path);
+    if (is_table_path)
+        throw Exception(ErrorCodes::TABLE_IS_DROPPED,
+            "Cannot write {} on disk {}: it is in the directory of a table that is dropped or is not open on this server", path, name);
+}
+
+bool MetadataStorageFromKeeper::areTableBarriersActual(const TableBarriers & barriers) const
+{
+    std::lock_guard lock(table_barriers_mutex);
+    return std::ranges::all_of(barriers, [&](const auto & staged)
+    {
+        auto it = table_barriers.find(staged.first);
+        return it != table_barriers.end() && it->second->root_czxid == staged.second->root_czxid && !it->second->rejected;
+    });
 }
 
 std::optional<MetadataStorageFromKeeper::BlobsListTableState> MetadataStorageFromKeeper::findBlobsListTable(
@@ -1950,6 +2033,7 @@ void MetadataStorageFromKeeperTransaction::createMetadataFile(const std::string 
         throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure in createMetadataFile");
     });
     recordOperation([this, path, objects] { createMetadataFile(path, objects); });
+    stageWrite(path);
     has_new_objects |= !objects.empty();
     for (const auto & object : objects)
         written_objects.insert(object.remote_path);
@@ -1970,6 +2054,7 @@ void MetadataStorageFromKeeperTransaction::createMetadataFile(const std::string 
 void MetadataStorageFromKeeperTransaction::writeInlineDataToFile(const std::string & path, const std::string & data)
 {
     recordOperation([this, path, data] { writeInlineDataToFile(path, data); });
+    stageWrite(path);
     const bool in_blobs_list = isVirtual(stage(storage.keeperPath(path)));
     rewriteRecord(path, [&](DiskObjectStorageMetadata & record)
     {
@@ -1983,6 +2068,7 @@ void MetadataStorageFromKeeperTransaction::writeInlineDataToFile(const std::stri
 void MetadataStorageFromKeeperTransaction::setReadOnly(const std::string & path)
 {
     recordOperation([this, path] { setReadOnly(path); });
+    stageWrite(path);
     auto & file = stageFile(path);
     /// Already read-only: nothing to rewrite (FREEZE sets it file by file; a second FREEZE must not conflict on it).
     if (readStagedRecord(path, recordHolder(file)).read_only)
@@ -1995,6 +2081,7 @@ void MetadataStorageFromKeeperTransaction::setLastModified(const std::string & p
     /// Keeper keeps its own mtime: rewriting the node moves it to the commit time. A node created or moved by this transaction
     /// gets the commit time anyway, so the rewrite folds into its Create.
     recordOperation([this, path] { setLastModified(path, {}); });
+    stageWrite(path);
     auto & node = stage(storage.keeperPath(path));
     if (!node.data)
         throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "Path {} does not exist on disk {}", path, storage.name);
@@ -2021,6 +2108,7 @@ void MetadataStorageFromKeeperTransaction::unlinkFile(const std::string & path, 
 void MetadataStorageFromKeeperTransaction::createDirectory(const std::string & path)
 {
     recordOperation([this, path] { createDirectory(path); });
+    stageWrite(path);
     const String keeper_path = storage.keeperPath(path);
     auto & node = stage(keeper_path);
     if (isDirectory(node))
@@ -2107,6 +2195,7 @@ void MetadataStorageFromKeeperTransaction::removeRecursive(const std::string & p
 void MetadataStorageFromKeeperTransaction::createHardLink(const std::string & path_from, const std::string & path_to)
 {
     recordOperation([this, path_from, path_to] { createHardLink(path_from, path_to); });
+    stageWrite(path_to);
     const String target_path = storage.keeperPath(path_to);
     auto & source = stageFile(path_from);
     auto & target = stage(target_path);
@@ -2209,6 +2298,8 @@ void MetadataStorageFromKeeperTransaction::moveFile(const std::string & path_fro
 {
     /// As IDisk::moveFile (DiskLocal: renameNoReplace): an existing target is an error.
     recordOperation([this, path_from, path_to] { moveFile(path_from, path_to); });
+    stageWrite(path_from);
+    stageWrite(path_to);
     const String target_path = storage.keeperPath(path_to);
     auto & source = stageFile(path_from);
     auto & target = stage(target_path);
@@ -2225,6 +2316,8 @@ void MetadataStorageFromKeeperTransaction::replaceFile(const std::string & path_
 {
     /// As IDisk::replaceFile (DiskLocal: rename): an existing target file is replaced.
     recordOperation([this, path_from, path_to] { replaceFile(path_from, path_to); });
+    stageWrite(path_from);
+    stageWrite(path_to);
     const String target_path = storage.keeperPath(path_to);
     auto & source = stageFile(path_from);
     auto & target = stage(target_path);
@@ -2270,6 +2363,8 @@ void MetadataStorageFromKeeperTransaction::moveRecordAcrossFormats(
 void MetadataStorageFromKeeperTransaction::moveDirectory(const std::string & path_from, const std::string & path_to)
 {
     recordOperation([this, path_from, path_to] { moveDirectory(path_from, path_to); });
+    stageWrite(path_from);
+    stageWrite(path_to);
     const String from = storage.keeperPath(path_from);
     const String to = storage.keeperPath(path_to);
 
@@ -2593,6 +2688,26 @@ void MetadataStorageFromKeeperTransaction::recordOperation(const std::function<v
         operations.push_back(operation);
 }
 
+void MetadataStorageFromKeeperTransaction::stageWrite(const String & path)
+{
+    has_writes = true;
+    storage.addTableBarrierForWrite(path, table_barriers);
+}
+
+void MetadataStorageFromKeeperTransaction::checkTableDropOptions(const TransactionCommitOptionsVariant & options) const
+{
+    const bool for_table_drop = std::visit([]<typename Options>(const Options & commit_options)
+    {
+        if constexpr (std::is_same_v<Options, NoCommitOptions>)
+            return false;
+        else
+            return commit_options.for_table_drop;
+    }, options);
+    if (for_table_drop && has_writes)
+        throw Exception(ErrorCodes::TABLE_IS_DROPPED,
+            "A transaction on disk {} for the removal of a table writes something, it is refused as any write to a dropped table", storage.name);
+}
+
 void MetadataStorageFromKeeperTransaction::replayOperations()
 {
     /// From scratch against the current Keeper state: the staged nodes, the removal and refcount state and the new-object
@@ -2601,6 +2716,8 @@ void MetadataStorageFromKeeperTransaction::replayOperations()
     /// The copies of the failed round are not referenced: the replay makes its own.
     dropCopiedObjects();
     nodes.clear();
+    table_barriers.clear();
+    has_writes = false;
     objects_to_remove.clear();
     refcount_changes.clear();
     has_new_objects = false;
@@ -2629,6 +2746,7 @@ MetadataStorageFromKeeperTransaction::CommitResult MetadataStorageFromKeeperTran
     const TransactionCommitOptionsVariant & options, const String & proof_id)
 {
     auto component_guard = Coordination::setCurrentComponent("MetadataStorageFromKeeperTransaction::commit");
+    checkTableDropOptions(options);
 
     /// Everything that can fail before the multi is sent. The refcount folding runs once per prepared transaction: a resend of
     /// the same transaction (a partition command retried after a lost answer or a memo bucket change) reuses the staged counter
@@ -2687,8 +2805,27 @@ MetadataStorageFromKeeperTransaction::CommitResult MetadataStorageFromKeeperTran
         }
     }, options);
 
+    result.outcome.barrier_start_idx = result.requests.size();
+    /// Only if there is something to protect: most directories exist already, and then nothing is sent at all.
     if (result.requests.empty())
         return result;
+
+    /// Last, so that all the other indexes stay as they are. `table_barriers` are those of the staged writes, none in the removal of a table.
+    for (const auto & [_, barrier] : table_barriers)
+    {
+        result.requests.push_back(KeeperBlobManager::makeCheckStat(barrier->keeper_table_path, -1, barrier->root_czxid));
+        result.requests.push_back(
+            zkutil::makeCheckRequest(joinKeeperPath(barrier->keeper_table_path, "dropped"), -1, /*not_exists=*/ true));
+    }
+    if (!table_barriers.empty())
+        FailPointInjection::pauseFailPoint(FailPoints::smt_disk_barrier_pause_before_commit);
+    if (!storage.areTableBarriersActual(table_barriers))
+    {
+        /// Closed or dropped since the write was staged: nothing is sent.
+        result.outcome.code = Coordination::Error::ZNONODE;
+        result.outcome.barrier_failed = true;
+        return result;
+    }
 
     /// What this commit created, changed and removed. The nodes only checked (a parent of a new node, a hard-link source) are
     /// not touched: invalidating a parent directory would block the hints of every path under it.
@@ -2749,6 +2886,18 @@ MetadataStorageFromKeeperTransaction::CommitResult MetadataStorageFromKeeperTran
         storage.blob_manager.rememberEnqueued(objects_to_remove, responses, result.first_enqueue);
 
     if (Coordination::isUserError(result.outcome.code) && !responses.empty())
+    {
+        const size_t failed = zkutil::getFailedOpIndex(result.outcome.code, responses);
+        if (failed >= result.outcome.barrier_start_idx)
+        {
+            result.outcome.barrier_failed = true;
+            const size_t index = (failed - result.outcome.barrier_start_idx) / REQUESTS_PER_TABLE_BARRIER;
+            if (index < table_barriers.size())
+                std::next(table_barriers.begin(), index)->second->rejected = true;
+        }
+    }
+
+    if (Coordination::isUserError(result.outcome.code) && !responses.empty())
         result.outcome.responses = std::move(responses); /// a move: no allocation
     return result;
 }
@@ -2772,6 +2921,13 @@ TransactionCommitOutcomeVariant MetadataStorageFromKeeperTransaction::tryCommit(
     {
         /// Logged inside the handler: the current exception is needed for the message.
         outcome.code = Coordination::isHardwareError(e.code) ? e.code : Coordination::Error::ZBADARGUMENTS;
+        logCurrentExceptionNoThrow(storage.log, "A disk commit failed before sending its multi: not committed");
+    }
+    catch (const Exception & e)
+    {
+        /// The write barrier of a table: never an ordinary failure, which the caller could try again.
+        outcome.barrier_failed = e.code() == ErrorCodes::TABLE_IS_DROPPED;
+        outcome.code = outcome.barrier_failed ? Coordination::Error::ZNONODE : Coordination::Error::ZBADARGUMENTS;
         logCurrentExceptionNoThrow(storage.log, "A disk commit failed before sending its multi: not committed");
     }
     catch (...)
@@ -2817,6 +2973,16 @@ void MetadataStorageFromKeeperTransaction::commit(const TransactionCommitOptions
             if (with_proof)
                 storage.finishTransaction(transaction_id, /*committed=*/ true);
             return;
+        }
+
+        /// Before the conflicts below, whose codes are the same: a dropped table is not tried again.
+        if (result.outcome.barrier_failed)
+        {
+            if (with_proof)
+                storage.finishTransaction(transaction_id, /*committed=*/ false);
+            throw Exception(ErrorCodes::TABLE_IS_DROPPED,
+                "A commit on disk {} was refused ({}): the table whose directory it writes is dropped or is being dropped, or is closed on this server",
+                storage.name, code);
         }
 
         /// Two servers that start sharing the same object at once both create its counter (or one removes it meanwhile):

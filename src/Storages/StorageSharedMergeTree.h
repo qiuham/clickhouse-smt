@@ -26,6 +26,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeMutations.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRestartingThread.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeWriteBarrier.h>
 #include <Storages/TableZnodeInfo.h>
 #include <Parsers/SyncReplicaMode.h>
 #include <Common/CurrentMetrics.h>
@@ -33,6 +34,7 @@
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
+#include <base/scope_guard.h>
 
 #include <algorithm>
 #include <chrono>
@@ -47,6 +49,11 @@
 #include <string_view>
 
 
+namespace zkutil
+{
+    class EphemeralNodeGuard;
+}
+
 namespace CurrentMetrics
 {
     extern const Metric SharedMergeTreeOutdatedPartsInKeeper;
@@ -59,6 +66,7 @@ namespace DB
 
 class CommittedSteps;
 class DatabaseDDLOperations;
+class SnapshotCommitMutexGuard;
 class SnapshotMountHolders;
 struct SnapshotMountProvenance;
 class SnapshotMountUnavailable;
@@ -362,6 +370,9 @@ public:
     /// A CheckStat request that compares only the given fields (-1: not compared).
     static Coordination::RequestPtr makeCheckStatRequest(
         const String & path, int32_t version, int64_t czxid, int64_t ephemeral_owner = -1, int32_t cversion = -1);
+
+    /// The write barrier of the instance of the table this server works with: goes into every multi that writes under `{table}`.
+    SharedMergeTreeWriteBarrier getWriteBarrier() const;
 
     /// Re-validates one part lock written for a lightweight snapshot, immediately before the commit (design 4.3). Runs on the
     /// guard's Keeper session (`zookeeper`, the same one that wrote the lock and holds the `commit_mutex`/`in_progress`
@@ -677,6 +688,9 @@ private:
     String blobs_list_registered_path;
     void registerBlobsListTable();
     void unregisterBlobsListTable();
+    /// The write barrier of the table directory on the shared disk, from before the first write there until the table is closed.
+    scope_guard table_barrier_registration;
+    void registerTableBarrier(const String & path_on_disk);
 
     mutable std::mutex claimed_merges_mutex;
     std::deque<ClaimedIntentionPtr> claimed_merges;
@@ -748,9 +762,14 @@ private:
 
     /// CREATE: creates the table nodes (if they are not there) and this replica. Returns the directory of the table.
     String createTableAndReplicaIfNotExist(const StorageMetadataPtr & metadata_snapshot);
-    /// Whether a table can be created at the path; removes the leftovers of an incompletely dropped one.
+    /// Whether a table can be created at the path; removes the leftovers of an incompletely dropped one. Throws if the table there, or
+    /// what is left of it, belongs to a Shared database.
     enum class TablePathState : uint8_t { Exists, Free, BeingRemoved };
     TablePathState prepareTablePath(const zkutil::ZooKeeperPtr & zookeeper);
+    [[noreturn]] void throwTableOfSharedCatalog(bool table_is_dropped) const;
+    /// Takes `dropped/lock` of a table without replicas and removes what is left of it. Its directory is proved from the nodes of the table;
+    /// throws and removes nothing if it cannot be. Returns false if the removal has to be tried again, true also if another replica does it.
+    bool removeLeftovers(const zkutil::ZooKeeperPtr & zookeeper, int64_t root_czxid);
     void addCreateTableRequests(Coordination::Requests & ops, const StorageMetadataPtr & metadata_snapshot, const String & path_on_disk) const;
     void addCreateReplicaRequests(Coordination::Requests & ops, const StorageMetadataPtr & metadata_snapshot) const;
     /// Whether the replica with this `creator_info` was created for this table (its UUID). For a table that mounts a snapshot also by this
@@ -773,13 +792,17 @@ private:
         const StorageMetadataPtr & metadata_snapshot, const String & metadata_str, const String & columns_str) const;
     void createReplica(const zkutil::ZooKeeperPtr & zookeeper, const StorageMetadataPtr & metadata_snapshot);
     bool tryReleaseBlockNumberLock(const String & path, int64_t czxid, int64_t owner);
-    /// As StorageReplicatedMergeTree::dropReplica: removes this replica; if it was the last one, takes `dropped/lock` and
-    /// removes the table. Returns whether the table was removed.
-    bool dropReplica(const zkutil::ZooKeeperPtr & zookeeper, const String & expected_path_on_disk);
-    /// As StorageReplicatedMergeTree::removeTableNodesFromZooKeeper, plus the shared directory named by `path_on_disk` (checked
-    /// against `expected_path_on_disk` if it is given). Returns whether the table was removed completely.
-    bool removeTableNodesFromZooKeeper(
-        const zkutil::ZooKeeperPtr & zookeeper, const zkutil::EphemeralNodeHolderPtr & metadata_drop_lock, const String & expected_path_on_disk);
+    /// Takes the mutex shared with the snapshot commits and refuses the DROP of a table with snapshot locks.
+    std::unique_ptr<SnapshotCommitMutexGuard> lockSnapshotsForDrop(const zkutil::ZooKeeperPtr & zookeeper) const;
+    /// As StorageReplicatedMergeTree::dropReplica: removes this replica, and the table if it was the last one.
+    void dropReplica(const zkutil::ZooKeeperPtr & zookeeper, SnapshotCommitMutexGuard & drop_mutex, const String & expected_path_on_disk);
+    /// If there is no replica left: replaces `replicas` by `dropped` with its `lock`, releases `drop_mutex` and removes the table.
+    void dropTableWithoutReplicas(
+        const zkutil::ZooKeeperPtr & zookeeper, SnapshotCommitMutexGuard & drop_mutex, const String & expected_path_on_disk);
+    /// removeSharedTable with the credentials of Atomic and Replicated databases: the instance of the root and the own `dropped/lock`.
+    /// `path_on_disk` must be `expected_path_on_disk`. Returns whether the table was removed completely.
+    bool removeDroppedTable(const zkutil::ZooKeeperPtr & zookeeper, int64_t root_czxid, zkutil::EphemeralNodeGuard & drop_lock,
+        const String & expected_path_on_disk);
 
     /// A table that mounts the parts of a lightweight snapshot (SharedMergeTreeSnapshotMount.cpp).
 
@@ -816,8 +839,6 @@ private:
     void publishMountedParts(const Strings & part_names, const std::function<void()> & check_cancelled);
     /// Returns false if something changed meanwhile and it has to be repeated from the beginning.
     bool tryPublishMountedParts(const zkutil::ZooKeeperPtr & zookeeper, const Strings & part_names, const std::function<void()> & check_cancelled);
-    /// DROP, before the nodes of the table are removed.
-    void removeSnapshotMountPinAndHolders(const zkutil::ZooKeeperPtr & zookeeper);
 
     void partialShutdown();
 
@@ -910,7 +931,7 @@ private:
     /// Whether this replica is in Keeper: unknown until Keeper answered (as StorageReplicatedMergeTree).
     std::optional<bool> has_metadata_in_zookeeper;
     /// The czxids of the root of the table and of this replica in Keeper: the instances this replica works with.
-    int64_t table_czxid = 0;
+    std::atomic<int64_t> table_czxid {0};
     int64_t replica_czxid = 0;
     std::atomic<bool> is_snapshot_mount {false};
     /// `snapshot_mount` of the table. Set once, before `is_snapshot_mount`, and never changed after that.

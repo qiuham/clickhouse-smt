@@ -492,8 +492,9 @@ bool SharedMergeTreePartsUpdateLeader::update()
 
     const fs::path root = fs::path(storage.zookeeper_path) / "parts_update_leaders";
     const fs::path az_path = root / availability_zone;
-    zookeeper->createIfNotExists(root, "");
-    zookeeper->createIfNotExists(az_path, "");
+    const auto barrier = storage.getWriteBarrier();
+    fencedCreateIfNotExists(zookeeper, barrier, root, "");
+    fencedCreateIfNotExists(zookeeper, barrier, az_path, "");
 
     /// Watches are set before the listing: a change during this round schedules the next one at once.
     auto watch = task->getWatchCallback();
@@ -567,7 +568,10 @@ bool SharedMergeTreePartsUpdateLeader::update()
             /// leader generation; reset serving/snapshot so the next run does the initial direct read and followers drop
             /// replies of the old generation.
             Coordination::Stat stat;
-            zookeeper->set(old_node, makeNodeValue(storage.replica_name, storage.replica_generation.load()), -1, &stat);
+            const auto code = tryFencedSet(
+                zookeeper, barrier, old_node, makeNodeValue(storage.replica_name, storage.replica_generation.load()), -1, &stat);
+            if (code != Coordination::Error::ZOK)
+                throw zkutil::KeeperException::fromPath(code, old_node);
             {
                 std::lock_guard lock(mutex);
                 generation = Generation::fromStat(stat);
@@ -629,8 +633,8 @@ bool SharedMergeTreePartsUpdateLeader::update()
         if (az_leaders >= per_az || selected.size() >= total)
             return false;
 
-        const String created = zookeeper->create(
-            az_path / LEADER_NODE_PREFIX, makeNodeValue(storage.replica_name, storage.replica_generation.load()),
+        const String created = fencedCreate(
+            zookeeper, barrier, az_path / LEADER_NODE_PREFIX, makeNodeValue(storage.replica_name, storage.replica_generation.load()),
             zkutil::CreateMode::EphemeralSequential);
         Coordination::Stat stat;
         if (!zookeeper->exists(created, &stat))
