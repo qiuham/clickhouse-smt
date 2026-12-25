@@ -64,6 +64,7 @@ namespace Setting
     extern const SettingsBool allow_experimental_analyzer;
     extern const SettingsSeconds lock_acquire_timeout;
     extern const SettingsUInt64 log_queries_cut_to_length;
+    extern const SettingsBool stop_refreshable_materialized_views_on_startup;
 }
 
 namespace ServerSetting
@@ -185,11 +186,15 @@ StorageMaterializedView::StorageMaterializedView(
     bool is_shared_catalog_query = false;
     /// The view is created by its record: its inner table has a record of its own, and its database may not be there yet.
     bool is_shared_catalog_replay = false;
+    bool is_for_metadata_only = false;
 #if CLICKHOUSE_CLOUD
-    if (const auto & shared_catalog_ddl = local_context->getSharedCatalogDDL())
+    const auto shared_catalog_ddl = local_context->getSharedCatalogDDL();
+    if (shared_catalog_ddl)
     {
         is_shared_catalog_query = true;
         is_shared_catalog_replay = !shared_catalog_ddl->is_initial;
+        is_for_metadata_only = shared_catalog_ddl->is_for_metadata_only;
+        shared_catalog_pending = shared_catalog_ddl->pending;
     }
 #endif
 
@@ -229,8 +234,9 @@ StorageMaterializedView::StorageMaterializedView(
     if (point_to_itself_by_uuid || point_to_itself_by_name)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Materialized view {} cannot point to itself", table_id_.getFullTableName());
 
-    bool is_replicated_db = !is_shared_catalog_query
-        && DatabaseCatalog::instance().getDatabase(table_id_.database_name)->getEngineName() == "Replicated";
+    /// The tables of a Shared database are replaced on all servers as well.
+    bool is_replicated_db = is_shared_catalog_query
+        || DatabaseCatalog::instance().getDatabase(table_id_.database_name)->getEngineName() == "Replicated";
 
     if (query.refresh_strategy)
     {
@@ -238,7 +244,8 @@ StorageMaterializedView::StorageMaterializedView(
 
         /// The temporary view of a CREATE OR REPLACE shares the target with the view being replaced.
         /// Start its refresh paused so it cannot touch the target before the rename commits.
-        const bool is_create_or_replace_temp = (query.create_or_replace || query.replace_view)
+        /// In a Shared database every server creates it, and knows only its name; see finishRenameInMemory.
+        const bool is_create_or_replace_temp = (query.create_or_replace || query.replace_view || is_shared_catalog_query)
             && TemporaryReplaceTableName::fromString(table_id_.table_name).has_value();
 
         /// Decide whether to enable coordination.
@@ -308,12 +315,18 @@ StorageMaterializedView::StorageMaterializedView(
             }
         }
 
-        refresher = RefreshTask::create(this, getContext(), *query.refresh_strategy, mode >= LoadingStrictnessLevel::ATTACH, refresh_coordinated, query.is_create_empty, is_create_or_replace_temp, is_restore_from_backup);
+        SharedCatalogRefreshPtr shared_catalog_refresh;
+#if CLICKHOUSE_CLOUD
+        if (shared_catalog_ddl && refresh_coordinated && !is_for_metadata_only)
+            shared_catalog_refresh = shared_catalog_ddl->makeRefresh(table_id_, getContext());
+#endif
+        if (!is_for_metadata_only)
+            refresher = RefreshTask::create(this, getContext(), *query.refresh_strategy, mode >= LoadingStrictnessLevel::ATTACH, refresh_coordinated, query.is_create_empty, is_create_or_replace_temp, is_restore_from_backup, shared_catalog_refresh);
     }
 
     if (!fixed_uuid)
     {
-        if (mode >= LoadingStrictnessLevel::ATTACH)
+        if (mode >= LoadingStrictnessLevel::ATTACH || is_shared_catalog_replay)
         {
             /// Old versions of ClickHouse (when refreshable MV was experimental) could add useless
             /// UUIDs to attach queries.
@@ -983,10 +996,31 @@ void StorageMaterializedView::renameInMemory(const StorageID & new_table_id)
 }
 
 #if CLICKHOUSE_CLOUD
-void StorageMaterializedView::finishRenameInMemory(const StorageID &)
+void StorageMaterializedView::finishRenameInMemory(const StorageID & old_table_id)
+{
+    if (!refresher)
+        return;
+    refresher->rename(getStorageID(), getTargetTableId());
+    /// The end of CREATE OR REPLACE, as in InterpreterCreateQuery::doCreateOrReplaceTable, but on every server.
+    if (TemporaryReplaceTableName::fromString(old_table_id.table_name) && !TemporaryReplaceTableName::fromString(getStorageID().table_name)
+        && !getContext()->getSettingsRef()[Setting::stop_refreshable_materialized_views_on_startup])
+        refresher->start();
+}
+
+void StorageMaterializedView::onPublishedByCatalog()
 {
     if (refresher)
-        refresher->rename(getStorageID(), getTargetTableId());
+        refresher->startup();
+}
+
+void StorageMaterializedView::applyCatalogMetadata(const StorageInMemoryMetadata & metadata)
+{
+    const auto old_metadata = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
+    setInMemoryMetadata(metadata);
+    /// A new schedule is considered at once, so not without a reason.
+    if (refresher && metadata.refresh
+        && (!old_metadata->refresh || old_metadata->refresh->formatWithSecretsOneLine() != metadata.refresh->formatWithSecretsOneLine()))
+        refresher->alterRefreshParams(metadata.refresh->as<const ASTRefreshStrategy &>());
 }
 #endif
 
@@ -999,6 +1033,12 @@ void StorageMaterializedView::startup()
         if (delay_ms)
             std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
     }
+
+#if CLICKHOUSE_CLOUD
+    /// A refresh works with tables that other queries can see, see onPublishedByCatalog.
+    if (is_managed_by_shared_catalog)
+        return;
+#endif
 
     if (refresher)
         refresher->startup();
@@ -1030,15 +1070,31 @@ bool StorageMaterializedView::canCreateOrDropOtherTables() const
     return refresher && refresher->canCreateOrDropOtherTables();
 }
 
+#if CLICKHOUSE_CLOUD
+StoragePtr StorageMaterializedView::tryGetPendingTargetTable() const
+{
+    const auto pending = shared_catalog_pending.lock();
+    return pending && has_inner_table ? pending->tryGetStorage(getTargetTableId()) : nullptr;
+}
+#endif
+
 StoragePtr StorageMaterializedView::getTargetTable() const
 {
     checkStackSize();
+#if CLICKHOUSE_CLOUD
+    if (auto table = tryGetPendingTargetTable())
+        return table;
+#endif
     return DatabaseCatalog::instance().getTable(getTargetTableId(), getContext());
 }
 
 StoragePtr StorageMaterializedView::tryGetTargetTable() const
 {
     checkStackSize();
+#if CLICKHOUSE_CLOUD
+    if (auto table = tryGetPendingTargetTable())
+        return table;
+#endif
     return DatabaseCatalog::instance().tryGetTable(getTargetTableId(), getContext());
 }
 

@@ -15,6 +15,7 @@
 #include <Interpreters/SharedCatalogStateFetcher.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTSetQuery.h>
+#include <Storages/MaterializedView/SharedCatalogRefresh.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeTableRemoval.h>
 #include <Common/Exception.h>
@@ -75,6 +76,13 @@ bool isOrphan(const CatalogTargetState & state, const CatalogRecord & record)
     return record.main_uuid != UUIDHelpers::Nil && !state.tryGet(record.main_uuid) && !state.malformed.contains(record.main_uuid);
 }
 
+/// Otherwise it is removed by itself, never by both. The temporary table of a refresh whose view is in another database still belongs to the view if
+/// its own database is dropped; if the view is dropped, it does not belong to it any more (makeCatalogDropTargets).
+bool isRemovedWithMainObject(const CatalogRecord & record, const CatalogRecord & main_record)
+{
+    return record.parent_uuid == main_record.parent_uuid;
+}
+
 /// Of a group that is not removed yet.
 bool hasDataToRemove(const CatalogRecord & record)
 {
@@ -120,7 +128,10 @@ bool canRemoveCatalogObject(const CatalogTargetState & state, const UUID & uuid,
 
     if (record.stage != CatalogObjectStage::DropInProgress && !is_expired && !isParentBeingRemoved(state, record))
         return false;
-    return record.main_uuid == UUIDHelpers::Nil || isFailedCatalogCreation(record) || isOrphan(state, record);
+    if (record.main_uuid == UUIDHelpers::Nil || isFailedCatalogCreation(record) || isOrphan(state, record))
+        return true;
+    const auto main_object = state.tryGet(record.main_uuid);
+    return main_object && !isRemovedWithMainObject(record, main_object->record);
 }
 
 std::vector<UUID> findCatalogRemovals(const CatalogTargetState & state, UInt64 now)
@@ -151,7 +162,7 @@ CatalogRemovalGroup getCatalogRemovalGroup(const CatalogTargetState & state, con
     const bool is_parent_removed = isParentBeingRemoved(state, record);
     for (const auto & [inner_uuid, inner] : state.objects)
     {
-        if (inner->record.main_uuid != uuid || isFailedCatalogCreation(inner->record))
+        if (inner->record.main_uuid != uuid || isFailedCatalogCreation(inner->record) || !isRemovedWithMainObject(inner->record, record))
             continue;
         if (inner->record.isDropped() || is_parent_removed)
             group.objects.push_back(*inner);
@@ -479,8 +490,12 @@ CatalogRemover::Outcome CatalogRemover::removeGroup(
 
     /// The main object is the last one: the removal of its data changes the version that all the others check.
     for (auto & object : objects)
-        if (hasDataToRemove(object.record))
+    {
+        if (tryGetTableToRemove(object.record))
             removeTableData(object, objects.back(), drop_lock, disks.at(object.identity.uuid));
+        else if (hasDataToRemove(object.record))
+            removeRefreshCoordination(object, objects.back(), drop_lock);
+    }
 
     FailPointInjection::pauseFailPoint(FailPoints::shared_catalog_pause_before_records_removal);
     checkCancelled();
@@ -502,7 +517,7 @@ std::optional<String> CatalogRemover::findProblem(
 
     const auto * table = tryGetTableToRemove(record);
     if (!table)
-        return "the coordination of refreshable materialized views is not implemented yet in the Shared Catalog";
+        return std::nullopt;   /// A coordination root is only in Keeper.
     auto disk = tryGetDisk(record);
     if (!disk)
         return fmt::format("this server has no disk with its directory {} (metadata at {} in Keeper, objects in {})",
@@ -651,6 +666,25 @@ void CatalogRemover::removeTableData(
     object.record.cleanup = CatalogCleanup::Done;
     ++object.identity.version;
     LOG_INFO(log, "Removed the data of table `{}` ({}) at {}", object.record.name, object.identity.uuid, table.zookeeper_path);
+}
+
+void CatalogRemover::removeRefreshCoordination(CatalogObject & object, const CatalogObject & main_object, const DropLock & drop_lock) const
+{
+    const auto & root = std::get<RefreshCoordinationInstance>(*object.record.instance);
+    RefreshCoordinationRemoval removal{
+        .zookeeper = drop_lock->getZooKeeper(),
+        .coordination_path = root.zookeeper_path,
+        .checks = makeCatalogRemovalCredentials(paths, main_object, *drop_lock),
+        .final_requests = connection->store->buildCommit(addOrigin(makeCatalogDataRemovedPlan(object))).requests,
+        .is_cancelled = is_cancelled,
+        .log = log};
+    removal.checks.push_back(zkutil::makeCheckInstanceRequest(root.zookeeper_path, root.root_czxid.value()));
+    if (!DB::removeRefreshCoordination(removal))
+        throwLostRight(object.identity.uuid, Coordination::Error::ZBADVERSION);
+
+    object.record.cleanup = CatalogCleanup::Done;
+    ++object.identity.version;
+    LOG_INFO(log, "Removed the coordination root {} of view `{}` ({})", root.zookeeper_path, object.record.name, object.identity.uuid);
 }
 
 CatalogRemover::Outcome CatalogRemover::removeDatabase(

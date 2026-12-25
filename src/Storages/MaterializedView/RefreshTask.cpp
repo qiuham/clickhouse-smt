@@ -7,6 +7,7 @@
 #include <Databases/DatabaseReplicated.h>
 #include <IO/Operators.h>
 #include <IO/ReadBufferFromString.h>
+#include <Interpreters/TemporaryReplaceTableName.h>
 #include <Interpreters/Cache/QueryResultCache.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/DatabaseCatalog.h>
@@ -154,12 +155,13 @@ std::vector<StorageID> parseRefreshDependencies(const ASTRefreshStrategy & strat
 }
 
 RefreshTask::RefreshTask(
-    StorageMaterializedView * view_, ContextPtr context, const DB::ASTRefreshStrategy & strategy, std::vector<StorageID> initial_dependencies_, bool attach, bool coordinated, bool empty, bool start_paused_, bool is_restore_from_backup)
+    StorageMaterializedView * view_, ContextPtr context, const DB::ASTRefreshStrategy & strategy, std::vector<StorageID> initial_dependencies_, bool attach, bool coordinated, bool empty, bool start_paused_, bool is_restore_from_backup, SharedCatalogRefreshPtr shared_catalog_)
     : view(view_)
     , refresh_schedule(strategy)
     , initial_dependencies(std::move(initial_dependencies_))
     , refresh_append(strategy.append)
     , start_paused(start_paused_)
+    , shared_catalog(std::move(shared_catalog_))
 {
     createLogger(view->getStorageID());
 
@@ -189,14 +191,21 @@ RefreshTask::RefreshTask(
 
         const auto & server_settings = context->getServerSettings();
         const auto macros = context->getMacros();
-        Macros::MacroExpansionInfo info;
-        info.table_id = view->getStorageID();
-        coordination.path = macros->expand(server_settings[ServerSetting::default_replica_path], info);
-        coordination.replica_name = context->getMacros()->expand(server_settings[ServerSetting::default_replica_name], info);
+        if (shared_catalog)
+        {
+            coordination.path = shared_catalog->getCoordinationPath();
+            coordination.replica_name = shared_catalog->getReplicaName();
+        }
+        else
+        {
+            Macros::MacroExpansionInfo info;
+            info.table_id = view->getStorageID();
+            coordination.path = macros->expand(server_settings[ServerSetting::default_replica_path], info);
+            coordination.replica_name = context->getMacros()->expand(server_settings[ServerSetting::default_replica_name], info);
+        }
 
         auto zookeeper = context->getZooKeeper();
         String replica_path = coordination.path + "/replicas/" + coordination.replica_name;
-        bool replica_path_existed = zookeeper->exists(replica_path);
 
         /// Coordination needs these Keeper feature flags on every path: readZnodesIfNeeded uses
         /// multi-read on the scheduling thread, where a throw aborts the whole server.
@@ -220,7 +229,9 @@ RefreshTask::RefreshTask(
 
         /// Create znodes even if it's ATTACH query. This seems weird, possibly incorrect, but
         /// currently both DatabaseReplicated and DatabaseShared seem to require this behavior.
-        if (!replica_path_existed)
+        if (shared_catalog)
+            shared_catalog->join(coordination.root_znode.toString());
+        else if (!zookeeper->exists(replica_path))
         {
             zookeeper->createAncestors(coordination.path);
             Coordination::Requests ops;
@@ -288,11 +299,12 @@ OwnedRefreshTask RefreshTask::create(
     bool coordinated,
     bool empty,
     bool start_paused,
-    bool is_restore_from_backup)
+    bool is_restore_from_backup,
+    SharedCatalogRefreshPtr shared_catalog)
 {
     std::vector<StorageID> deps = parseRefreshDependencies(strategy, view->getStorageID().database_name);
 
-    auto task = std::make_shared<RefreshTask>(view, context, strategy, std::move(deps), attach, coordinated, empty, start_paused, is_restore_from_backup);
+    auto task = std::make_shared<RefreshTask>(view, context, strategy, std::move(deps), attach, coordinated, empty, start_paused, is_restore_from_backup, std::move(shared_catalog));
 
     task->scheduling_task = context->getSchedulePool()->createTask(view->getStorageID(), "RefreshSched",
         [self = task.get()] { self->doScheduling(/*is_shutdown=*/ false); });
@@ -324,7 +336,9 @@ void RefreshTask::startup()
         if (!view)
             return;
 
-        if (start_paused || view->getContext()->getSettingsRef()[Setting::stop_refreshable_materialized_views_on_startup])
+        /// It may have got its real name already (in a Shared database), then nobody resumes it later.
+        const bool is_waiting_for_rename = start_paused && TemporaryReplaceTableName::fromString(view->getStorageID().table_name);
+        if (is_waiting_for_rename || view->getContext()->getSettingsRef()[Setting::stop_refreshable_materialized_views_on_startup])
             scheduling.stop_requested = true;
         context = view->getContext();
         view_id = view->getStorageID();
@@ -818,6 +832,19 @@ void RefreshTask::doScheduling(bool is_shutdown)
             /// on attach/restore). Never touch Keeper here: readZnodesIfNeeded would throw on the
             /// scheduling thread and the catch-all below would abort the server. Stay Disabled.
             setState(RefreshState::Disabled, lock);
+            return;
+        }
+
+        if (shared_catalog && !shared_catalog->ownsReplicaName())
+        {
+            /// The session of this server in the catalog is lost, and another server may work with its name already. Nothing is written into
+            /// Keeper then: whatever is there may belong to that server.
+            if (execution.state == ExecutionState::State::Requested || execution.state == ExecutionState::State::Running)
+                interruptExecution();
+            coordination.watches->should_reread_znodes.store(true);
+            setState(RefreshState::Disabled, lock);
+            if (!is_shutdown)
+                scheduling_task->scheduleAfter(5000);
             return;
         }
 
@@ -1829,8 +1856,20 @@ void RefreshTask::interruptExecution()
         query_status->cancelQuery(CancelReason::CANCELLED_BY_USER);
 }
 
-std::tuple<StoragePtr, TableLockHolder> RefreshTask::getAndLockTargetTable(const StorageID & storage_id, const ContextPtr & context)
+std::tuple<StoragePtr, TableLockHolder> RefreshTask::getAndLockTargetTable(const StorageID & storage_id, const ContextPtr & context_)
 {
+    ContextPtr context = context_;
+#if CLICKHOUSE_CLOUD
+    /// A SELECT finds the tables of a Shared database by the names of one moment, but the name of the target is given to another table by every
+    /// refresh, and the previous one is dropped at once: the retries below must see the new one.
+    if (context->getSharedCatalogQueryNames())
+    {
+        auto context_with_current_names = Context::createCopy(context);
+        context_with_current_names->setSharedCatalogQueryNames(nullptr);
+        context = context_with_current_names;
+    }
+#endif
+
     ///  1. Get table by name.
     ///  2. Check that it's not dropped locally.
     ///     (After that, it can't be dropped during the query because we're holding StoragePtr and

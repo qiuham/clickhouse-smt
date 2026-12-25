@@ -123,10 +123,20 @@ void CatalogLocalSlots::setBuilt(const UUID & uuid, DatabasePtr database, Storag
     slot.object_generation = ++last_object_generation;
     slot.database = std::move(database);
     slot.storage = std::move(storage);
+    slot.is_new = true;
     slot.error.clear();
     slot.failures = 0;
     slot.definition = slot.want ? slot.want->record.create_query : String();
     slot.resetAlignment();
+}
+
+std::vector<StoragePtr> CatalogLocalSlots::takeNewStorages()
+{
+    std::vector<StoragePtr> storages;
+    for (auto & [_, slot] : slots)
+        if (slot.state == CatalogLocalSlot::State::Ready && slot.want && std::exchange(slot.is_new, false) && slot.storage)
+            storages.push_back(slot.storage);
+    return storages;
 }
 
 void CatalogLocalSlots::setAligned(const UUID & uuid)

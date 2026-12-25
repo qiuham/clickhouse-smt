@@ -141,6 +141,8 @@ private:
     /// D5.
     void removeTableData(
         CatalogObject & object, const CatalogObject & main_object, const DropLock & drop_lock, const DiskPtr & disk) const;
+    /// The same for a refreshable materialized view (5.9).
+    void removeRefreshCoordination(CatalogObject & object, const CatalogObject & main_object, const DropLock & drop_lock) const;
     /// The names in the database that belong to nothing. Returns false if there is a name of an existing table.
     bool removeLeftNames(const CatalogObject & database, const DropLock & drop_lock) const;
 

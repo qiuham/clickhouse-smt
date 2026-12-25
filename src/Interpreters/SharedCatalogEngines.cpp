@@ -22,7 +22,6 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int INCORRECT_QUERY;
-    extern const int NOT_IMPLEMENTED;
     extern const int SUPPORT_IS_DISABLED;
 }
 
@@ -137,10 +136,6 @@ void checkTableIsAllowedInSharedDatabase(const ASTCreateQuery & create)
                 throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
                     "Table engine `{}` of an inner table is not supported in a Shared database. Allowed engines: Shared*MergeTree, {}",
                     inner_storage->engine->name, fmt::join(ALLOWED_ENGINES, ", "));
-
-    /// The engine is allowed, but the refresh tasks are not connected with the catalog yet (S5).
-    if (create.refresh_strategy)
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Refreshable materialized views are not implemented yet in a Shared database");
 
     if (engine == "Kafka" && hasKafkaKeeperSettings(*create.storage))
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,

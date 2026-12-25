@@ -216,7 +216,7 @@ TEST(SharedCatalogS4, SupportedAlters)
     EXPECT_EQ(check("ALTER TABLE t ADD COLUMN y UInt8, UPDATE x = 1 WHERE 1"), ErrorCodes::QUERY_IS_PROHIBITED);
     EXPECT_EQ(check("ALTER TABLE t MODIFY COMMENT 'c', DROP PARTITION 1"), ErrorCodes::QUERY_IS_PROHIBITED);
     EXPECT_EQ(check("ALTER DATABASE d MODIFY SETTING x = 1"), ErrorCodes::NOT_IMPLEMENTED);
-    EXPECT_EQ(check("ALTER TABLE t MODIFY REFRESH EVERY 1 HOUR"), ErrorCodes::NOT_IMPLEMENTED);
+    EXPECT_EQ(check("ALTER TABLE t MODIFY REFRESH EVERY 1 HOUR"), 0);
 }
 
 TEST(SharedCatalogS4, WhatIsChangedInPlace)
@@ -241,6 +241,10 @@ TEST(SharedCatalogS4, WhatIsChangedInPlace)
         "ATTACH MATERIALIZED VIEW _ REFRESH EVERY 1 HOUR TO a.t2 (`x` UInt8) AS SELECT x FROM a.t", "MaterializedView");
     EXPECT_FALSE(canUpdateCatalogObjectInPlace(
         makeView("ATTACH MATERIALIZED VIEW _ TO a.t2 (`x` UInt8) AS SELECT x FROM a.t", "MaterializedView"), refreshable));
+    EXPECT_TRUE(canUpdateCatalogObjectInPlace(refreshable, makeView(
+        "ATTACH MATERIALIZED VIEW _ REFRESH EVERY 2 HOUR TO a.t2 (`x` UInt8) AS SELECT x FROM a.t3", "MaterializedView")));
+    EXPECT_FALSE(canUpdateCatalogObjectInPlace(refreshable, makeView(
+        "ATTACH MATERIALIZED VIEW _ REFRESH EVERY 1 HOUR APPEND TO a.t2 (`x` UInt8) AS SELECT x FROM a.t", "MaterializedView")));
 }
 
 TEST(SharedCatalogS4, SlotRemembersWhatTheObjectIs)

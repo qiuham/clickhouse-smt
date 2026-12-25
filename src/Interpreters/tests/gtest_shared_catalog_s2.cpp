@@ -196,8 +196,7 @@ TEST(SharedCatalogS2, Engines)
     EXPECT_EQ(checkEngine("CREATE VIEW v AS SELECT 1"), 0);
     EXPECT_EQ(checkEngine("CREATE MATERIALIZED VIEW v ENGINE = SharedMergeTree ORDER BY x AS SELECT x FROM t"), 0);
     EXPECT_EQ(checkEngine("CREATE MATERIALIZED VIEW v ENGINE = MergeTree ORDER BY x AS SELECT x FROM t"), ErrorCodes::SUPPORT_IS_DISABLED);
-    EXPECT_EQ(checkEngine("CREATE MATERIALIZED VIEW v REFRESH EVERY 1 HOUR ENGINE = SharedMergeTree ORDER BY x AS SELECT x FROM t"),
-        ErrorCodes::NOT_IMPLEMENTED);
+    EXPECT_EQ(checkEngine("CREATE MATERIALIZED VIEW v REFRESH EVERY 1 HOUR ENGINE = SharedMergeTree ORDER BY x AS SELECT x FROM t"), 0);
 }
 
 TEST(SharedCatalogS2, StatementsAreRefusedAtTheEntrance)
@@ -209,15 +208,17 @@ TEST(SharedCatalogS2, StatementsAreRefusedAtTheEntrance)
         return getErrorCode([&] { SharedDatabaseCatalog::checkQueryIsImplemented(ast, {}); });
     };
     for (const auto * query : {"CREATE DATABASE d", "CREATE TABLE d.t (x UInt8) ENGINE = Memory", "CREATE VIEW d.v AS SELECT 1",
-             "CREATE TABLE d.t EMPTY AS SELECT 1 AS x", "DROP TABLE d.t", "DROP DATABASE d", "DETACH TABLE d.t", "UNDROP TABLE d.t",
+             "CREATE TABLE d.t EMPTY AS SELECT 1 AS x", "CREATE TABLE d.t ENGINE = Memory AS SELECT 1 AS x", "CREATE TABLE d.t CLONE AS d.t2",
+             "CREATE MATERIALIZED VIEW d.v ENGINE = Memory POPULATE AS SELECT 1 AS x", "DROP TABLE d.t", "DROP DATABASE d", "DETACH TABLE d.t", "UNDROP TABLE d.t",
              "ATTACH TABLE d.t", "ATTACH DICTIONARY d.t", "RENAME TABLE d.t TO d.t2", "EXCHANGE TABLES d.t AND d.t2",
              "RENAME DATABASE d TO d2", "ALTER TABLE d.t ADD COLUMN y UInt8, MODIFY COMMENT 'c'", "ALTER DATABASE d MODIFY COMMENT 'c'"})
         EXPECT_EQ(check(query), 0) << query;
     for (const auto * query : {"DROP DATABASE IF EMPTY d", "DETACH DATABASE d", "TRUNCATE DATABASE d",
              "ALTER DATABASE d MODIFY SETTING x = 1",
              "ATTACH TABLE d.t (x UInt8) ENGINE = Memory", "ATTACH TABLE d.t FROM 'p' (x UInt8) ENGINE = Memory",
-             "CREATE OR REPLACE TABLE d.t (x UInt8) ENGINE = Memory", "CREATE TABLE d.t ENGINE = Memory AS SELECT 1 AS x",
-             "CREATE TABLE d.t CLONE AS d.t2"})
+             /// Several changes, see SharedDatabaseCatalog::createOrReplaceTable.
+             "CREATE OR REPLACE TABLE d.t (x UInt8) ENGINE = Memory", "REPLACE TABLE d.t (x UInt8) ENGINE = Memory",
+             "CREATE OR REPLACE VIEW d.v AS SELECT 1"})
         EXPECT_EQ(check(query), ErrorCodes::NOT_IMPLEMENTED) << query;
 }
 
@@ -1227,6 +1228,36 @@ TEST_F(SharedCatalogApplierTest, BlockedPublicationHoldsNothing)
     applier->waitForVersion(version, std::nullopt, context);
     EXPECT_TRUE(tryGetTable("a"));
     EXPECT_TRUE(tryGetTable("z"));
+}
+
+/// The publication was held up, and meanwhile another server has renamed the table.
+TEST_F(SharedCatalogApplierTest, RenamedBeforeTheFirstPublication)
+{
+    const UUID uuid = makeUUID(8, 91);
+    auto guard = DatabaseCatalog::instance().getDDLGuard(DATABASE, "first", nullptr);
+    createElsewhere(makeTable(uuid, "first", database_uuid));
+    auto find_storage = [&]() -> StoragePtr
+    {
+        for (const auto & storage : connection->live_tables->getAll())
+            if (storage->getStorageID().uuid == uuid)
+                return storage;
+        return nullptr;
+    };
+    ASSERT_TRUE(waitFor([&] { return find_storage() != nullptr; }));
+    const auto storage = find_storage();
+    EXPECT_EQ(storage->getStorageID().table_name, "first");
+
+    CatalogPlan::Target target;
+    target.uuid = uuid;
+    target.before = connection->store->tryReadObject(connection->session->get(), uuid);
+    target.after = target.before->record;
+    target.after->name = "second";
+    const auto version = commit(std::move(target));
+    guard.reset();
+    applier->waitForVersion(version, uuid, context);
+    EXPECT_EQ(tryGetTable("second"), storage);
+    EXPECT_FALSE(tryGetTable("first"));
+    EXPECT_EQ(storage->getStorageID().table_name, "second");
 }
 
 TEST_F(SharedCatalogApplierTest, FailedCreationUnlocksTheUUID)

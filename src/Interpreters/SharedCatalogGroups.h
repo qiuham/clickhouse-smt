@@ -14,7 +14,7 @@ namespace DB
 
 /// A main object and its inner tables with the role Target are a group: they are in the same stage, which is changed by one commit
 /// (G23 design 5.7). The temporary table of a refresh exists only while the main object is Created, and leaves the group before anything
-/// else happens to it. Everything here is calculated from one state of the catalog, nothing is read or written.
+/// else happens to it. It is in the database of the target of the view, which may be another one than that of the view. Everything here is calculated from one state of the catalog, nothing is read or written.
 
 /// Throws BAD_ARGUMENTS with the name of the main object if the table is an inner one: only the whole group can be dropped, detached or brought
 /// back. Must come before the other checks of the query, otherwise they complain about something that the user cannot do anyway.
@@ -52,6 +52,21 @@ std::vector<CatalogPlan::Target> makeCatalogRenameTargets(
 /// EXCHANGE of two tables: the names, and the databases with the inner tables if they are different.
 std::vector<CatalogPlan::Target> makeCatalogExchangeTargets(const CatalogTargetState & state, const UUID & first, const UUID & second);
 
+/// The refresh task of `view_uuid` works with its temporary table, which the user cannot do. All of them throw ABORTED if the table is not the
+/// temporary one of this view (any more).
+/// The end of a refresh: the temporary table gets the name `new_name` in its database, and the table that has it now, if there is one, becomes the
+/// temporary one. The new target of a view with TO is an ordinary table, otherwise it is the inner table of the view.
+std::vector<CatalogPlan::Target> makeCatalogRefreshExchangeTargets(
+    const CatalogTargetState & state, const UUID & view_uuid, const UUID & refresh_uuid, const String & new_name);
+/// DROP of the temporary table.
+CatalogPlan::Target makeCatalogRefreshDropTarget(
+    const CatalogTargetState & state, const UUID & view_uuid, const UUID & refresh_uuid, UInt64 drop_delay_seconds, UInt64 now);
+/// All temporary tables of the view. There may be some after a refresh that was interrupted.
+std::vector<UUID> findCatalogRefreshTables(const CatalogTargetState & state, const UUID & view_uuid);
+
+/// The table of CREATE OR REPLACE while it has its temporary name; nullptr if it is dropped, or has another name.
+CatalogObjectPtr findCatalogTemporaryTable(const CatalogTargetState & state, const UUID & uuid, const String & temporary_name);
+
 /// Somebody has verified by hand that the shared entity of the object is removed, or belongs to somebody else: its record may be removed (5.3).
 /// Also for an object whose removal has stopped before the write barrier (DROP_SCHEDULED, or a table of a database that is being removed): it
 /// goes on without the barrier, and cannot be brought back any more. Throws BAD_ARGUMENTS if it is not being removed.
@@ -67,7 +82,7 @@ struct CatalogDroppedTable
     /// When the removal may begin.
     time_t removal_time = 0;
 };
-/// Without the tables that were never visible.
+/// Without the tables that were never visible, and without the ones that a refresh has replaced: they cannot be brought back.
 std::vector<CatalogDroppedTable> listCatalogDroppedTables(const CatalogTargetState & state);
 
 /// A failed creation was never visible, and its objects have no obligations to each other: every one is removed by itself.

@@ -54,6 +54,9 @@ struct CatalogLocalSlot
     }
     bool isAligned() const { return state != State::Ready || !want || want->record.create_query == definition; }
 
+    /// Nobody has told the storage yet that the queries can see it (IStorage::onPublishedByCatalog).
+    bool is_new = false;
+
     /// Only if Failed.
     String error;
     size_t failures = 0;
@@ -114,6 +117,9 @@ public:
     /// The outcome of the creation; the slot is Building.
     void setBuilt(const UUID & uuid, DatabasePtr database, StoragePtr storage);
     void setFailed(const UUID & uuid, String error, UInt64 now_ms);
+
+    /// Everything that is Ready is published now. The storages that were not published before.
+    std::vector<StoragePtr> takeNewStorages();
 
     /// The object that was taken from the slot is destroyed. Returns false if the message is about another object: it is ignored.
     bool onReleased(const UUID & uuid, UInt64 object_generation);

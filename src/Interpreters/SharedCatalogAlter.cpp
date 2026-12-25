@@ -7,15 +7,18 @@
 #include <Databases/DatabasesCommon.h>
 #include <Databases/LoadingStrictnessLevel.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/SharedCatalogDDL.h>
 #include <Interpreters/SharedCatalogEngines.h>
 #include <Interpreters/SharedCatalogPublished.h>
 #include <Parsers/ASTAlterQuery.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTLiteral.h>
+#include <Parsers/ASTRefreshStrategy.h>
 #include <Parsers/ASTSetQuery.h>
 #include <Storages/AlterCommands.h>
 #include <Storages/IStorage.h>
 #include <Storages/StorageInMemoryMetadata.h>
+#include <Storages/StorageMaterializedView.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <Common/Exception.h>
 #include <Common/typeid_cast.h>
@@ -124,13 +127,20 @@ std::vector<AlterCommands> makeSettingsAndCommentAlters(const ASTCreateQuery & o
 /// Under the lock of ALTER, as everybody who changes the metadata.
 void takeMetadataOfNewObject(const StoragePtr & table, const ASTCreateQuery & create, const ContextMutablePtr & replay_context)
 {
+    auto ddl = std::make_shared<SharedCatalogDDL>(*replay_context->getSharedCatalogDDL());
+    ddl->is_for_metadata_only = true;
+    auto metadata_context = Context::createCopy(replay_context);
+    metadata_context->setSharedCatalogDDL(std::move(ddl));
     /// Never started and never visible. Its constructor registers the definer by the UUID, which is right for the old object as well.
     const auto new_object = createTableFromAST(
-        create, create.getDatabase(), DatabaseShared::getDataPathOfTable(create), replay_context, LoadingStrictnessLevel::SECONDARY_CREATE).second;
+        create, create.getDatabase(), DatabaseShared::getDataPathOfTable(create), metadata_context, LoadingStrictnessLevel::SECONDARY_CREATE).second;
     const auto metadata = new_object->getInMemoryMetadataPtr(replay_context, /*bypass_metadata_cache=*/ true);
     if (metadata->sql_security_type != SQLSecurityType::DEFINER)
         DefinerDependencies::instance().removeDependencies(table->getStorageID());
-    table->setInMemoryMetadata(*metadata);
+    if (auto * view = typeid_cast<StorageMaterializedView *>(table.get()))
+        view->applyCatalogMetadata(*metadata);
+    else
+        table->setInMemoryMetadata(*metadata);
 }
 
 }
@@ -146,8 +156,6 @@ void checkCatalogAlterIsSupported(const ASTAlterQuery & alter)
                 "For Shared databases it's not allowed to execute ALTERs of different types in single query");
         if (is_database && command->type != AlterCommand::MODIFY_DATABASE_COMMENT)
             throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Only the comment of a Shared database can be changed: it has no settings");
-        if (command->type == AlterCommand::MODIFY_REFRESH)
-            throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Refreshable materialized views are not implemented yet in a Shared database");
     }
 }
 
@@ -162,8 +170,12 @@ bool canUpdateCatalogObjectInPlace(const CatalogRecord & old_record, const Catal
     const auto old_definition = parseDefinition(old_record, old_record.create_query);
     const auto new_definition = parseDefinition(new_record, new_record.create_query);
     if (hasOnlyMetadata(old_record))
-        /// The refresh task has a state of its own.
-        return !old_definition->as<const ASTCreateQuery &>().refresh_strategy && !new_definition->as<const ASTCreateQuery &>().refresh_strategy;
+    {
+        /// A refresh task cannot appear, disappear, or begin to work in another way (RefreshTask::checkAlterIsPossible).
+        const auto * old_strategy = old_definition->as<const ASTCreateQuery &>().refresh_strategy;
+        const auto * new_strategy = new_definition->as<const ASTCreateQuery &>().refresh_strategy;
+        return (!old_strategy && !new_strategy) || (old_strategy && new_strategy && old_strategy->append == new_strategy->append);
+    }
     return formatWithoutSettingsAndComment(old_definition) == formatWithoutSettingsAndComment(new_definition);
 }
 

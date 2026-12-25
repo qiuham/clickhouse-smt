@@ -12,6 +12,10 @@
 namespace DB
 {
 
+#if CLICKHOUSE_CLOUD
+struct CatalogPendingSet;
+#endif
+
 class StorageMaterializedView final : public StorageWithCommonVirtualColumns, WithMutableContext
 {
 public:
@@ -87,6 +91,10 @@ public:
     void renameInMemory(const StorageID & new_table_id) override;
 #if CLICKHOUSE_CLOUD
     void finishRenameInMemory(const StorageID & old_table_id) override;
+    /// Called once via SharedCatalogApplier when queries can see the view for the first time.
+    void onPublishedByCatalog();
+    /// After ALTER, on every server: `metadata` is made from the new definition.
+    void applyCatalogMetadata(const StorageInMemoryMetadata & metadata);
 #endif
 
     void startup() override;
@@ -145,6 +153,11 @@ private:
     /// Will be initialized in constructor
     StorageID target_table_id = StorageID::createEmpty();
 
+#if CLICKHOUSE_CLOUD
+    /// While the Shared Catalog is creating the view: its inner table can be found only here. Nobody but that query can see the view then.
+    std::weak_ptr<const CatalogPendingSet> shared_catalog_pending;
+#endif
+
     OwnedRefreshTask refresher;
     bool refresh_coordinated = false;
 
@@ -167,6 +180,10 @@ private:
     prepareRefresh(bool append, ContextMutablePtr refresh_context, std::optional<StorageID> & out_temp_table_id) const;
     std::optional<StorageID> exchangeTargetTable(StorageID fresh_table, ContextPtr refresh_context) const;
     void dropTempTable(StorageID table, ContextMutablePtr refresh_context, String & out_exception);
+
+#if CLICKHOUSE_CLOUD
+    StoragePtr tryGetPendingTargetTable() const;
+#endif
 
     void updateTargetTableId(std::optional<String> database_name, std::optional<String> table_name);
 };

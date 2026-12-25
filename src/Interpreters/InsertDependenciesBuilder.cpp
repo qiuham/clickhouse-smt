@@ -28,6 +28,9 @@
 #include <Interpreters/InterpreterSelectQueryAnalyzer.h>
 #include <Interpreters/QueryViewsLog.h>
 #include <Interpreters/DatabaseCatalog.h>
+#if CLICKHOUSE_CLOUD
+#include <Interpreters/SharedDatabaseCatalog.h>
+#endif
 #include <Interpreters/InsertDeduplication.h>
 #include <Interpreters/StorageID.h>
 #include <Interpreters/StorageIDMaybeEmpty.h>
@@ -1685,6 +1688,11 @@ void InsertDependenciesBuilder::collectAllDependencies()
         }
         else
         {
+#if CLICKHOUSE_CLOUD
+            /// The table is being created, and the creation may fail. What depends on its name belongs to a table that was there before.
+            if (SharedDatabaseCatalog::initialized() && SharedDatabaseCatalog::instance().tryGetStorageFromIntentions(id, init_context))
+                return;
+#endif
             // Destination tables for StorageMaterializedView does not have id in inner_tables
             for (auto & child : DatabaseCatalog::instance().getDependentViews(id))
                 expand(child);

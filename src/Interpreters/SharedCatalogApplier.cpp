@@ -14,6 +14,7 @@
 #include <Interpreters/SharedCatalogEngines.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Storages/IStorage.h>
+#include <Storages/StorageMaterializedView.h>
 #include <Common/CurrentMetrics.h>
 #include <Common/ElapsedTimeProfileEventIncrement.h>
 #include <Common/Exception.h>
@@ -637,6 +638,9 @@ bool SharedCatalogApplier::publish(const CatalogTargetStatePtr & target)
         return getDependencies(global_context, record, table);
     });
 
+    std::vector<StoragePtr> new_storages;
+    /// The ones that have got another name between their creation and this publication, with the old names. The diff does not have them.
+    std::vector<std::pair<StoragePtr, StorageID>> renamed_new_storages;
     {
         DDLLocks locks;
         auto blocked_by = tryLock(diff, locks);
@@ -661,6 +665,24 @@ bool SharedCatalogApplier::publish(const CatalogTargetStatePtr & target)
                     catch (...)
                     {
                         tryLogCurrentException(log, "Cannot rename " + rename.old_id.getNameForLogs() + " in memory");
+                    }
+                }
+                const auto published = catalog.getSharedCatalogSnapshot();
+                new_storages = slots.takeNewStorages();
+                for (const auto & storage : new_storages)
+                {
+                    const auto id = storage->getStorageID();
+                    const auto name = published->getTableName(published->tryGet(id.uuid)->object->record);
+                    if (name.database == id.database_name && name.table == id.table_name)
+                        continue;
+                    try
+                    {
+                        storage->renameInMemory(StorageID(name.database, name.table, id.uuid));
+                        renamed_new_storages.emplace_back(storage, id);
+                    }
+                    catch (...)
+                    {
+                        tryLogCurrentException(log, "Cannot rename " + id.getNameForLogs() + " in memory");
                     }
                 }
                 applied_target.swap(new_or_old_target);
@@ -698,6 +720,31 @@ bool SharedCatalogApplier::publish(const CatalogTargetStatePtr & target)
         catch (...)
         {
             tryLogCurrentException(log, "Cannot finish the renaming of " + rename.old_id.getNameForLogs());
+        }
+    }
+    for (const auto & storage : new_storages)
+    {
+        try
+        {
+            /// Not a virtual in IStorage: only a materialized view starts refresh work when it is first published.
+            if (auto * view = typeid_cast<StorageMaterializedView *>(storage.get()))
+                view->onPublishedByCatalog();
+        }
+        catch (...)
+        {
+            tryLogCurrentException(log, "Cannot start the work of " + storage->getStorageID().getNameForLogs());
+        }
+    }
+    /// After onPublishedByCatalog: a refresh task is not registered by its name before.
+    for (const auto & [storage, old_id] : renamed_new_storages)
+    {
+        try
+        {
+            storage->finishRenameInMemory(old_id);
+        }
+        catch (...)
+        {
+            tryLogCurrentException(log, "Cannot finish the renaming of " + old_id.getNameForLogs());
         }
     }
     for (auto & object : released_objects)

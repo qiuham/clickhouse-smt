@@ -3,9 +3,11 @@
 #include <Interpreters/SharedCatalogConnection.h>
 #include <Interpreters/SharedCatalogLocalSlots.h>
 #include <Interpreters/SharedCatalogStore.h>
+#include <Interpreters/Context_fwd.h>
 #include <Interpreters/StorageID.h>
 #include <Parsers/IAST_fwd.h>
 #include <Storages/IStorage_fwd.h>
+#include <Storages/MaterializedView/SharedCatalogRefresh.h>
 #include <Storages/SharedMergeTree/SharedCatalogTable.h>
 #include <Common/Logger_fwd.h>
 #include <base/defines.h>
@@ -47,7 +49,9 @@ public:
     StoragePtr getStorage() const;
     String getCreateQuery() const;
 
-    int64_t createRoot(const CatalogStore & store, const SharedMergeTreeInstance & instance, const Coordination::Requests & create_root);
+    /// See CatalogStore::createOwnedRoot.
+    int64_t createRoot(
+        const CatalogStore & store, CatalogInstance instance, const Coordination::Requests & create_root, const String & root_data);
     /// Does nothing if the lock is of the current session. Throws ABORTED if the INTENTION was cleaned up.
     void renewLock(const SharedCatalogConnection & connection);
 
@@ -84,6 +88,8 @@ struct CatalogPendingSet
     std::vector<CatalogPendingObjectPtr> objects;
 
     CatalogPendingObjectPtr tryGet(const UUID & uuid) const;
+    /// The ones that this query has created.
+    std::vector<UUID> getUUIDs() const;
     /// By the UUID if there is one, otherwise by the name.
     StoragePtr tryGetStorage(const StorageID & table_id) const;
 };
@@ -151,13 +157,22 @@ struct SharedCatalogDDL
     std::weak_ptr<CatalogPendingSet> pending;
     /// Initial only: ALTER of a table.
     std::shared_ptr<CatalogTableAlter> table_alter;
+    /// Initial only: the table is the temporary one of a refresh of this view.
+    std::optional<UUID> refreshed_view;
+    /// Initial only: the table has a temporary name (CREATE OR REPLACE), for which the user needs no rights.
+    bool is_replace_temp = false;
     /// Not initial only: what is being created.
     CatalogObjectPtr replayed;
+    /// Not initial only: the object is made only to take its metadata, and will never work. It must not touch anything that the real one uses.
+    bool is_for_metadata_only = false;
 
     /// The connection of a table with the catalog. Throws LOGICAL_ERROR if the table is not the one that is being created.
     SharedCatalogTablePtr makeTable(const StorageID & table_id) const;
     /// Not initial only: where the table is. Throws LOGICAL_ERROR as well.
     const SharedMergeTreeInstance & getInstanceOfReplayedTable(const StorageID & table_id) const;
+
+    /// The same for the coordination of a refreshable materialized view.
+    SharedCatalogRefreshPtr makeRefresh(const StorageID & view_id, const ContextPtr & context) const;
 
     /// {shard} and {replica} in the paths of a Shared database, whatever the macros of this server are: there is one shard, and the replica
     /// is the one of the catalog, because the catalog decides whose it is (G23 design 4.7).

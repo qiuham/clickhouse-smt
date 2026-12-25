@@ -141,7 +141,9 @@ std::map<UUID, String> findCatalogStateProblems(const CatalogTargetState & state
         {
             const auto main_object = state.tryGet(record.main_uuid);
             const bool is_target = record.inner_role == CatalogInnerRole::Target;
-            if (!main_object || main_object->record.stage != record.stage || main_object->record.parent_uuid != record.parent_uuid
+            /// The temporary table of a refresh is where the target of the view is.
+            if (!main_object || main_object->record.stage != record.stage
+                || (is_target && main_object->record.parent_uuid != record.parent_uuid)
                 || (is_target && std::ranges::find(main_object->record.inner_uuids, uuid) == main_object->record.inner_uuids.end())
                 || (!is_target && record.stage != CatalogObjectStage::Created))
                 problems.emplace(uuid, fmt::format("its main object {} does not exist or is not in the same database and state", toString(record.main_uuid)));

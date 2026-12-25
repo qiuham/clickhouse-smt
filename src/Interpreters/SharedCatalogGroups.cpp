@@ -26,6 +26,7 @@ namespace DB
 
 namespace ErrorCodes
 {
+    extern const int ABORTED;
     extern const int BAD_ARGUMENTS;
     extern const int CORRUPTED_DATA;
     extern const int UNKNOWN_TABLE;
@@ -54,9 +55,9 @@ CatalogPlan::Target makeDropTarget(const CatalogObject & object, CatalogDropReas
 }
 
 /// Without this mark it would be brought back, or removed, together with a main object that it does not belong to any more.
-CatalogPlan::Target makeRefreshTableDropTarget(const CatalogObject & object, UInt64 now)
+CatalogPlan::Target makeRefreshTableDropTarget(const CatalogObject & object, UInt64 delay_seconds, UInt64 now)
 {
-    auto target = makeDropTarget(object, CatalogDropReason::Refresh, /*delay_seconds=*/ 0, now);
+    auto target = makeDropTarget(object, CatalogDropReason::Refresh, delay_seconds, now);
     target.after->main_uuid = UUIDHelpers::Nil;
     target.after->inner_role = CatalogInnerRole::None;
     return target;
@@ -73,6 +74,15 @@ CatalogObjectPtr getObject(const CatalogTargetState & state, const UUID & uuid)
 void checkIsNotInnerTable(const CatalogTargetState & state, const CatalogObject & object, std::string_view what)
 {
     checkIsNotCatalogInnerTable(object, state.tryGet(object.record.main_uuid), what);
+}
+
+CatalogObjectPtr getRefreshTable(const CatalogTargetState & state, const UUID & view_uuid, const UUID & refresh_uuid)
+{
+    auto table = state.tryGet(refresh_uuid);
+    if (!table || table->record.stage != CatalogObjectStage::Created || table->record.main_uuid != view_uuid
+        || table->record.inner_role != CatalogInnerRole::RefreshTmp)
+        throw Exception(ErrorCodes::ABORTED, "Table {} is not the temporary table of a refresh of view {} any more", refresh_uuid, view_uuid);
+    return table;
 }
 
 /// The names that the inner tables of the object can have, empty if its definition needs none.
@@ -166,7 +176,16 @@ std::vector<CatalogPlan::Target> makeCatalogDropTargets(
     std::vector<CatalogPlan::Target> targets;
     targets.push_back(makeDropTarget(*object, CatalogDropReason::Query, drop_delay_seconds, now));
     if (record.isDatabase())
+    {
+        /// The tables follow it later, but nobody would remove what the refreshes of its views have in other databases.
+        for (const auto & [_, inner] : state.objects)
+        {
+            const auto view = inner->record.inner_role == CatalogInnerRole::RefreshTmp ? state.tryGet(inner->record.main_uuid) : nullptr;
+            if (view && view->record.parent_uuid == uuid && inner->record.parent_uuid != uuid && !inner->record.isDropped())
+                targets.push_back(makeRefreshTableDropTarget(*inner, /*delay_seconds=*/ 0, now));
+        }
         return targets;
+    }
     for (const auto & [_, inner] : state.objects)
     {
         if (inner->record.main_uuid != uuid || inner->record.isDropped())
@@ -174,7 +193,7 @@ std::vector<CatalogPlan::Target> makeCatalogDropTargets(
         if (inner->record.inner_role == CatalogInnerRole::Target)
             targets.push_back(makeDropTarget(*inner, CatalogDropReason::Query, drop_delay_seconds, now));
         else
-            targets.push_back(makeRefreshTableDropTarget(*inner, now));
+            targets.push_back(makeRefreshTableDropTarget(*inner, /*delay_seconds=*/ 0, now));
     }
     return targets;
 }
@@ -196,7 +215,7 @@ std::vector<CatalogPlan::Target> makeCatalogDetachTargets(const CatalogTargetSta
         if (inner->record.inner_role == CatalogInnerRole::Target)
             targets.push_back(makeTarget(*inner, CatalogObjectStage::Detached));
         else
-            targets.push_back(makeRefreshTableDropTarget(*inner, now));
+            targets.push_back(makeRefreshTableDropTarget(*inner, /*delay_seconds=*/ 0, now));
     }
     return targets;
 }
@@ -254,7 +273,7 @@ std::vector<CatalogPlan::Target> makeCatalogUndropTargets(
 {
     const auto object = state.tryGet(uuid);
     if (!object || object->record.stage != CatalogObjectStage::DropScheduled || object->record.parent_uuid != database_uuid
-        || object->record.name != table_name)
+        || object->record.name != table_name || object->record.drop_reason == CatalogDropReason::Refresh)
         throw Exception(ErrorCodes::UNKNOWN_TABLE,
             "Table {} ({}) is being dropped, has been dropped, or the database engine does not support UNDROP", backQuote(table_name), uuid);
     checkIsNotInnerTable(state, *object, "undrop");
@@ -277,10 +296,10 @@ std::vector<CatalogPlan::Target> makeCatalogRenameTargets(
     if (record.parent_uuid == new_database_uuid)
         return targets;
 
-    /// Also the temporary table of a refresh: the group is always in one database.
+    /// The temporary table of a refresh goes with the inner table that it is going to replace. The one of a view with TO stays with the target.
     for (const auto & [_, inner] : state.objects)
     {
-        if (inner->record.main_uuid != uuid || inner->record.stage != CatalogObjectStage::Created)
+        if (inner->record.main_uuid != uuid || inner->record.stage != CatalogObjectStage::Created || record.inner_uuids.empty())
             continue;
         targets.push_back(makeTarget(*inner, CatalogObjectStage::Created));
         targets.back().after->parent_uuid = new_database_uuid;
@@ -296,6 +315,80 @@ std::vector<CatalogPlan::Target> makeCatalogExchangeTargets(const CatalogTargetS
     auto others = makeCatalogRenameTargets(state, second, first_object->record.parent_uuid, first_object->record.name);
     std::ranges::move(others, std::back_inserter(targets));
     return targets;
+}
+
+std::vector<CatalogPlan::Target> makeCatalogRefreshExchangeTargets(
+    const CatalogTargetState & state, const UUID & view_uuid, const UUID & refresh_uuid, const String & new_name)
+{
+    const auto table = getRefreshTable(state, view_uuid, refresh_uuid);
+    const auto view = state.tryGet(view_uuid);
+    if (!view || view->record.stage != CatalogObjectStage::Created)
+        throw Exception(ErrorCodes::ABORTED, "View {} was dropped or detached during its refresh", view_uuid);
+    const bool is_inner = view->record.parent_uuid == table->record.parent_uuid && getInnerTableNames(*view).contains(new_name);
+
+    CatalogObjectPtr replaced;
+    for (const auto & [_, object] : state.objects)
+        if (const auto & record = object->record;
+            record.stage == CatalogObjectStage::Created && record.parent_uuid == table->record.parent_uuid && record.name == new_name)
+            replaced = object;
+    if (replaced)
+    {
+        const auto & record = replaced->record;
+        const bool is_expected = is_inner ? record.main_uuid == view_uuid && record.inner_role == CatalogInnerRole::Target
+                                          : record.main_uuid == UUIDHelpers::Nil;
+        if (!is_expected)
+            throw Exception(ErrorCodes::ABORTED, "Table `{}` ({}) is not the target of view `{}` ({})",
+                new_name, replaced->identity.uuid, view->record.name, view_uuid);
+        if (!record.inner_uuids.empty())
+            throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                "Table `{}` has inner tables, so it cannot be the target of a refreshable materialized view without APPEND", new_name);
+    }
+
+    std::vector<CatalogPlan::Target> targets;
+    targets.push_back(makeTarget(*table, CatalogObjectStage::Created));
+    {
+        auto & after = *targets.back().after;
+        after.name = new_name;
+        after.main_uuid = is_inner ? view_uuid : UUIDHelpers::Nil;
+        after.inner_role = is_inner ? CatalogInnerRole::Target : CatalogInnerRole::None;
+    }
+    if (replaced)
+    {
+        targets.push_back(makeTarget(*replaced, CatalogObjectStage::Created));
+        auto & after = *targets.back().after;
+        after.name = table->record.name;
+        after.main_uuid = view_uuid;
+        after.inner_role = CatalogInnerRole::RefreshTmp;
+    }
+    if (is_inner)
+    {
+        targets.push_back(makeTarget(*view, CatalogObjectStage::Created));
+        /// A refreshable view has one inner table.
+        targets.back().after->inner_uuids = {refresh_uuid};
+    }
+    return targets;
+}
+
+CatalogPlan::Target makeCatalogRefreshDropTarget(
+    const CatalogTargetState & state, const UUID & view_uuid, const UUID & refresh_uuid, UInt64 drop_delay_seconds, UInt64 now)
+{
+    return makeRefreshTableDropTarget(*getRefreshTable(state, view_uuid, refresh_uuid), drop_delay_seconds, now);
+}
+
+std::vector<UUID> findCatalogRefreshTables(const CatalogTargetState & state, const UUID & view_uuid)
+{
+    std::vector<UUID> uuids;
+    for (const auto & [uuid, object] : state.objects)
+        if (const auto & record = object->record; record.stage == CatalogObjectStage::Created && record.main_uuid == view_uuid
+            && record.inner_role == CatalogInnerRole::RefreshTmp)
+            uuids.push_back(uuid);
+    return uuids;
+}
+
+CatalogObjectPtr findCatalogTemporaryTable(const CatalogTargetState & state, const UUID & uuid, const String & temporary_name)
+{
+    auto table = state.tryGet(uuid);
+    return table && !table->record.isDropped() && table->record.name == temporary_name ? table : nullptr;
 }
 
 CatalogPlan::Target makeCatalogDataVerifiedTarget(const CatalogTargetState & state, const CatalogObject & object, UInt64 now)
@@ -324,7 +417,7 @@ std::vector<CatalogDroppedTable> listCatalogDroppedTables(const CatalogTargetSta
     for (const auto & [uuid, object] : state.objects)
     {
         const auto & record = object->record;
-        if (record.isDatabase() || !record.isDropped() || isFailedCatalogCreation(record))
+        if (record.isDatabase() || !record.isDropped() || isFailedCatalogCreation(record) || record.drop_reason == CatalogDropReason::Refresh)
             continue;
         const auto database = state.tryGetParent(record);
         tables.push_back({

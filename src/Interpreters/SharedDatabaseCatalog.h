@@ -105,6 +105,8 @@ public:
 
     /// The caller must not hold any DDL guard: the query waits until this server has applied it.
     BlockIO tryExecuteDDLQuery(const ASTPtr & query, ContextPtr context, QueryFlags flags = {});
+    /// CREATE OR REPLACE and REPLACE, which are several changes of the catalog (SharedDatabaseCatalogReplace.cpp). `query` has a UUID.
+    BlockIO createOrReplaceTable(const ASTPtr & query, ContextPtr context, QueryFlags flags);
     /// Nil `table_uuid`: the table with the name that was dropped last. The caller must not hold any DDL guard either.
     BlockIO undropTable(const UUID & database_uuid, const String & table_name, const UUID & table_uuid, ContextPtr context);
     UInt64 alterDatabase(const UUID & database_uuid, const ASTPtr & create_query);
@@ -165,8 +167,16 @@ private:
     /// as well.
     void addDependencies(CatalogPlan & plan, const Published & published) const;
 
-    /// The query is committed: waits until this server shows it, the answer waits for the other servers. `uuids` are the objects that must be
-    /// available then.
+    /// What a query has committed.
+    struct CommittedChange
+    {
+        Int32 version = 0;
+        std::vector<UUID> uuids;
+    };
+
+    /// The query is committed: waits until this server shows it, and the objects are available.
+    void waitForThisServer(const CommittedChange & change, const ContextPtr & context) const;
+    /// The same, then the answer waits for the other servers.
     BlockIO finishQuery(Int32 version, const std::vector<UUID> & uuids, const ContextPtr & context, QueryFlags flags) const;
 
     BlockIO createDatabase(const ASTCreateQuery & query, const ContextPtr & context, QueryFlags flags);
@@ -174,8 +184,28 @@ private:
     std::optional<std::pair<UUID, Int32>> commitDatabase(const ASTCreateQuery & query, CatalogPlan plan) const;
 
     BlockIO createTable(const ASTPtr & query, const ContextPtr & context, QueryFlags flags);
+    /// Creates the table with its inner tables, fills it, and commits everything at once. nullopt if there is a table with this name and the query
+    /// has IF NOT EXISTS. `is_replace_temp`: see SharedCatalogDDL.
+    std::optional<CommittedChange> createAndPublishTable(
+        const ASTPtr & query, const ContextPtr & context, bool internal, bool is_replace_temp = false);
     /// Returns the version of the commit, nullopt if the name is taken.
     std::optional<Int32> commitCreation(const CatalogPendingSet & pending, const ASTPtr & query, const ContextPtr & context) const;
+
+    /// A step of the refresh of a view, by the context of its task (Context::getParentTable); otherwise its temporary table is an inner one, which
+    /// nobody can touch. Only while the task still has the right to refresh: it has given the checks for that (G23 design 5.7, 6.3).
+    void addRefreshChecks(CatalogPlan & plan, const ContextPtr & context) const;
+    /// The view must stay as it is until the commit, so that nobody drops it without the temporary table.
+    static void bindRefreshedView(CatalogPlan & plan, const Published & published, const UUID & view_uuid);
+    BlockIO exchangeRefreshTable(const ASTPtr & query, const ContextPtr & context, const UUID & view_uuid);
+    BlockIO dropRefreshTable(const ASTPtr & query, const ContextPtr & context, const UUID & view_uuid);
+    void commitRefreshDrop(
+        CatalogPlan plan, const ContextPtr & context, const UUID & view_uuid, const std::vector<UUID> & uuids, UInt64 delay_seconds) const;
+
+    /// Steps of createOrReplaceTable.
+    /// The table that the query replaces, Nil if there is none, after the checks of its DROP (as InterpreterCreateQuery::doCreateOrReplaceTable).
+    UUID checkReplacedTable(const StorageID & table_id, const ContextPtr & context) const;
+    /// DROP of a table while it has the temporary name: nothing is checked any more. Does nothing if there is no such table.
+    void dropTableOfReplace(const UUID & uuid, const String & temporary_name, const ASTPtr & query, const ContextPtr & context) const;
     /// Both change only the records. This server closes its objects as every other one, and the shared data is removed by the cleaner.
     BlockIO dropOrDetachTable(const ASTPtr & query, const ContextPtr & context, QueryFlags flags);
     BlockIO dropDatabase(const ASTPtr & query, const ContextPtr & context, QueryFlags flags);
@@ -183,6 +213,8 @@ private:
     void checkNoSnapshotLocks(const std::vector<UUID> & uuids) const;
     /// SYNC: waits until this server has nothing of the objects that the commit `version` has taken away.
     void waitForRelease(Int32 version, const std::vector<UUID> & uuids, const ContextPtr & context) const;
+    /// How long UNDROP is possible.
+    UInt64 getDropDelaySeconds(bool sync) const;
     /// SYNC of DROP: waits until nothing of the object is left in the catalog, at most `distributed_ddl_task_timeout`: 0 means not to wait for
     /// the removal in the background either, a negative value to wait without a limit.
     void waitForRemoval(const RecordIdentity & object, const ContextPtr & context) const;

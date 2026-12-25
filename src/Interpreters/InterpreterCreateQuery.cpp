@@ -90,6 +90,7 @@
 #include <Interpreters/parseColumnsListForTableFunction.h>
 #include <Interpreters/TemporaryReplaceTableName.h>
 #if CLICKHOUSE_CLOUD
+#include <Interpreters/SharedCatalogDDL.h>
 #include <Interpreters/SharedDatabaseCatalog.h>
 #endif
 
@@ -1739,7 +1740,11 @@ void InterpreterCreateQuery::validateMaterializedViewColumnsAndEngine(const ASTC
 
     if (create.refresh_strategy && !create.refresh_strategy->append)
     {
-        if (database && database->getEngineName() != "Atomic" && database->getEngineName() != "Replicated")
+        bool is_database_supported = !database || database->getEngineName() == "Atomic" || database->getEngineName() == "Replicated";
+#if CLICKHOUSE_CLOUD
+        is_database_supported |= DatabaseCatalog::instance().isPublishedDatabase(database);
+#endif
+        if (!is_database_supported)
             throw Exception(ErrorCodes::INCORRECT_QUERY,
                 "Refreshable materialized views (except with APPEND) only support Atomic and Replicated database engines, but database {} has engine {}", create.getDatabase(), database->getEngineName());
 
@@ -2328,6 +2333,29 @@ bool isReplicated(const ASTStorage & storage)
     return storage_name.starts_with("Replicated") || storage_name.starts_with("Shared");
 }
 
+/// A non-APPEND refreshable materialized view exclusively owns its target table. The replacement is
+/// built while the view being replaced still owns it, so reject only when a different view owns it.
+/// Gate this like the constructor-side guard, which only applies to non-APPEND refreshable views.
+void checkReplacementOwnsRefreshTarget(const ASTCreateQuery & create, const String & table_to_replace_name, const ContextPtr & context)
+{
+    if (!create.is_materialized_view || !create.refresh_strategy || create.refresh_strategy->append)
+        return;
+    auto target_table_id = create.getTargetTableID(ViewTarget::To);
+    if (!target_table_id.empty())
+    {
+        if (target_table_id.database_name.empty())
+            target_table_id.database_name = create.getDatabase();
+        if (auto task = context->getRefreshSet().tryGetTaskForInnerTable(target_table_id))
+        {
+            auto owner_view_id = task->getInfo().view_id;
+            if (owner_view_id != StorageID{create.getDatabase(), table_to_replace_name})
+                throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                    "Table {} is already a target of another refreshable materialized view: {}",
+                    target_table_id.getFullTableName(), owner_view_id.getFullTableName());
+        }
+    }
+}
+
 /// The drop privilege matching the kind of an existing table.
 AccessType getDropAccessType(const IStorage & table)
 {
@@ -2669,6 +2697,38 @@ BlockIO InterpreterCreateQuery::createTable(ASTCreateQuery & create)
                 "CREATE CLONE AS is not supported with Replicated databases. Consider using separate CREATE and INSERT queries.");
     }
 
+#if CLICKHOUSE_CLOUD
+    if (!getContext()->getSharedCatalogDDL() && DatabaseCatalog::instance().isPublishedDatabase(database))
+    {
+        /// The catalog executes the normalized query once more, and the source of CLONE AS is not in it.
+        if (create.is_clone_as)
+        {
+            create.as_database = getContext()->resolveDatabase(as_database_saved);
+            create.as_table = as_table_saved;
+        }
+        if (create.replace_table || create.replace_view)
+        {
+            chassert(!ddl_guard);
+            if (mode <= LoadingStrictnessLevel::CREATE)
+                database->checkTableNameLength(create.getTable());
+            checkTableCanBeAddedWithNoCyclicDependencies(create, query_ptr, getContext());
+            checkReplacementOwnsRefreshTarget(create, create.getTable(), getContext());
+            /// The table gets a temporary name first, so what is checked by the name is checked here, as for CREATE TABLE ... AS SELECT in
+            /// doCreateOrReplaceTable.
+            if (!internal)
+            {
+                throwIfTooManyEntities(create);
+                if (create.isCreateQueryWithImmediateInsertSelect())
+                    getContext()->checkAccess(AccessType::INSERT, StorageID{create.getDatabase(), create.getTable()},
+                        properties.columns.getInsertable().getNames());
+            }
+            assertOrSetUUID(create, database);
+            return SharedDatabaseCatalog::instance().createOrReplaceTable(
+                query_ptr, getContext(), QueryFlags{ .internal = internal, .distributed_backup_restore = is_restore_from_backup });
+        }
+    }
+#endif
+
     if (database && database->shouldReplicateQuery(getContext(), query_ptr))
     {
         chassert(!ddl_guard);
@@ -2717,9 +2777,15 @@ BlockIO InterpreterCreateQuery::createTable(ASTCreateQuery & create)
     /// previous create-then-populate order did. This narrow, intentional visibility change (the table becomes
     /// visible only once fully populated) is covered by
     /// `04547_create_as_select_destination_not_visible_during_populate`.
+#if CLICKHOUSE_CLOUD
+    /// Nobody can see a table of the Shared Catalog before it is filled anyway.
+    const bool is_visible_only_when_filled = getContext()->getSharedCatalogDDL() != nullptr;
+#else
+    const bool is_visible_only_when_filled = false;
+#endif
     if (create.isCreateQueryWithImmediateInsertSelect()
         && !create.is_materialized_view && !create.is_window_view
-        && database && database->getUUID() != UUIDHelpers::Nil)
+        && database && database->getUUID() != UUIDHelpers::Nil && !is_visible_only_when_filled)
     {
         chassert(!ddl_guard);
         return doCreateOrReplaceTable(create, properties, mode);
@@ -3407,26 +3473,7 @@ BlockIO InterpreterCreateQuery::doCreateOrReplaceTable(ASTCreateQuery & create,
     if (is_plain_create)
         checkTableCanBeAddedWithNoCyclicDependencies(create, query_ptr, create_context);
 
-    /// A non-APPEND refreshable materialized view exclusively owns its target table. The replacement is
-    /// built while the view being replaced still owns it, so reject only when a different view owns it.
-    /// Gate this like the constructor-side guard, which only applies to non-APPEND refreshable views.
-    if (create.is_materialized_view && create.refresh_strategy && !create.refresh_strategy->append)
-    {
-        auto target_table_id = create.getTargetTableID(ViewTarget::To);
-        if (!target_table_id.empty())
-        {
-            if (target_table_id.database_name.empty())
-                target_table_id.database_name = create.getDatabase();
-            if (auto task = getContext()->getRefreshSet().tryGetTaskForInnerTable(target_table_id))
-            {
-                auto owner_view_id = task->getInfo().view_id;
-                if (owner_view_id != StorageID{create.getDatabase(), table_to_replace_name})
-                    throw Exception(ErrorCodes::BAD_ARGUMENTS,
-                        "Table {} is already a target of another refreshable materialized view: {}",
-                        target_table_id.getFullTableName(), owner_view_id.getFullTableName());
-            }
-        }
-    }
+    checkReplacementOwnsRefreshTarget(create, table_to_replace_name, current_context);
 
     {
         const String name_hash = TemporaryReplaceTableName::calculateHash(create.getDatabase(), create.getTable());
@@ -3689,6 +3736,9 @@ constexpr std::array<std::string_view, 3> settings_sending_population_to_other_s
     "enable_parallel_replicas",
     "parallel_distributed_insert_select",
 };
+#if CLICKHOUSE_CLOUD
+constexpr std::array<std::string_view, 1> settings_sending_insert_to_other_servers{"parallel_distributed_insert_select"};
+#endif
 }
 
 BlockIO InterpreterCreateQuery::fillTableIfNeeded(const ASTCreateQuery & create, bool skip_target_insert_access_check)
@@ -3717,6 +3767,17 @@ BlockIO InterpreterCreateQuery::fillTableIfNeeded(const ASTCreateQuery & create,
             removeSettingsFromQuery(insert->select, settings_sending_population_to_other_servers);
             insert_context = local_context;
         }
+#if CLICKHOUSE_CLOUD
+        /// The other servers do not know the table yet, but they can read for it.
+        else if (const auto ddl = getContext()->getSharedCatalogDDL())
+        {
+            skip_target_insert_access_check |= ddl->is_replace_temp;
+            auto local_context = Context::createCopy(getContext());
+            local_context->setSetting("parallel_distributed_insert_select", Field{0});
+            removeSettingsFromQuery(insert->select, settings_sending_insert_to_other_servers);
+            insert_context = local_context;
+        }
+#endif
 
         InterpreterInsertQuery interpreter(
             insert,
@@ -3783,6 +3844,12 @@ bool InterpreterCreateQuery::shouldPopulateMaterializedViewAtomically(const ASTC
 
     if (!applies)
         return false;
+
+#if CLICKHOUSE_CLOUD
+    /// The view is not visible yet, so it cannot be subscribed to its source at a chosen moment. As in a Replicated database.
+    if (getContext()->getSharedCatalogDDL())
+        return false;
+#endif
 
     /// A CREATE executed as an entry of a `Replicated` database's DDL log (`POPULATE` is allowed there
     /// with `database_replicated_allow_heavy_create`) cannot honor the atomic path's "a failed CREATE

@@ -3,6 +3,7 @@
 #include <Storages/MaterializedView/RefreshSet.h>
 #include <Storages/MaterializedView/RefreshSchedule.h>
 #include <Storages/MaterializedView/RefreshSettings.h>
+#include <Storages/MaterializedView/SharedCatalogRefresh.h>
 #include <Common/ZooKeeper/IKeeper.h>
 #include <Common/StopToken.h>
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
@@ -137,7 +138,7 @@ public:
     };
 
     /// Never call it manually, public for shared_ptr construction only
-    RefreshTask(StorageMaterializedView * view_, ContextPtr context, const ASTRefreshStrategy & strategy, std::vector<StorageID> initial_dependencies_, bool attach, bool coordinated, bool empty, bool start_paused_, bool is_restore_from_backup);
+    RefreshTask(StorageMaterializedView * view_, ContextPtr context, const ASTRefreshStrategy & strategy, std::vector<StorageID> initial_dependencies_, bool attach, bool coordinated, bool empty, bool start_paused_, bool is_restore_from_backup, SharedCatalogRefreshPtr shared_catalog_);
 
     /// If !attach, creates coordination znodes if needed.
     static OwnedRefreshTask create(
@@ -148,7 +149,8 @@ public:
         bool coordinated,
         bool empty,
         bool start_paused,
-        bool is_restore_from_backup);
+        bool is_restore_from_backup,
+        SharedCatalogRefreshPtr shared_catalog);
 
     /// Called at most once.
     void startup();
@@ -347,6 +349,9 @@ private:
     /// Start with refreshing paused. Used for the temporary view of CREATE OR REPLACE, which is
     /// resumed after the rename so it cannot refresh the target before the replacement is committed.
     const bool start_paused;
+
+    /// Only for a coordinated view in a Shared database: its catalog creates and removes the coordination znodes.
+    const SharedCatalogRefreshPtr shared_catalog;
 
     RefreshSet::Handle set_handle;
 
