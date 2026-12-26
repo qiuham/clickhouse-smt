@@ -20,6 +20,7 @@
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/StorageInMemoryMetadata.h>
 #include <Storages/StorageMaterializedView.h>
+#include <Storages/MaterializedView/RefreshSettings.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <Common/Exception.h>
 #include <Common/typeid_cast.h>
@@ -150,7 +151,7 @@ void checkCatalogAlterIsSupported(const ASTAlterQuery & alter)
 {
     if (alter.on_local_group)
     {
-        (void)parseReplicaGroupSettingsAlter(alter);
+        checkReplicaGroupSettingsAlterSyntax(alter);
         return;
     }
     const bool is_database = alter.alter_object == ASTAlterQuery::AlterObjectType::DATABASE;
@@ -198,9 +199,18 @@ bool alignCatalogTable(
     auto alter_lock = table->tryLockForAlter(lock_timeout);
     if (!alter_lock)
         return false;
+    const auto local_group_settings = replay_context->getSharedCatalogDDL()->getReplicaGroupSettings(table->getStorageID().uuid);
+    if (auto * materialized_view = typeid_cast<StorageMaterializedView *>(table.get()); materialized_view && record.create_query == old_definition)
+    {
+        /// Only the overrides of this replica group changed: the view and its running refresh stay.
+        materialized_view->applyCatalogLocalGroupSettings(local_group_settings, /*apply=*/ true);
+        return true;
+    }
     if (hasOnlyMetadata(record))
     {
         takeMetadataOfNewObject(table, new_create, replay_context);
+        if (auto * materialized_view = typeid_cast<StorageMaterializedView *>(table.get()))
+            materialized_view->applyCatalogLocalGroupSettings(local_group_settings, /*apply=*/ true);
         return true;
     }
 
@@ -216,26 +226,39 @@ bool alignCatalogTable(
 }
 
 std::optional<CatalogRecord> alterReplicaGroupSettings(
-    const CatalogRecord & record, const String & group, const ReplicaGroupSettingsAlter & alter, const ContextPtr & context)
+    const CatalogRecord & record, const String & group, const ASTAlterQuery & alter, const ContextPtr & context)
 {
-    if (!isSharedMergeTreeEngine(record.engine))
+    const bool is_merge_tree = isSharedMergeTreeEngine(record.engine);
+    const bool is_refreshable_view = !is_merge_tree && isRefreshableMaterializedViewRecord(record);
+    if (!is_merge_tree && !is_refreshable_view)
         throw Exception(ErrorCodes::NOT_IMPLEMENTED,
-            "ALTER ... ON LOCAL GROUP is supported only for SharedMergeTree tables, but `{}` has engine {}", record.name, record.engine);
+            "ALTER ... ON LOCAL GROUP is supported only for SharedMergeTree tables and refreshable materialized views in Shared databases, "
+            "but `{}` has engine {}", record.name, record.engine);
 
+    const auto parsed = parseReplicaGroupSettingsAlter(
+        alter, is_merge_tree ? ReplicaGroupSettingsKind::MergeTree : ReplicaGroupSettingsKind::Refresh);
     const auto old_settings = getSettingsOfReplicaGroup(record.group_settings, group);
-    const auto new_settings = applyReplicaGroupSettingsAlter(old_settings, alter);
+    const auto new_settings = applyReplicaGroupSettingsAlter(old_settings, parsed);
     if (serializeSettingsOfReplicaGroup(old_settings) == serializeSettingsOfReplicaGroup(new_settings))
         return std::nullopt;
 
-    const auto definition = parseDefinition(record, record.create_query);
-    const auto definition_settings = getSettings(definition->as<const ASTCreateQuery &>());
-    /// As every ALTER of settings (MergeTreeData::checkAlterIsPossible).
-    const auto old_table_settings
-        = StorageSharedMergeTree::makeCatalogTableSettings(overrideByReplicaGroupSettings(definition_settings, old_settings), context);
-    const auto new_table_settings
-        = StorageSharedMergeTree::makeCatalogTableSettings(overrideByReplicaGroupSettings(definition_settings, new_settings), context);
-    context->checkMergeTreeSettingsConstraints(*old_table_settings, new_table_settings->changesFrom(*old_table_settings));
-    StorageSharedMergeTree::checkCatalogTableSettings(definition_settings, ReplicaGroupSettings{{group, new_settings}}, context);
+    if (is_merge_tree)
+    {
+        const auto definition = parseDefinition(record, record.create_query);
+        const auto definition_settings = getSettings(definition->as<const ASTCreateQuery &>());
+        /// As every ALTER of settings (MergeTreeData::checkAlterIsPossible).
+        const auto old_table_settings
+            = StorageSharedMergeTree::makeCatalogTableSettings(overrideByReplicaGroupSettings(definition_settings, old_settings), context);
+        const auto new_table_settings
+            = StorageSharedMergeTree::makeCatalogTableSettings(overrideByReplicaGroupSettings(definition_settings, new_settings), context);
+        context->checkMergeTreeSettingsConstraints(*old_table_settings, new_table_settings->changesFrom(*old_table_settings));
+        StorageSharedMergeTree::checkCatalogTableSettings(definition_settings, ReplicaGroupSettings{{group, new_settings}}, context);
+    }
+    else
+    {
+        /// Throws for an unknown setting or a value of a wrong type.
+        RefreshSettings{}.applyChanges(new_settings);
+    }
 
     CatalogRecord result = record;
     if (new_settings.empty())

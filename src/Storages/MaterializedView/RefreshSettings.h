@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Core/BaseSettingsFwdMacros.h>
+#include <Core/Field.h>
 #include <Core/SettingsFields.h>
 
 namespace DB
@@ -28,6 +29,8 @@ struct RefreshSettings
     REFRESH_SETTINGS_SUPPORTED_TYPES(RefreshSettings, DECLARE_SETTING_SUBSCRIPT_OPERATOR)
 
     void applyChanges(const SettingsChanges & changes);
+    [[nodiscard]] bool has(std::string_view name) const;
+    [[nodiscard]] Field get(std::string_view name) const;
 
 private:
     std::unique_ptr<RefreshSettingsImpl> impl;

@@ -134,6 +134,9 @@ CatalogObject parseCatalogObject(const UUID & uuid, std::string_view data, const
 /// Whether a query can use the object: it and its database are Created. `database` is ignored for a database.
 bool isCatalogObjectVisible(const CatalogRecord & record, const CatalogRecord * database);
 
+/// Whether the record is a refreshable materialized view (its definition has REFRESH). Parses the definition; false on a malformed one.
+bool isRefreshableMaterializedViewRecord(const CatalogRecord & record);
+
 /// `catalog_owner` of the table with this instance.
 SharedMergeTreeCatalogOwner makeCatalogOwner(const UUID & catalog_uuid, const UUID & table_uuid, const SharedMergeTreeInstance & instance);
 

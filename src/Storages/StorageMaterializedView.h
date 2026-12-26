@@ -95,7 +95,10 @@ public:
     void onPublishedByCatalog();
     /// After ALTER, on every server: `metadata` is made from the new definition.
     void applyCatalogMetadata(const StorageInMemoryMetadata & metadata);
+    /// Runtime-only refresh settings overrides of this replica group (ON LOCAL GROUP).
+    void applyCatalogLocalGroupSettings(SettingsChanges overrides, bool apply);
 #endif
+    SettingsChanges getLocalGroupSettings() const override;
 
     void startup() override;
     void flushAndPrepareForShutdown() override;
@@ -160,6 +163,8 @@ private:
 
     OwnedRefreshTask refresher;
     bool refresh_coordinated = false;
+    mutable std::mutex local_group_settings_mutex;
+    SettingsChanges local_group_settings_overrides;
 
     bool has_inner_table = false;
 

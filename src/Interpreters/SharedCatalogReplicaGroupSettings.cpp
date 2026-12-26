@@ -9,6 +9,7 @@
 #include <Parsers/ParserSetQuery.h>
 #include <Parsers/parseQuery.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Storages/MaterializedView/RefreshSettings.h>
 #include <Common/Exception.h>
 #include <Common/StringUtils.h>
 #include <Common/quoteString.h>
@@ -76,6 +77,34 @@ void checkIsNew(bool is_new, const String & name)
 
 }
 
+namespace
+{
+
+/// The raw shape that both kinds share: one MODIFY SETTING or RESET SETTING command, literal values only.
+const ASTAlterCommand & getLocalGroupAlterCommand(const ASTAlterQuery & alter)
+{
+    const auto & commands = alter.command_list->children;
+    const auto * command = commands.size() == 1 ? commands.front()->as<const ASTAlterCommand>() : nullptr;
+    if (!command || (command->type != ASTAlterCommand::MODIFY_SETTING && command->type != ASTAlterCommand::RESET_SETTING))
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "ALTER ... ON LOCAL GROUP must have exactly one command: MODIFY SETTING or RESET SETTING");
+    if (command->type == ASTAlterCommand::MODIFY_SETTING)
+    {
+        const auto & query = command->settings_changes->as<const ASTSetQuery &>();
+        if (query.changes.empty() || !query.default_settings.empty() || !query.query_parameters.empty())
+            throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                "MODIFY SETTING ... ON LOCAL GROUP takes only values of settings. Use RESET SETTING ... ON LOCAL GROUP to remove them");
+    }
+    return *command;
+}
+
+}
+
+void checkReplicaGroupSettingsAlterSyntax(const ASTAlterQuery & alter)
+{
+    (void)getLocalGroupAlterCommand(alter);
+}
+
 void checkReplicaGroupName(const String & group)
 {
     if (group.empty())
@@ -86,38 +115,52 @@ void checkReplicaGroupName(const String & group)
             "The replica group '{}' cannot have settings: its name must have neither control characters nor any of '/', ':', '='", group);
 }
 
-ReplicaGroupSettingsAlter parseReplicaGroupSettingsAlter(const ASTAlterQuery & alter)
+ReplicaGroupSettingsAlter parseReplicaGroupSettingsAlter(const ASTAlterQuery & alter, ReplicaGroupSettingsKind kind)
 {
-    const auto & commands = alter.command_list->children;
-    const auto * command = commands.size() == 1 ? commands.front()->as<const ASTAlterCommand>() : nullptr;
-    if (!command || (command->type != ASTAlterCommand::MODIFY_SETTING && command->type != ASTAlterCommand::RESET_SETTING))
-        throw Exception(ErrorCodes::BAD_ARGUMENTS,
-            "ALTER ... ON LOCAL GROUP must have exactly one command: MODIFY SETTING or RESET SETTING");
-
+    const auto & command = getLocalGroupAlterCommand(alter);
     ReplicaGroupSettingsAlter result;
-    if (command->type == ASTAlterCommand::RESET_SETTING)
+    if (command.type == ASTAlterCommand::RESET_SETTING)
     {
-        for (const auto & setting : command->settings_resets->children)
+        for (const auto & setting : command.settings_resets->children)
         {
             const String & name = setting->as<const ASTIdentifier &>().name();
-            checkIsNew(result.resets.insert(resolveAllowedSetting(name)).second, name);
+            if (kind == ReplicaGroupSettingsKind::Refresh)
+            {
+                const RefreshSettings refresh_settings;
+                if (!refresh_settings.has(name))
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS, "Cannot reset setting '{}' because it is not a refresh setting", name);
+                if (name == "all_replicas")
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS, "Setting '{}' cannot be changed `ON LOCAL GROUP`", name);
+                checkIsNew(result.resets.insert(name).second, name);
+            }
+            else
+                checkIsNew(result.resets.insert(resolveAllowedSetting(name)).second, name);
         }
         return result;
     }
 
-    const auto & query = command->settings_changes->as<const ASTSetQuery &>();
-    if (query.changes.empty() || !query.default_settings.empty() || !query.query_parameters.empty())
-        throw Exception(ErrorCodes::BAD_ARGUMENTS,
-            "MODIFY SETTING ... ON LOCAL GROUP takes only values of settings. Use RESET SETTING ... ON LOCAL GROUP to remove them");
-
+    const auto & query = command.settings_changes->as<const ASTSetQuery &>();
     std::map<String, Field> values;
     for (const auto & change : query.changes)
     {
-        const String name = resolveAllowedSetting(change.name);
-        /// Checks the value and gives it the type of the setting.
-        MergeTreeSettings settings;
-        settings.applyChangesLeavingDiskUnresolved(SettingsChanges{change});
-        checkIsNew(values.emplace(name, settings.get(name)).second, change.name);
+        if (kind == ReplicaGroupSettingsKind::Refresh)
+        {
+            if (change.name == "all_replicas")
+                throw Exception(ErrorCodes::BAD_ARGUMENTS, "Setting '{}' cannot be changed `ON LOCAL GROUP`", change.name);
+            if (!RefreshSettings{}.has(change.name))
+                throw Exception(ErrorCodes::BAD_ARGUMENTS, "Cannot change setting '{}' ON LOCAL GROUP: it is not a refresh setting", change.name);
+            RefreshSettings settings;
+            settings.applyChanges(SettingsChanges{change});
+            checkIsNew(values.emplace(change.name, settings.get(change.name)).second, change.name);
+        }
+        else
+        {
+            const String name = resolveAllowedSetting(change.name);
+            /// Checks the value and gives it the type of the setting.
+            MergeTreeSettings settings;
+            settings.applyChangesLeavingDiskUnresolved(SettingsChanges{change});
+            checkIsNew(values.emplace(name, settings.get(name)).second, change.name);
+        }
     }
     for (const auto & [name, value] : values)
         result.changes.emplace_back(name, value);
@@ -245,6 +288,34 @@ std::optional<String> findReplicaGroupSettingsProblem(const ReplicaGroupSettings
             try
             {
                 MergeTreeSettings::checkCanSet(change.name, change.value);
+            }
+            catch (...) // Ok: the message has the data.
+            {
+                return "`group_settings` has a wrong value of a setting";
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<String> findRefreshReplicaGroupSettingsProblem(const ReplicaGroupSettings & groups)
+{
+    for (const auto & [group, group_settings] : groups)
+    {
+        if (!isReplicaGroupNameValid(group))
+            return "`group_settings` has a wrong name of a replica group";
+        if (group_settings.empty())
+            return "`group_settings` has a replica group without settings";
+        if (std::ranges::adjacent_find(group_settings, std::ranges::greater_equal{}, &SettingChange::name) != group_settings.end())
+            return "the settings of a replica group in `group_settings` are repeated or not sorted";
+        for (const auto & change : group_settings)
+        {
+            if (change.shorthand || change.name == "all_replicas" || !RefreshSettings{}.has(change.name))
+                return "`group_settings` has a setting that a replica group cannot have";
+            try
+            {
+                RefreshSettings settings;
+                settings.applyChanges(SettingsChanges{change});
             }
             catch (...) // Ok: the message has the data.
             {

@@ -26,6 +26,7 @@
 #include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/formatWithPossiblyHidingSecrets.h>
 #include <Parsers/ASTCreateQuery.h>
+#include <Parsers/ASTSetQuery.h>
 #include <Parsers/ASTSelectWithUnionQuery.h>
 #include <Processors/ISource.h>
 #include <Processors/QueryPlan/QueryPlan.h>
@@ -33,7 +34,6 @@
 #include <QueryPipeline/Pipe.h>
 #include <QueryPipeline/QueryPipelineBuilder.h>
 #include <Storages/MergeTree/MergeTreeData.h>
-#include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/SelectQueryInfo.h>
 #include <Storages/StorageAlias.h>
 #include <Storages/StorageMaterializedView.h>
@@ -406,9 +406,9 @@ StorageSystemTables::StorageSystemTables(const StorageID & table_id_)
             "(the `TO` target, or the implicit `.inner.*` table). Empty for other engines."
         },
         {"definer", std::make_shared<DataTypeString>(), "SQL security definer's name used for the table."},
-        {"local_group_settings", std::make_shared<DataTypeMap>(std::make_shared<DataTypeString>(), std::make_shared<DataTypeString>()),
-            "The settings that the replica group of this server overrides for the table (ALTER TABLE ... MODIFY SETTING ... ON LOCAL GROUP)."
-        },
+#if CLICKHOUSE_CLOUD
+        {"local_group_settings", std::make_shared<DataTypeString>(), "The settings changed for the replica group of this server with `MODIFY SETTING ... ON LOCAL GROUP`, for example `parts_to_throw_insert = 1000`."},
+#endif
     };
 
     description.setAliases({
@@ -1145,14 +1145,23 @@ protected:
                         res_columns[res_index++]->insertDefault();
                 }
 
+#if CLICKHOUSE_CLOUD
                 if (columns_mask[src_index++])
                 {
-                    Map local_group_settings;
+                    SettingsChanges overrides;
                     if (table)
-                        for (const auto & change : table->getLocalGroupSettings())
-                            local_group_settings.push_back(Tuple{change.name, MergeTreeSettings::valueToStringUtil(change.name, change.value)});
-                    res_columns[res_index++]->insert(local_group_settings);
+                        overrides = table->getLocalGroupSettings();
+                    if (overrides.empty())
+                        res_columns[res_index++]->insertDefault();
+                    else
+                    {
+                        auto set_query = make_intrusive<ASTSetQuery>();
+                        set_query->is_standalone = false;
+                        set_query->changes = std::move(overrides);
+                        res_columns[res_index++]->insert(format({context, *set_query}));
+                    }
                 }
+#endif
             }
         }
         UInt64 num_rows = res_columns.at(0)->size();

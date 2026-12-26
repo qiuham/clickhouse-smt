@@ -29,6 +29,7 @@
 #include "config.h"
 #if CLICKHOUSE_CLOUD
 #include <Interpreters/SharedCatalogDDL.h>
+#include <Interpreters/SharedDatabaseCatalog.h>
 #endif
 #include <Interpreters/getHeaderForProcessingStage.h>
 #include <Interpreters/getTableExpressions.h>
@@ -316,12 +317,19 @@ StorageMaterializedView::StorageMaterializedView(
         }
 
         SharedCatalogRefreshPtr shared_catalog_refresh;
+        SettingsChanges refresh_settings_overrides;
 #if CLICKHOUSE_CLOUD
+        if (shared_catalog_ddl)
+            refresh_settings_overrides = shared_catalog_ddl->getReplicaGroupSettings(table_id_.uuid);
         if (shared_catalog_ddl && refresh_coordinated && !is_for_metadata_only)
             shared_catalog_refresh = shared_catalog_ddl->makeRefresh(table_id_, getContext());
 #endif
+        {
+            std::lock_guard lock(local_group_settings_mutex);
+            local_group_settings_overrides = refresh_settings_overrides;
+        }
         if (!is_for_metadata_only)
-            refresher = RefreshTask::create(this, getContext(), *query.refresh_strategy, mode >= LoadingStrictnessLevel::ATTACH, refresh_coordinated, query.is_create_empty, is_create_or_replace_temp, is_restore_from_backup, shared_catalog_refresh);
+            refresher = RefreshTask::create(this, getContext(), *query.refresh_strategy, std::move(refresh_settings_overrides), mode >= LoadingStrictnessLevel::ATTACH, refresh_coordinated, query.is_create_empty, is_create_or_replace_temp, is_restore_from_backup, shared_catalog_refresh);
     }
 
     if (!fixed_uuid)
@@ -731,6 +739,17 @@ StorageMaterializedView::prepareRefresh(bool append, ContextMutablePtr refresh_c
         String db_name = db->getDatabaseName();
         auto new_table_name = ".tmp" + generateInnerTableName(getStorageID());
 
+#if CLICKHOUSE_CLOUD
+        /// The overrides of the target table for all groups, applied to the temporary table before the INSERT.
+        ReplicaGroupSettings target_group_settings;
+        if (db->getEngineName() == "Shared")
+        {
+            StoragePtr inner_table = DatabaseCatalog::instance().getTable(inner_table_id, refresh_context);
+            target_group_settings = SharedDatabaseCatalog::instance().getReplicaGroupSettingsForAllGroups(
+                inner_table->getStorageID().uuid, refresh_context);
+        }
+#endif
+
         /// Pre-check the permissions. Would be awkward if we create a temporary table and can't drop it.
         refresh_context->checkAccess(AccessType::DROP_TABLE | AccessType::CREATE_TABLE | AccessType::SELECT | AccessType::INSERT, db_name);
 
@@ -763,6 +782,12 @@ StorageMaterializedView::prepareRefresh(bool append, ContextMutablePtr refresh_c
 
         target_table = StorageID(db_name, new_table_name, create_query->uuid);
         out_temp_table_id = target_table;
+#if CLICKHOUSE_CLOUD
+        /// Runtime-only overrides of all groups, so the temporary table has the same effective settings as the target it replaces.
+        if (!target_group_settings.empty())
+            SharedDatabaseCatalog::instance().setReplicaGroupSettingsForAllGroups(
+                DatabaseCatalog::instance().getTable(target_table, refresh_context), target_group_settings, refresh_context);
+#endif
     }
 
     // Create a thread group for the query.
@@ -1022,7 +1047,23 @@ void StorageMaterializedView::applyCatalogMetadata(const StorageInMemoryMetadata
         && (!old_metadata->refresh || old_metadata->refresh->formatWithSecretsOneLine() != metadata.refresh->formatWithSecretsOneLine()))
         refresher->alterRefreshParams(metadata.refresh->as<const ASTRefreshStrategy &>());
 }
+
+void StorageMaterializedView::applyCatalogLocalGroupSettings(SettingsChanges overrides, bool apply)
+{
+    {
+        std::lock_guard lock(local_group_settings_mutex);
+        local_group_settings_overrides = overrides;
+    }
+    if (refresher)
+        refresher->setSettingsOverrides(std::move(overrides), apply);
+}
 #endif
+
+SettingsChanges StorageMaterializedView::getLocalGroupSettings() const
+{
+    std::lock_guard lock(local_group_settings_mutex);
+    return local_group_settings_overrides;
+}
 
 void StorageMaterializedView::startup()
 {

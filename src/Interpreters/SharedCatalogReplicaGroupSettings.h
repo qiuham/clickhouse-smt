@@ -34,8 +34,19 @@ struct ReplicaGroupSettingsAlter
     std::set<String> resets;
 };
 
-/// Throws BAD_ARGUMENTS if the query is not one MODIFY SETTING or one RESET SETTING of the settings that a group can have.
-ReplicaGroupSettingsAlter parseReplicaGroupSettingsAlter(const ASTAlterQuery & alter);
+enum class ReplicaGroupSettingsKind : UInt8
+{
+    MergeTree,   /// SharedMergeTree tables: MergeTreeSettings
+    Refresh,     /// Refreshable materialized views: RefreshSettings
+};
+
+/// Checks only the syntax and shape of ALTER ... ON LOCAL GROUP, before the object (and its kind) is known.
+/// Throws BAD_ARGUMENTS if it is not exactly one MODIFY SETTING or one RESET SETTING.
+void checkReplicaGroupSettingsAlterSyntax(const ASTAlterQuery & alter);
+
+/// Throws BAD_ARGUMENTS if the query is not one MODIFY SETTING or one RESET SETTING of the settings that a group of this kind can have.
+ReplicaGroupSettingsAlter parseReplicaGroupSettingsAlter(
+    const ASTAlterQuery & alter, ReplicaGroupSettingsKind kind = ReplicaGroupSettingsKind::MergeTree);
 SettingsChanges applyReplicaGroupSettingsAlter(const SettingsChanges & group_settings, const ReplicaGroupSettingsAlter & alter);
 
 /// Empty if the group has none.
@@ -56,5 +67,6 @@ String serializeReplicaGroupSettings(const ReplicaGroupSettings & groups);
 std::optional<ReplicaGroupSettings> tryParseReplicaGroupSettings(std::string_view text);
 /// Why a record cannot have these settings; nothing if it can. Does not show the data.
 std::optional<String> findReplicaGroupSettingsProblem(const ReplicaGroupSettings & groups);
+std::optional<String> findRefreshReplicaGroupSettingsProblem(const ReplicaGroupSettings & groups);
 
 }

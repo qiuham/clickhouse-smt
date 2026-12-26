@@ -268,20 +268,66 @@ TEST(SharedCatalogS8, SettingsOfTheGroupReplaceTheOnesOfTheDefinition)
     EXPECT_EQ(getErrorCode([&] { checkSettingsInReplicaGroups(table_settings, groups, 32, false); }), ErrorCodes::BAD_ARGUMENTS);
 }
 
+TEST(SharedCatalogS8, RefreshableMaterializedViewGroupSettings)
+{
+    CatalogRecord record;
+    record.stage = CatalogObjectStage::Created;
+    record.name = "mv";
+    record.parent_uuid = database_uuid;
+    record.engine = "MaterializedView";
+    record.create_query = "ATTACH MATERIALIZED VIEW _ REFRESH EVERY 1 HOUR TO a.t2 (`x` UInt8) AS SELECT x FROM a.t";
+    record.operation_id = makeUUID(101);
+    EXPECT_TRUE(isRefreshableMaterializedViewRecord(record));
+    EXPECT_FALSE(record.findProblem());
+
+    auto refresh_alter = [](const String & commands)
+    {
+        return parseReplicaGroupSettingsAlter(
+            parse("ALTER TABLE t " + commands + " ON LOCAL GROUP")->as<const ASTAlterQuery &>(), ReplicaGroupSettingsKind::Refresh);
+    };
+    auto allowed = refresh_alter("MODIFY SETTING allow_refresh = 0");
+    ASSERT_EQ(allowed.changes.size(), 1u);
+    EXPECT_EQ(allowed.changes.front().name, "allow_refresh");
+    EXPECT_FALSE(allowed.changes.front().value.safeGet<bool>());
+    EXPECT_TRUE(refresh_alter("RESET SETTING allow_refresh").resets.contains("allow_refresh"));
+    EXPECT_TRUE(refresh_alter("MODIFY SETTING refresh_retries = 3").changes.front().value.safeGet<Int64>() == 3);
+
+    EXPECT_EQ(getErrorCode([&] { refresh_alter("MODIFY SETTING all_replicas = 1"); }), ErrorCodes::BAD_ARGUMENTS);
+    EXPECT_EQ(getErrorCode([&] { refresh_alter("RESET SETTING all_replicas"); }), ErrorCodes::BAD_ARGUMENTS);
+    EXPECT_EQ(getErrorCode([&] { refresh_alter("MODIFY SETTING max_parts_in_total = 10"); }), ErrorCodes::BAD_ARGUMENTS);
+    EXPECT_EQ(getErrorCode([&] { refresh_alter("RESET SETTING max_parts_in_total"); }), ErrorCodes::BAD_ARGUMENTS);
+
+    record.group_settings["g1"] = allowed.changes;
+    EXPECT_FALSE(record.findProblem());
+    EXPECT_FALSE(findRefreshReplicaGroupSettingsProblem(record.group_settings));
+
+    CatalogRecord with_all_replicas = record;
+    with_all_replicas.group_settings["g1"] = SettingsChanges{{"all_replicas", true}};
+    EXPECT_TRUE(with_all_replicas.findProblem());
+    EXPECT_TRUE(findRefreshReplicaGroupSettingsProblem(with_all_replicas.group_settings));
+    EXPECT_TRUE(record.findProblem() == std::nullopt);
+
+    CatalogRecord plain_mv = record;
+    plain_mv.create_query = "ATTACH MATERIALIZED VIEW _ TO a.t2 (`x` UInt8) AS SELECT x FROM a.t";
+    EXPECT_FALSE(isRefreshableMaterializedViewRecord(plain_mv));
+    EXPECT_TRUE(plain_mv.findProblem());
+}
+
 TEST(SharedCatalogS8, AlterThatChangesNothing)
 {
     tryRegisterFunctions();
     const auto context = Context::createCopy(getContext().context);
     auto record = makeTable();
-    EXPECT_FALSE(alterReplicaGroupSettings(record, "g1", parseAlter("RESET SETTING table_readonly"), context));
+    auto alter_ast = [](const String & commands) { return parse("ALTER TABLE t " + commands + " ON LOCAL GROUP")->as<const ASTAlterQuery &>(); };
+    EXPECT_FALSE(alterReplicaGroupSettings(record, "g1", alter_ast("RESET SETTING table_readonly"), context));
     record.group_settings["g1"] = makeSettings({"MODIFY SETTING table_readonly = 1"});
-    EXPECT_FALSE(alterReplicaGroupSettings(record, "g1", parseAlter("MODIFY SETTING table_readonly = true"), context));
-    EXPECT_FALSE(alterReplicaGroupSettings(record, "g1", parseAlter("RESET SETTING max_parts_in_total"), context));
-    EXPECT_FALSE(alterReplicaGroupSettings(record, "g2", parseAlter("RESET SETTING table_readonly"), context));
+    EXPECT_FALSE(alterReplicaGroupSettings(record, "g1", alter_ast("MODIFY SETTING table_readonly = true"), context));
+    EXPECT_FALSE(alterReplicaGroupSettings(record, "g1", alter_ast("RESET SETTING max_parts_in_total"), context));
+    EXPECT_FALSE(alterReplicaGroupSettings(record, "g2", alter_ast("RESET SETTING table_readonly"), context));
 
     EXPECT_EQ(getErrorCode([&]
     {
-        alterReplicaGroupSettings(makeTable("", "Memory"), "g1", parseAlter("RESET SETTING table_readonly"), context);
+        alterReplicaGroupSettings(makeTable("", "Memory"), "g1", alter_ast("RESET SETTING table_readonly"), context);
     }), ErrorCodes::NOT_IMPLEMENTED);
 }
 

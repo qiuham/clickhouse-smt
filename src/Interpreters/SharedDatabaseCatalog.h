@@ -166,6 +166,11 @@ public:
         std::shared_ptr<IRestoreCoordination> restore_coordination,
         UInt64 timeout_ms);
 
+    /// All replica groups' runtime settings overrides of the table (used by a refreshable materialized view's temporary target).
+    ReplicaGroupSettings getReplicaGroupSettingsForAllGroups(const UUID & table_uuid, const ContextPtr & context) const;
+    /// Replaces the runtime settings overrides of all replica groups of the table (used by a refreshable materialized view's temporary target).
+    void setReplicaGroupSettingsForAllGroups(const StoragePtr & table, const ReplicaGroupSettings & groups, const ContextPtr & context) const;
+
 private:
     explicit SharedDatabaseCatalog(const ContextMutablePtr & global_context_);
 

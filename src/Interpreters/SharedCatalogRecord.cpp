@@ -5,6 +5,7 @@
 #include <IO/WriteHelpers.h>
 #include <Interpreters/SharedCatalogEngines.h>
 #include <Parsers/IAST.h>
+#include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ParserCreateQuery.h>
 #include <Parsers/ParserQuery.h>
 #include <Parsers/parseQuery.h>
@@ -309,9 +310,34 @@ std::optional<String> CatalogRecord::findProblem() const
         return "`cleanup` has begun, but the object is not being removed";
     if (isDropped() != (drop_reason != CatalogDropReason::None) || isDropped() != (drop_time != 0))
         return "`drop_reason`, `drop_time` and `stage` contradict each other";
-    if (!group_settings.empty() && (isDatabase() || !isSharedMergeTreeEngine(engine)))
-        return "something else than a SharedMergeTree table has `group_settings`";
-    return findReplicaGroupSettingsProblem(group_settings);
+    if (!group_settings.empty())
+    {
+        if (isDatabase())
+            return "a database has `group_settings`";
+        if (isSharedMergeTreeEngine(engine))
+            return findReplicaGroupSettingsProblem(group_settings);
+        if (isRefreshableMaterializedViewRecord(*this))
+            return findRefreshReplicaGroupSettingsProblem(group_settings);
+        return "something else than a SharedMergeTree table or a refreshable materialized view has `group_settings`";
+    }
+    return std::nullopt;
+}
+
+bool isRefreshableMaterializedViewRecord(const CatalogRecord & record)
+{
+    if (record.engine != "MaterializedView")
+        return false;
+    try
+    {
+        ParserCreateQuery parser;
+        auto ast = parseQuery(parser, record.create_query, /*max_query_size=*/ 0,
+            DBMS_DEFAULT_MAX_PARSER_DEPTH, DBMS_DEFAULT_MAX_PARSER_BACKTRACKS);
+        return ast->as<const ASTCreateQuery &>().refresh_strategy != nullptr;
+    }
+    catch (...)
+    {
+        return false;
+    }
 }
 
 bool CatalogRecord::hasNameNode() const

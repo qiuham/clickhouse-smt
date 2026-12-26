@@ -67,6 +67,7 @@ namespace ServerSetting
 namespace RefreshSetting
 {
     extern const RefreshSettingsBool all_replicas;
+    extern const RefreshSettingsBool allow_refresh;
     extern const RefreshSettingsInt64 refresh_retries;
     extern const RefreshSettingsUInt64 refresh_retry_initial_backoff_ms;
     extern const RefreshSettingsUInt64 refresh_retry_max_backoff_ms;
@@ -155,9 +156,10 @@ std::vector<StorageID> parseRefreshDependencies(const ASTRefreshStrategy & strat
 }
 
 RefreshTask::RefreshTask(
-    StorageMaterializedView * view_, ContextPtr context, const DB::ASTRefreshStrategy & strategy, std::vector<StorageID> initial_dependencies_, bool attach, bool coordinated, bool empty, bool start_paused_, bool is_restore_from_backup, SharedCatalogRefreshPtr shared_catalog_)
+    StorageMaterializedView * view_, ContextPtr context, const DB::ASTRefreshStrategy & strategy, SettingsChanges settings_overrides_, std::vector<StorageID> initial_dependencies_, bool attach, bool coordinated, bool empty, bool start_paused_, bool is_restore_from_backup, SharedCatalogRefreshPtr shared_catalog_)
     : view(view_)
     , refresh_schedule(strategy)
+    , settings_overrides(std::move(settings_overrides_))
     , initial_dependencies(std::move(initial_dependencies_))
     , refresh_append(strategy.append)
     , start_paused(start_paused_)
@@ -167,7 +169,9 @@ RefreshTask::RefreshTask(
 
     auto component_guard = Coordination::setCurrentComponent("RefreshTask::RefreshTask");
     if (strategy.settings != nullptr)
-        refresh_settings.applyChanges(strategy.settings->changes);
+        definition_settings = strategy.settings->changes;
+    refresh_settings.applyChanges(definition_settings);
+    refresh_settings.applyChanges(settings_overrides);
 
     coordination.root_znode.randomize();
     if (empty)
@@ -295,6 +299,7 @@ OwnedRefreshTask RefreshTask::create(
     StorageMaterializedView * view,
     ContextMutablePtr context,
     const DB::ASTRefreshStrategy & strategy,
+    SettingsChanges settings_overrides,
     bool attach,
     bool coordinated,
     bool empty,
@@ -304,7 +309,7 @@ OwnedRefreshTask RefreshTask::create(
 {
     std::vector<StorageID> deps = parseRefreshDependencies(strategy, view->getStorageID().database_name);
 
-    auto task = std::make_shared<RefreshTask>(view, context, strategy, std::move(deps), attach, coordinated, empty, start_paused, is_restore_from_backup, std::move(shared_catalog));
+    auto task = std::make_shared<RefreshTask>(view, context, strategy, std::move(settings_overrides), std::move(deps), attach, coordinated, empty, start_paused, is_restore_from_backup, std::move(shared_catalog));
 
     task->scheduling_task = context->getSchedulePool()->createTask(view->getStorageID(), "RefreshSched",
         [self = task.get()] { self->doScheduling(/*is_shutdown=*/ false); });
@@ -515,9 +520,10 @@ void RefreshTask::alterRefreshParams(const DB::ASTRefreshStrategy & new_strategy
 
         scheduleRefresh(guard);
 
+        definition_settings = new_strategy.settings != nullptr ? new_strategy.settings->changes : SettingsChanges{};
         refresh_settings = {};
-        if (new_strategy.settings != nullptr)
-            refresh_settings.applyChanges(new_strategy.settings->changes);
+        refresh_settings.applyChanges(definition_settings);
+        refresh_settings.applyChanges(settings_overrides);
 
         if (view)
             view_storage_id = view->getStorageID();
@@ -529,6 +535,19 @@ void RefreshTask::alterRefreshParams(const DB::ASTRefreshStrategy & new_strategy
         const auto & refresh_set = Context::getGlobalContextInstance()->getRefreshSet();
         refresh_set.notifyDependents(view_storage_id);
     }
+}
+
+void RefreshTask::setSettingsOverrides(SettingsChanges overrides, bool apply)
+{
+    std::lock_guard guard(mutex);
+    settings_overrides = std::move(overrides);
+    if (!apply)
+        return;
+
+    refresh_settings = {};
+    refresh_settings.applyChanges(definition_settings);
+    refresh_settings.applyChanges(settings_overrides);
+    scheduleRefresh(guard);
 }
 
 RefreshTask::Info RefreshTask::getInfo() const
@@ -667,7 +686,8 @@ void RefreshTask::wait(const ContextPtr & context)
     /// (or for the view to be stopped / shut down).
     wait_cv.wait(lock, [&]
         {
-            return !scheduling.out_of_schedule_refresh_requested || !view || state == RefreshState::Disabled;
+            return !scheduling.out_of_schedule_refresh_requested || !view
+                || state == RefreshState::Disabled || state == RefreshState::RefreshNotAllowed;
         });
     /// Wait for currently running refresh to complete.
     auto seen_success_end_time = coordination.root_znode.last_success_end_time;
@@ -1153,6 +1173,13 @@ void RefreshTask::doScheduling(bool is_shutdown)
         if (scheduling.stop_requested || coordination.paused_znode_exists || view->getContext()->getRefreshSet().refreshesStopped() || coordination.read_only)
         {
             setState(RefreshState::Disabled, lock);
+            return;
+        }
+
+        if (!refresh_settings[RefreshSetting::allow_refresh])
+        {
+            /// Bookkeeping above still observes a refresh running on another replica.
+            setState(RefreshState::RefreshNotAllowed, lock);
             return;
         }
 

@@ -1241,7 +1241,7 @@ CREATE TABLE system.tables
     `target_database` String,
     `target_table` String,
     `definer` String,
-    `local_group_settings` Map(String, String),
+    `local_group_settings` String,
     `table` String ALIAS name
 )
 ENGINE = SystemTables

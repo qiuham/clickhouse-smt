@@ -45,9 +45,9 @@ bool alignCatalogTable(
     const ContextMutablePtr & replay_context, const Poco::Timespan & lock_timeout);
 
 /// The record of a table after ALTER ... ON LOCAL GROUP by a user of `context`, nullopt if it stays as it is. Throws if the table is not a
-/// SharedMergeTree one, or if the group could not work with the settings.
+/// SharedMergeTree table or a refreshable materialized view, or if the group could not work with the settings.
 std::optional<CatalogRecord> alterReplicaGroupSettings(
-    const CatalogRecord & record, const String & group, const ReplicaGroupSettingsAlter & alter, const ContextPtr & context);
+    const CatalogRecord & record, const String & group, const ASTAlterQuery & alter, const ContextPtr & context);
 
 /// The comment in the definition of a table or a database.
 String getCatalogComment(const CatalogRecord & record);

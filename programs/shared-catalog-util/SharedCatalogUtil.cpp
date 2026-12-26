@@ -16,6 +16,7 @@
 #include <Interpreters/SharedCatalogGroups.h>
 #include <Interpreters/SharedCatalogInspection.h>
 #include <Interpreters/SharedCatalogRemoval.h>
+#include <Interpreters/SharedCatalogReplica.h>
 #include <Interpreters/SharedCatalogSettings.h>
 #include <Interpreters/SharedCatalogStateFetcher.h>
 #include <Interpreters/SharedCatalogStore.h>
@@ -37,10 +38,12 @@
 #include <boost/program_options.hpp>
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <ctime>
 #include <filesystem>
 #include <iostream>
 #include <map>
+#include <set>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -192,6 +195,8 @@ private:
             return drop();
         if (command == "remove-replica")
             return removeReplica();
+        if (command == "cleanup-empty-groups")
+            return cleanupEmptyGroupsCommand();
         if (command == "find-unfinished-drops")
             return findUnfinishedDrops();
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unknown command '{}', see --help", command);
@@ -479,12 +484,165 @@ private:
         return target;
     }
 
+    std::set<String> readLiveReplicaGroups(const zkutil::ZooKeeperPtr & zookeeper) const
+    {
+        Strings names;
+        const auto code = zookeeper->tryGetChildren(paths->replicas(), names);
+        if (code == Coordination::Error::ZNONODE)
+            return {};
+        if (code != Coordination::Error::ZOK)
+            throw zkutil::KeeperException::fromPath(code, paths->replicas());
+        std::set<String> groups;
+        for (const String & name : names)
+        {
+            const String info_path = paths->replica(name) + "/info";
+            String data;
+            if (!zookeeper->tryGet(info_path, data))
+                throw Exception(ErrorCodes::ABORTED, "Replica {} has no info; refusing to clean group settings (read it again)", name);
+            auto info = CatalogReplicaInfo::tryParse(data);
+            if (!info)
+                throw Exception(ErrorCodes::ABORTED, "Replica {} has a malformed info; refusing to clean group settings", name);
+            if (!info->replica_group.empty())
+                groups.insert(info->replica_group);
+        }
+        return groups;
+    }
+
+    static bool canCleanGroupSettings(const CatalogRecord & record)
+    {
+        /// Only records that exist and are not being created or removed: changing a record in the middle of a
+        /// creation or of the D1-D6 removal would increment its version and break the concurrent task.
+        return !record.isDatabase()
+            && (record.stage == CatalogObjectStage::Created || record.stage == CatalogObjectStage::Detached
+                || record.stage == CatalogObjectStage::DropScheduled)
+            && record.cleanup == CatalogCleanup::None;
+    }
+
+    /// Removes the overrides of replica groups that have no registered replica. Returns {records, removed group keys}.
+    std::pair<size_t, size_t> cleanupEmptyGroups(const std::shared_ptr<const CatalogSession> & session) const
+    {
+        const CatalogStore store(session, read_limits);
+        const auto zookeeper = session->get();
+        size_t records = 0;
+        size_t keys = 0;
+        for (size_t round = 0; round < 100000; ++round)
+        {
+            const auto live_groups = readLiveReplicaGroups(zookeeper);
+            const auto state = readState(*session);
+            UUID target_uuid{};
+            CatalogObjectPtr target_object;
+            CatalogRecord target_after;
+            std::vector<String> removed_groups;
+            for (const auto & [uuid, object] : state->objects)
+            {
+                if (object->record.group_settings.empty() || !canCleanGroupSettings(object->record))
+                    continue;
+                CatalogRecord after = object->record;
+                removed_groups.clear();
+                for (auto it = after.group_settings.begin(); it != after.group_settings.end();)
+                {
+                    if (!live_groups.contains(it->first))
+                    {
+                        removed_groups.push_back(it->first);
+                        it = after.group_settings.erase(it);
+                    }
+                    else
+                        ++it;
+                }
+                if (removed_groups.empty())
+                    continue;
+                target_uuid = uuid;
+                target_object = object;
+                target_after = std::move(after);
+                break;
+            }
+            if (!target_object)
+                break;
+
+            bool committed = false;
+            for (size_t attempt = 1; attempt <= 5; ++attempt)
+            {
+                /// A replica of the group may have registered while we were deciding: do not remove its overrides.
+                const auto live_now = readLiveReplicaGroups(zookeeper);
+                if (std::ranges::any_of(removed_groups, [&](const String & group) { return live_now.contains(group); }))
+                    break;
+                const auto fresh_state = readState(*session);
+                const auto current = fresh_state->tryGet(target_uuid);
+                if (!current || !canCleanGroupSettings(current->record))
+                    break;
+                CatalogRecord after = current->record;
+                removed_groups.clear();
+                for (auto it = after.group_settings.begin(); it != after.group_settings.end();)
+                {
+                    if (!live_now.contains(it->first))
+                    {
+                        removed_groups.push_back(it->first);
+                        it = after.group_settings.erase(it);
+                    }
+                    else
+                        ++it;
+                }
+                if (removed_groups.empty())
+                    break;
+                CatalogPlan plan;
+                plan.history_seq = fresh_state->versions.last_seq;
+                plan.initiator = getFQDNOrHostName();
+                plan.sanitized_query = fmt::format("{}cleanup-empty-groups", CATALOG_TOOL_QUERY_PREFIX);
+                CatalogPlan::Target target;
+                target.uuid = target_uuid;
+                target.before = *current;
+                target.after = std::move(after);
+                plan.targets.push_back(std::move(target));
+                try
+                {
+                    store.commit(std::move(plan));
+                }
+                catch (const Exception & e)
+                {
+                    if (e.code() != ErrorCodes::ABORTED)
+                        throw;
+                    if (attempt == 5)
+                        throw Exception(ErrorCodes::ABORTED,
+                            "Cannot clean the empty group settings of object {} after {} attempts: {}", target_uuid, attempt, e.message());
+                    continue;
+                }
+                ++records;
+                keys += removed_groups.size();
+                committed = true;
+                break;
+            }
+            if (!committed)
+                continue;
+        }
+        return {records, keys};
+    }
+
+    int cleanupEmptyGroupsCommand()
+    {
+        checkNoArgument();
+        const auto session = connectToWrite();
+        const auto [records, keys] = cleanupEmptyGroups(session);
+        std::cerr << "Cleaned " << keys << " group setting(s) from " << records << " object(s)\n";
+        return 0;
+    }
+
     int removeReplica()
     {
         const String & name = getArgument("the name of a replica");
         const auto session = connectToWrite();
         removeCatalogReplica(session->get(), *paths, name);
         std::cerr << "Removed replica " << name << '\n';
+        try
+        {
+            const auto [records, keys] = cleanupEmptyGroups(session);
+            std::cerr << "Cleaned " << keys << " empty-group setting(s) from " << records << " object(s)\n";
+        }
+        catch (...)
+        {
+            std::cerr << "Replica " << name << " was removed, but cleaning empty group settings failed; "
+                         "run `shared-catalog-util cleanup-empty-groups` to retry\n";
+            throw;
+        }
         return 0;
     }
 
@@ -619,7 +777,8 @@ int mainEntryClickHouseSharedCatalogUtil(int argc, char ** argv)
                          "                            or cancel an abandoned creation\n"
                          "  drop <uuid> --data-verified   let the removal of an object finish although its data cannot be found, also if it\n"
                          "                            has not begun yet. Irreversible, only after you have checked the data by hand\n"
-                         "  remove-replica <name>     forget a server that is gone\n"
+                         "  remove-replica <name>     forget a server that is gone, and clean the overrides of its now empty group\n"
+                         "  cleanup-empty-groups      remove the group settings of groups that have no registered replica\n"
                          "  find-unfinished-drops --remove   finish the interrupted removals\n\n"
                       << description << std::endl;
             return variables.contains("help") ? 0 : 1;

@@ -42,6 +42,7 @@
 #include <Parsers/ASTUndropQuery.h>
 #include <QueryPipeline/BlockIO.h>
 #include <Storages/AlterCommands.h>
+#include <Storages/IStorage.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
@@ -1371,7 +1372,7 @@ BlockIO SharedDatabaseCatalog::alterTableReplicaGroupSettings(const ASTPtr & que
 {
     static constexpr size_t max_attempts = 5;
     const auto & alter = query->as<const ASTAlterQuery &>();
-    const auto settings_alter = parseReplicaGroupSettingsAlter(alter);
+    checkReplicaGroupSettingsAlterSyntax(alter);
     const String & group = connection->settings.replica_group;
     checkReplicaGroupName(group);
     const String database_name = getDatabaseNameOfQuery(context, query);
@@ -1397,7 +1398,7 @@ BlockIO SharedDatabaseCatalog::alterTableReplicaGroupSettings(const ASTPtr & que
             /// The table itself is not needed: maybe it does not work just because of these settings.
             const auto & object = *table->object;
             uuid = object.identity.uuid;
-            auto new_record = alterReplicaGroupSettings(object.record, group, settings_alter, context);
+            auto new_record = alterReplicaGroupSettings(object.record, group, alter, context);
             if (!new_record)
                 return {};
 
@@ -1426,6 +1427,64 @@ BlockIO SharedDatabaseCatalog::alterTableReplicaGroupSettings(const ASTPtr & que
             continue;
         }
         return finishQuery(version, {uuid}, context, flags);
+    }
+}
+
+ReplicaGroupSettings SharedDatabaseCatalog::getReplicaGroupSettingsForAllGroups(const UUID & table_uuid, const ContextPtr & context) const
+{
+    catchUp(context);
+    const auto published = lockPublished();
+    const auto * object = published.snapshot->tryGet(table_uuid);
+    if (!object)
+        throw Exception(ErrorCodes::UNKNOWN_TABLE, "Table with UUID {} does not exist in the Shared Catalog", table_uuid);
+    return object->object->record.group_settings;
+}
+
+void SharedDatabaseCatalog::setReplicaGroupSettingsForAllGroups(
+    const StoragePtr & table, const ReplicaGroupSettings & groups, const ContextPtr & context) const
+{
+    static constexpr size_t max_attempts = 5;
+    const UUID uuid = table->getStorageID().uuid;
+    for (size_t attempt = 1;; ++attempt)
+    {
+        catchUp(context);
+        CatalogPlan plan = makePlan(/*query=*/ nullptr, context);
+        plan.sanitized_query = "/* refresh_tmp group_settings */";
+        {
+            const auto published = lockPublished();
+            const auto * object = published.snapshot->tryGet(uuid);
+            if (!object)
+                throw Exception(ErrorCodes::UNKNOWN_TABLE, "Table {} does not exist in the Shared Catalog", uuid);
+            if (object->object->record.group_settings == groups)
+                return;
+            CatalogRecord new_record = object->object->record;
+            new_record.group_settings = groups;
+            CatalogPlan::Target target;
+            target.uuid = uuid;
+            target.before = *object->object;
+            target.after = std::move(new_record);
+            plan.targets.push_back(std::move(target));
+            bindPlan(plan, published, getDatabase(published, object->object->record.parent_uuid,
+                published.snapshot->getTableName(object->object->record).database));
+        }
+
+        Int32 version = 0;
+        try
+        {
+            version = connection->store->commit(std::move(plan)).version;
+        }
+        catch (const Exception & e)
+        {
+            if (e.code() != ErrorCodes::ABORTED)
+                throw;
+            if (attempt == max_attempts)
+                throw Exception(ErrorCodes::CANNOT_ASSIGN_ALTER,
+                    "The settings of table {} for the replica groups were not changed after {} attempts. You can retry this error. The last one: {}",
+                    uuid, attempt, e.message());
+            continue;
+        }
+        waitForThisServer({version, {uuid}}, context);
+        return;
     }
 }
 
