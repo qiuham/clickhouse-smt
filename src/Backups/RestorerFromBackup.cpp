@@ -80,6 +80,16 @@ namespace Stage = BackupCoordinationStage;
 
 namespace
 {
+/// The database is skipped with restore_replace_external_engines_to_null: neither created nor checked, nor needs CREATE DATABASE.
+bool isSkippedExternalDatabase(const ASTPtr & create_database_query, bool replace_external_engines_to_null)
+{
+    if (!replace_external_engines_to_null || !create_database_query)
+        return false;
+    const auto & create = create_database_query->as<const ASTCreateQuery &>();
+    return create.storage && create.storage->engine
+        && DatabaseFactory::instance().isDatabaseExternal(create.storage->engine->name);
+}
+
 #if CLICKHOUSE_CLOUD
     /// On a server with the Shared Catalog.
     bool isRestoredAsSharedDatabase(const String & engine_name)
@@ -347,8 +357,10 @@ void RestorerFromBackup::checkAccessForObjectsFoundInBackup() const
                 continue;
 
             AccessFlags flags;
+            const bool skips_external_database
+                = isSkippedExternalDatabase(database_info.create_database_query, context->getSettingsRef()[Setting::restore_replace_external_engines_to_null]);
 
-            if (restore_settings.create_database != RestoreDatabaseCreationMode::kMustExist)
+            if (restore_settings.create_database != RestoreDatabaseCreationMode::kMustExist && !skips_external_database)
             {
                 flags |= AccessType::CREATE_DATABASE;
 
@@ -618,17 +630,13 @@ void RestorerFromBackup::createAndCheckDatabaseImpl(const String & database_name
     {
         std::lock_guard lock{mutex};
         const auto & database_info = database_infos.at(database_name);
-        if (database_info.create_database_query)
+        if (isSkippedExternalDatabase(database_info.create_database_query, true))
         {
             const auto & create = database_info.create_database_query->as<const ASTCreateQuery &>();
-            if (create.storage && create.storage->engine
-                && DatabaseFactory::instance().isDatabaseExternal(create.storage->engine->name))
-            {
-                LOG_TRACE(log, "Skipping external database {} with engine {} because restore_replace_external_engines_to_null is set",
-                    backQuoteIfNeed(database_name), create.storage->engine->name);
-                skipped_databases.emplace(database_name);
-                return;
-            }
+            LOG_TRACE(log, "Skipping external database {} with engine {} because restore_replace_external_engines_to_null is set",
+                backQuoteIfNeed(database_name), create.storage->engine->name);
+            skipped_databases.emplace(database_name);
+            return;
         }
     }
 
