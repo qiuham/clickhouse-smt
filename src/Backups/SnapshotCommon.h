@@ -141,12 +141,12 @@ inline std::optional<SnapshotLockRecord> tryParseSnapshotLockRecord(std::string_
 ///   u8 version=2 | u64 creation_czxid(LE) | String info (unsigned LEB128 length prefix, UTF-8)
 /// `creation_czxid` is the czxid of the `in_progress/{id}` node of the creation that committed. The commit multi checks and removes that
 /// very node, and no other node ever has the same czxid, so it tells which creation made the commit point: the id and `info` may be the
-/// same for two of them. Version 1 has no `creation_czxid`; the snapshots committed with it are still read.
+/// same for two of them.
 /// `info` is the credential-free locator (`backup_info.withoutS3Credentials(context).toString()`): displayed by
 /// `system.snapshot_locks`, never used to re-open the backup.
 struct SnapshotCommitRecord
 {
-    int64_t creation_czxid = 0;   /// 0: version 1, not known.
+    int64_t creation_czxid = 0;
     String info;
 };
 
@@ -175,22 +175,18 @@ inline String serializeSnapshotCommitRecord(std::string_view info, int64_t creat
 /// is a per-row error (system.snapshot_locks) or a whole-query error.
 inline std::optional<SnapshotCommitRecord> tryParseSnapshotCommitRecord(std::string_view data)
 {
-    if (data.empty() || (data[0] != 1 && data[0] != 2))
+    if (data.empty() || data[0] != 2)
         return std::nullopt;
     size_t offset = 1;
-    int64_t creation_czxid = 0;
-    if (data[0] == 2)
-    {
-        if (data.size() < offset + sizeof(UInt64))
-            return std::nullopt;
-        UInt64 value = 0;
-        for (size_t i = 0; i < sizeof(UInt64); ++i)
-            value |= static_cast<UInt64>(static_cast<UInt8>(data[offset + i])) << (8 * i);
-        creation_czxid = static_cast<int64_t>(value);
-        if (creation_czxid <= 0)
-            return std::nullopt;
-        offset += sizeof(UInt64);
-    }
+    if (data.size() < offset + sizeof(UInt64))
+        return std::nullopt;
+    UInt64 value = 0;
+    for (size_t i = 0; i < sizeof(UInt64); ++i)
+        value |= static_cast<UInt64>(static_cast<UInt8>(data[offset + i])) << (8 * i);
+    const int64_t creation_czxid = static_cast<int64_t>(value);
+    if (creation_czxid <= 0)
+        return std::nullopt;
+    offset += sizeof(UInt64);
     UInt64 length = 0;
     for (size_t shift = 0; shift < 64 && offset < data.size(); shift += 7)
     {

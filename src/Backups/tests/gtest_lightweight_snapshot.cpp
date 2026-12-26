@@ -16,6 +16,7 @@
 #include <Backups/SnapshotCommon.h>
 #include <Backups/SnapshotMountCleanup.h>
 #include <Common/CurrentMetrics.h>
+#include <Common/Scheduler/MemoryReservation.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
 #include <Common/ThreadPool.h>
@@ -122,12 +123,6 @@ TEST(LightweightSnapshot, CommitRecordRoundTrip)
     /// Two creations with the same id and info: the records differ.
     EXPECT_NE(data, serializeSnapshotCommitRecord(info, czxid + 1));
 
-    /// Version 1, without the identity of the creation.
-    const auto old = tryParseSnapshotCommitRecord(String("\1\3abc"));
-    ASSERT_TRUE(old.has_value());
-    EXPECT_EQ(old->info, "abc");
-    EXPECT_EQ(old->creation_czxid, 0);
-
     /// Empty info.
     const auto empty = tryParseSnapshotCommitRecord(serializeSnapshotCommitRecord("", 1));
     ASSERT_TRUE(empty.has_value());
@@ -143,25 +138,27 @@ TEST(LightweightSnapshot, CommitRecordRoundTrip)
 TEST(LightweightSnapshot, CommitRecordParseFailures)
 {
     EXPECT_FALSE(tryParseSnapshotCommitRecord("").has_value());
-    /// Wrong version.
+    /// Wrong version, including the former version 1 without creation_czxid.
     String wrong = serializeSnapshotCommitRecord("x", 1);
     wrong[0] = 3;
     EXPECT_FALSE(tryParseSnapshotCommitRecord(wrong).has_value());
+    EXPECT_FALSE(tryParseSnapshotCommitRecord(String("\1\3abc")).has_value());
     /// The identity of the creation is cut off, or is not a czxid.
     EXPECT_FALSE(tryParseSnapshotCommitRecord(serializeSnapshotCommitRecord("", 1).substr(0, 8)).has_value());
     EXPECT_FALSE(tryParseSnapshotCommitRecord(serializeSnapshotCommitRecord("", 1).substr(0, 9)).has_value());
     EXPECT_FALSE(tryParseSnapshotCommitRecord(serializeSnapshotCommitRecord("x", 0)).has_value());
     EXPECT_FALSE(tryParseSnapshotCommitRecord(serializeSnapshotCommitRecord("x", -1)).has_value());
     /// Truncated length prefix (no info bytes follow the varint).
-    String truncated(1, '\1');
+    const String valid_prefix = serializeSnapshotCommitRecord("x", 1).substr(0, 1 + sizeof(UInt64));
+    String truncated = valid_prefix;
     truncated.push_back(5);   /// claims 5 bytes of info, none present
     EXPECT_FALSE(tryParseSnapshotCommitRecord(truncated).has_value());
     /// A length prefix that is itself truncated (continuation bit with nothing after).
-    String bad_varint(1, '\1');
+    String bad_varint = valid_prefix;
     bad_varint.push_back(static_cast<char>(0x80));
     EXPECT_FALSE(tryParseSnapshotCommitRecord(bad_varint).has_value());
     /// A varint that overflows 64 bits.
-    String overflow(1, '\1');
+    String overflow = valid_prefix;
     for (size_t i = 0; i < 10; ++i)
         overflow.push_back(static_cast<char>(0xFF));
     EXPECT_FALSE(tryParseSnapshotCommitRecord(overflow).has_value());

@@ -11,9 +11,7 @@
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
 #include <DataTypes/DataTypeString.h>
-#include <DataTypes/DataTypeUUID.h>
 #include <DataTypes/DataTypesNumber.h>
-#include <IO/ReadHelpers.h>
 #include <Interpreters/Context.h>
 
 namespace DB
@@ -29,7 +27,7 @@ ColumnsDescription StorageSystemSnapshotParts::getColumnsDescription()
     return ColumnsDescription
     {
         {"name", std::make_shared<DataTypeString>(), "The name of the held part."},
-        {"table_id", std::make_shared<DataTypeUUID>(), "The UUID of the table the part belongs to."},
+        {"table_id", std::make_shared<DataTypeString>(), "The UUID of the table the part belongs to."},
         {"data_compressed_bytes", std::make_shared<DataTypeUInt64>(), "The compressed size of the part recorded in the lock."},
         {"data_uncompressed_bytes", std::make_shared<DataTypeUInt64>(), "The uncompressed size of the part recorded in the lock."},
         {"snapshots_size", std::make_shared<DataTypeUInt64>(), "The number of snapshots holding the part (valid snapshot ids only)."},
@@ -59,8 +57,6 @@ void StorageSystemSnapshotParts::fillData(MutableColumns & res_columns, ContextP
             LOG_WARNING(log, "Unknown child '{}' under {} (not a table UUID); not counted", table_uuid, root);
             continue;
         }
-        const UUID uuid = parse<UUID>(table_uuid);
-
         const String table_root = root + "/" + table_uuid;
         Strings parts;
         const auto parts_code = zookeeper->tryGetChildren(table_root, parts);
@@ -138,7 +134,7 @@ void StorageSystemSnapshotParts::fillData(MutableColumns & res_columns, ContextP
 
             size_t i = 0;
             res_columns[i++]->insert(part);
-            res_columns[i++]->insert(uuid);
+            res_columns[i++]->insert(table_uuid);
             res_columns[i++]->insert(sizes->data_compressed_bytes);
             res_columns[i++]->insert(sizes->data_uncompressed_bytes);
             res_columns[i++]->insert(valid_count);

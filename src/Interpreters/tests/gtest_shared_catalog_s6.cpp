@@ -1,7 +1,5 @@
 #include <gtest/gtest.h>
 
-#include <Analyzer/QueryNode.h>
-#include <Analyzer/TableNode.h>
 #include <Backups/DDLAdjustingForBackupVisitor.h>
 #include <Core/ServerSettings.h>
 #include <Databases/DatabaseShared.h>
@@ -11,7 +9,6 @@
 #include <Interpreters/SharedCatalogEngines.h>
 #include <Interpreters/SharedCatalogLocalSlots.h>
 #include <Interpreters/SharedCatalogPublished.h>
-#include <Interpreters/SharedCatalogQueryVersions.h>
 #include <Interpreters/SharedDatabaseCatalog.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTFunction.h>
@@ -293,74 +290,4 @@ TEST(SharedCatalogS6, TablesThatCannotBeRestored)
         ASSERT_TRUE(reason) << query;
         EXPECT_TRUE(reason->contains(engine)) << *reason;
     }
-}
-
-TEST(SharedCatalogS6, TablesOfAQuery)
-{
-    const auto context = getContext().context;
-    const UUID database_uuid = makeUUID(4, 1);
-    const UUID first = makeUUID(4, 11);
-    const UUID second = makeUUID(4, 12);
-
-    CatalogLocalSlots slots;
-    for (const auto & object : {makeDatabase(database_uuid, "s6_query", "Shared"), makeTable(first, "a", database_uuid), makeTable(second, "b", database_uuid)})
-        slots.want(object->identity.uuid, object, 0, [&] { return std::make_shared<TemporaryLockForUUIDDirectory>(object->identity.uuid); });
-    const auto snapshot = makeSharedCatalogSnapshot(slots, {}, 1);
-
-    auto make_table_node = [&](const UUID & uuid, const String & name) -> QueryTreeNodePtr
-    {
-        return std::make_shared<TableNode>(makeStorage(uuid, "s6_query", name), context);
-    };
-    EXPECT_EQ(collectCatalogTablesOfQuery(make_table_node(first, "a"), *snapshot), std::vector<UUID>{first});
-    EXPECT_TRUE(collectCatalogTablesOfQuery(make_table_node(makeUUID(4, 99), "other"), *snapshot).empty());
-    EXPECT_TRUE(collectCatalogTablesOfQuery(make_table_node(UUIDHelpers::Nil, "without_uuid"), *snapshot).empty());
-
-    /// SELECT ... FROM b WHERE (a table in an expression), and the same table twice.
-    auto subquery = std::make_shared<QueryNode>(Context::createCopy(context));
-    subquery->getJoinTreeNode() = make_table_node(first, "a");
-    auto query = std::make_shared<QueryNode>(Context::createCopy(context));
-    query->getJoinTreeNode() = make_table_node(second, "b");
-    query->getWhere() = subquery;
-    query->getProjection().getNodes().push_back(make_table_node(first, "a"));
-    EXPECT_EQ(collectCatalogTablesOfQuery(query, *snapshot), (std::vector<UUID>{first, second}));
-}
-
-TEST(SharedCatalogS6, VersionsOfTheOtherServers)
-{
-    std::map<String, Int32> in_keeper{{"r1", 5}, {"r2", 3}};
-    size_t reads = 0;
-    Strings asked;
-    const auto read = [&](const Strings & replicas)
-    {
-        ++reads;
-        asked = replicas;
-        std::map<String, Int32> result;
-        for (const auto & replica : replicas)
-            if (const auto it = in_keeper.find(replica); it != in_keeper.end())
-                result.insert(*it);
-        return result;
-    };
-
-    CatalogReplicaVersions versions;
-    EXPECT_TRUE(versions.wait(3, {"r1", "r2"}, 0, read).empty());
-    EXPECT_EQ(reads, 1u);
-    /// It is known already.
-    EXPECT_TRUE(versions.wait(2, {"r1", "r2"}, 0, read).empty());
-    EXPECT_TRUE(versions.wait(5, {"r1"}, 0, read).empty());
-    EXPECT_EQ(reads, 1u);
-    /// Only about the one that is behind. A server that is not registered is behind as well.
-    EXPECT_EQ(versions.wait(5, {"r1", "r2", "gone"}, 0, read), (Strings{"r2", "gone"}));
-    EXPECT_EQ(asked, (Strings{"r2", "gone"}));
-
-    /// It gets there while the query waits.
-    const auto read_and_advance = [&](const Strings & replicas)
-    {
-        auto result = read(replicas);
-        ++in_keeper["r2"];
-        return result;
-    };
-    EXPECT_TRUE(versions.wait(6, {"r2"}, 60'000, read_and_advance).empty());
-
-    /// The query is killed.
-    EXPECT_THROW(versions.wait(100, {"r1"}, 60'000, [](const Strings &) -> std::map<String, Int32> { throw Exception(1, "killed"); }), Exception);
 }

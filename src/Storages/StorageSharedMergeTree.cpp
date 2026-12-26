@@ -36,8 +36,11 @@
 #include <IO/ReadBufferFromString.h>
 #include <IO/ReadHelpers.h>
 #include <IO/WriteHelpers.h>
+#include <IO/SharedThreadPools.h>
 #include <Processors/QueryPlan/QueryPlan.h>
 #include <Common/AsyncLoader.h>
+#include <Common/threadPoolCallbackRunner.h>
+#include <Common/setThreadName.h>
 #include <Common/ZooKeeper/EphemeralNodeGuard.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
@@ -4123,8 +4126,21 @@ void StorageSharedMergeTree::backupData(
         Coordination::Stat apv_stat;
         zookeeper->get(table_path / "alter_partition_version", &apv_stat);
 
-        for (size_t i = 0; i < data_parts.size(); ++i)
+        /// The table directory is created once before the parallel part loop: the per-part lock establishment would otherwise
+        /// race to create the same `{table_uuid}` node on the first snapshot.
+        if (!data_parts.empty())
         {
+            const String table_root = std::string(SNAPSHOT_ROOT_PATH) + "/" + table_uuid;
+            const auto create_code = zookeeper->tryCreate(table_root, "", zkutil::CreateMode::Persistent);
+            if (create_code != Coordination::Error::ZOK && create_code != Coordination::Error::ZNODEEXISTS)
+                throw zkutil::KeeperException::fromPath(create_code, table_root);
+        }
+
+        /// Writes this part's lock and records it in the guard. Called in parallel from the snapshot commit thread pool; the
+        /// guard serializes the records and rolls back every written lock when any task fails.
+        auto write_part_lock = [&](size_t i)
+        {
+            auto worker_component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::backupData");
             const auto & part = data_parts[i];
             auto & part_backup_entries = parts_backup_entries[i];
 
@@ -4189,6 +4205,22 @@ void StorageSharedMergeTree::backupData(
                 entry = std::make_shared<BackupEntryFromRemotePath>(
                     *object_key, entry->getSize(), endpoint, namespace_, entry_disk->getDataSourceDescription());
             }
+        };
+
+        auto & commit_pool = getSnapshotCommitThreadPool();
+        if (!commit_pool.isInitialized() || commit_pool.get().getMaxThreads() <= 1 || data_parts.size() <= 1)
+        {
+            for (size_t i = 0; i < data_parts.size(); ++i)
+                write_part_lock(i);
+        }
+        else
+        {
+            ThreadPoolCallbackRunnerLocal<void> runner(commit_pool.get(), ThreadName::SNAPSHOT_ASYNC);
+            for (size_t i = 0; i < data_parts.size(); ++i)
+                runner.enqueueAndKeepTrack([&write_part_lock, i] { write_part_lock(i); });
+            /// Wait for every in-flight task before rethrowing: each task records its lock before failing, so the guard can
+            /// roll back all of them, and no worker still touches the local state after this returns.
+            runner.waitForAllToFinishAndRethrowFirstError();
         }
     }
 
