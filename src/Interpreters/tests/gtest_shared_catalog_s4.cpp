@@ -3,6 +3,7 @@
 #include <Core/ServerUUID.h>
 #include <IO/WriteHelpers.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/SharedCatalogAlter.h>
 #include <Interpreters/SharedCatalogGroups.h>
 #include <Interpreters/SharedCatalogLocalSlots.h>
@@ -209,7 +210,7 @@ TEST(SharedCatalogS4, SupportedAlters)
         return getErrorCode([&] { checkCatalogAlterIsSupported(ast->as<const ASTAlterQuery &>()); });
     };
     /// The structure, the settings and the comment together.
-    EXPECT_EQ(check("ALTER TABLE t ADD COLUMN y UInt8, MODIFY SETTING merge_with_ttl_timeout = 1, MODIFY COMMENT 'c'"), 0);
+    EXPECT_EQ(check("ALTER TABLE t ADD COLUMN y UInt8, MODIFY COMMENT 'c', MODIFY SETTING merge_with_ttl_timeout = 1"), 0);
     EXPECT_EQ(check("ALTER TABLE t MODIFY QUERY SELECT 1"), 0);
     EXPECT_EQ(check("ALTER DATABASE d MODIFY COMMENT 'c'"), 0);
     /// More than one segment of commands.
@@ -381,7 +382,7 @@ TEST(SharedCatalogS4, AlterInTheMultiOfTheTable)
         target.before = catalog.read(table_uuid);
         target.after = std::move(record);
         plan.targets.push_back(std::move(target));
-        plan.parents.push_back(database);
+        plan.parents.push_back(catalog.read(database_a));
         plan.history_seq = readCatalogVersions(catalog.zookeeper, paths).last_seq;
         return plan;
     };

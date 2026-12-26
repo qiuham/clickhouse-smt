@@ -18,6 +18,7 @@
 #include <Parsers/ASTLiteral.h>
 #include <Parsers/ParserCreateQuery.h>
 #include <Parsers/parseQuery.h>
+#include <DataTypes/DataTypesNumber.h>
 #include <Storages/ColumnsDescription.h>
 #include <Storages/ConstraintsDescription.h>
 #include <Storages/MemorySettings.h>
@@ -78,8 +79,10 @@ CatalogObjectPtr makeTable(
 
 StoragePtr makeStorage(const UUID & uuid, const String & database, const String & name)
 {
+    ColumnsDescription columns;
+    columns.add(ColumnDescription("x", std::make_shared<DataTypeUInt8>()));
     return std::make_shared<StorageMemory>(
-        StorageID(database, name, uuid), ColumnsDescription{}, ConstraintsDescription{}, String{}, MemorySettings{});
+        StorageID(database, name, uuid), std::move(columns), ConstraintsDescription{}, String{}, MemorySettings{});
 }
 
 /// Stands for a database whose tables are in another system: it finds them itself, and has the UUID of its record.
@@ -112,7 +115,8 @@ struct Published
     void publish()
     {
         auto & catalog = DatabaseCatalog::instance();
-        auto snapshot = makeSharedCatalogSnapshot(slots, {.version = ++version, .first_seq = 0, .last_seq = version - 1}, version);
+        const Int32 new_version = ++version;
+        auto snapshot = makeSharedCatalogSnapshot(slots, {.version = new_version, .first_seq = 0, .last_seq = new_version - 1}, new_version);
         const auto diff = makeSharedCatalogDiff(catalog.getSharedCatalogSnapshot(), *snapshot,
             [](const CatalogRecord &, const QualifiedTableName & table)
             {

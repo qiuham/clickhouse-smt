@@ -33,7 +33,7 @@ namespace
 
 LoadFailure::Kind classify(int code)
 {
-    return classifyLoadError(std::make_exception_ptr(Exception("test", static_cast<int>(code))));
+    return classifyLoadError(std::make_exception_ptr(Exception::createRuntime(static_cast<int>(code), "test")));
 }
 
 }

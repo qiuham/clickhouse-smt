@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <Core/ServerUUID.h>
+#include <DataTypes/DataTypesNumber.h>
 #include <IO/WriteHelpers.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/DatabaseCatalog.h>
@@ -144,7 +145,7 @@ const CatalogRecord & getAfter(const std::vector<CatalogPlan::Target> & targets,
     return *std::ranges::find_if(targets, [&](const auto & target) { return target.uuid == uuid; })->after;
 }
 
-void apply(CatalogTargetState & state, const std::vector<CatalogPlan::Target> & targets)
+void applyTargets(CatalogTargetState & state, const std::vector<CatalogPlan::Target> & targets)
 {
     for (const auto & target : targets)
         setObject(state, target.uuid, *target.after, target.before->identity.version + 1);
@@ -189,7 +190,7 @@ TEST(SharedCatalogS5, RefreshReplacesTheInnerTable)
     EXPECT_EQ(getAfter(targets, inner_uuid).inner_role, CatalogInnerRole::RefreshTmp);
     EXPECT_EQ(getAfter(targets, view_uuid).inner_uuids, std::vector<UUID>{refresh_uuid});
 
-    apply(state, targets);
+    applyTargets(state, targets);
     EXPECT_TRUE(findCatalogStateProblems(state).empty());
     EXPECT_EQ(findCatalogRefreshTables(state, view_uuid), std::vector<UUID>{inner_uuid});
 
@@ -200,7 +201,7 @@ TEST(SharedCatalogS5, RefreshReplacesTheInnerTable)
     EXPECT_EQ(drop.after->drop_reason, CatalogDropReason::Refresh);
     EXPECT_EQ(drop.after->drop_delay_seconds, 480u);
     EXPECT_EQ(drop.after->main_uuid, UUIDHelpers::Nil);
-    apply(state, {drop});
+    applyTargets(state, {drop});
     EXPECT_TRUE(findCatalogRefreshTables(state, view_uuid).empty());
     EXPECT_TRUE(listCatalogDroppedTables(state).empty());
     EXPECT_EQ(getErrorCode([&] { makeCatalogUndropTargets(state, database_a, refresh_name, inner_uuid); }), ErrorCodes::UNKNOWN_TABLE);
@@ -221,7 +222,7 @@ TEST(SharedCatalogS5, RefreshReplacesATableOfTheUser)
     EXPECT_EQ(getAfter(targets, refresh_uuid).inner_role, CatalogInnerRole::None);
     EXPECT_EQ(getAfter(targets, table_uuid).name, refresh_name);
     EXPECT_EQ(getAfter(targets, table_uuid).main_uuid, view_uuid);
-    apply(state, targets);
+    applyTargets(state, targets);
     EXPECT_TRUE(findCatalogStateProblems(state).empty());
 
     /// The user has dropped the target: a plain RENAME.
@@ -246,7 +247,7 @@ TEST(SharedCatalogS5, RefreshTouchesOnlyItsTables)
 
     /// The view is detached, and its temporary table has left the group.
     auto detached = state;
-    apply(detached, makeCatalogDetachTargets(detached, view_uuid, NOW));
+    applyTargets(detached, makeCatalogDetachTargets(detached, view_uuid, NOW));
     EXPECT_EQ(exchange(detached, view_uuid, refresh_uuid), ErrorCodes::ABORTED);
 
     /// The target of a view with TO cannot be a table with inner tables.
@@ -277,7 +278,7 @@ TEST(SharedCatalogS5, RefreshTableInAnotherDatabase)
 
     /// The database of the target: the table is removed with it, and the view stays.
     auto removed = state;
-    apply(removed, makeCatalogDropTargets(removed, database_b, 0, NOW));
+    applyTargets(removed, makeCatalogDropTargets(removed, database_b, 0, NOW));
     auto database = removed.tryGet(database_b)->record;
     database.stage = CatalogObjectStage::DropInProgress;
     setObject(removed, database_b, database);
@@ -294,7 +295,7 @@ TEST(SharedCatalogS5, DroppedViewLeavesNothingInAnotherDatabase)
 {
     tryRegisterFunctions();
     auto state = makeState("b.t", database_b);
-    apply(state, makeCatalogDropTargets(state, view_uuid, 480, NOW));
+    applyTargets(state, makeCatalogDropTargets(state, view_uuid, 480, NOW));
     /// The temporary table does not wait for the view, and its name in the other database is free.
     const auto & refresh = state.tryGet(refresh_uuid)->record;
     EXPECT_EQ(refresh.main_uuid, UUIDHelpers::Nil);
@@ -319,7 +320,7 @@ TEST(SharedCatalogS5, DroppedViewLeavesNothingInAnotherDatabase)
     removed.drop_time = NOW;
     removed.drop_reason = CatalogDropReason::DatabaseDropped;
     setObject(state, refresh_uuid, removed);
-    apply(state, makeCatalogDropTargets(state, view_uuid, 0, NOW));
+    applyTargets(state, makeCatalogDropTargets(state, view_uuid, 0, NOW));
     EXPECT_TRUE(canRemoveCatalogObject(state, refresh_uuid, NOW));
     EXPECT_EQ(getCatalogRemovalGroup(state, view_uuid).objects.size(), 1u);
 }
@@ -341,7 +342,7 @@ TEST(SharedCatalogS5, RemovalOfAViewWithACoordinationRoot)
     zkutil::EphemeralNodeGuard lock(keeper.zookeeper, paths.dropLock(view_uuid), 8);
     lock.detach();
     auto state = makeState();
-    apply(state, makeCatalogDropTargets(state, view_uuid, 0, NOW));
+    applyTargets(state, makeCatalogDropTargets(state, view_uuid, 0, NOW));
     auto objects = getCatalogRemovalGroup(state, view_uuid).objects;
     ASSERT_EQ(objects.size(), 2u);
     EXPECT_EQ(objects.back().identity.uuid, view_uuid);
@@ -486,8 +487,10 @@ TEST(SharedCatalogS5, EveryStorageIsAnnouncedOnce)
     };
     want(makeTable("t"));
     EXPECT_TRUE(slots.takeNewStorages().empty());
+    ColumnsDescription columns;
+    columns.add(ColumnDescription("x", std::make_shared<DataTypeUInt8>()));
     const auto storage = std::make_shared<StorageMemory>(
-        StorageID("a", "t", table_uuid), ColumnsDescription{}, ConstraintsDescription{}, String{}, MemorySettings{});
+        StorageID("a", "t", table_uuid), std::move(columns), ConstraintsDescription{}, String{}, MemorySettings{});
     slots.setBuilt(table_uuid, nullptr, storage);
     EXPECT_EQ(slots.takeNewStorages(), std::vector<StoragePtr>{storage});
     EXPECT_TRUE(slots.takeNewStorages().empty());

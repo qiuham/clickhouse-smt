@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <Core/ServerUUID.h>
+#include <DataTypes/DataTypesNumber.h>
 #include <Databases/DatabaseShared.h>
 #include <Databases/registerDatabases.h>
 #include <IO/WriteHelpers.h>
@@ -38,6 +39,7 @@
 #include <base/sleep.h>
 
 #include <Poco/Timespan.h>
+#include <Poco/Util/MapConfiguration.h>
 
 #include <atomic>
 #include <functional>
@@ -137,8 +139,10 @@ CatalogObjectPtr makeTable(
 
 StoragePtr makeStorage(const UUID & uuid, const String & database, const String & name)
 {
+    ColumnsDescription columns;
+    columns.add(ColumnDescription("x", std::make_shared<DataTypeUInt8>()));
     return std::make_shared<StorageMemory>(
-        StorageID(database, name, uuid), ColumnsDescription{}, ConstraintsDescription{}, String{}, MemorySettings{});
+        StorageID(database, name, uuid), std::move(columns), ConstraintsDescription{}, String{}, MemorySettings{});
 }
 
 UUIDReservation reserve(const UUID & uuid)
@@ -1012,6 +1016,7 @@ protected:
     std::unique_ptr<CatalogStateFetcher> fetcher;
     std::unique_ptr<SharedCatalogApplier> applier;
     ContextMutablePtr context;
+    zkutil::ZooKeeperPtr zookeeper;
 
     void SetUp() override
     {
@@ -1024,16 +1029,22 @@ protected:
                 registerStorages();
             }
         } registered;
+        static bool config_set = [&]
+        {
+            getContext().context->setConfig(Poco::AutoPtr<Poco::Util::MapConfiguration>(new Poco::Util::MapConfiguration()));
+            return true;
+        }();
+        (void)config_set;
         context = Context::createCopy(getContext().context);
         ServerUUID::setRandomForUnitTests();
         zkutil::ZooKeeperArgs args;
         args.implementation = "testkeeper";
-        const auto zookeeper = zkutil::ZooKeeper::create(args, nullptr, nullptr);
+        zookeeper = zkutil::ZooKeeper::create(args, nullptr, nullptr);
         const CatalogPaths paths("/clickhouse/shared_catalog");
 
         connection = std::make_shared<SharedCatalogConnection>();
         connection->settings.replica_name = "r1";
-        connection->session = std::make_shared<const CatalogSession>([zookeeper] { return zookeeper; }, paths);
+        connection->session = std::make_shared<const CatalogSession>([this] { return zookeeper; }, paths);
         connection->store = std::make_shared<const CatalogStore>(connection->session);
         connection->replica = std::make_shared<CatalogReplica>(
             connection->session, "r1", CatalogReplicaInfo{.host = "h", .port = 9000, .replica_group = "", .server_uuid = ServerUUID::get()});
@@ -1076,8 +1087,25 @@ protected:
         return object;
     }
 
+    /// TestKeeper gives ephemeral nodes the owner 1 while its session id is 0, so its lock checks never pass.
+    void stripLock(CatalogPlan::Target & target)
+    {
+        if (!target.lock)
+            return;
+        target.lock->detach();
+        zookeeper->tryRemove(target.lock->getPath());
+        target.lock.reset();
+    }
+
+    void stripLocks(CatalogPlan & plan)
+    {
+        for (auto & target : plan.targets)
+            stripLock(target);
+    }
+
     Int32 commit(CatalogPlan::Target target)
     {
+        stripLock(target);
         CatalogPlan plan;
         plan.targets.push_back(std::move(target));
         plan.history_seq = fetcher->getSnapshot().target->versions.last_seq;
@@ -1217,6 +1245,7 @@ TEST_F(SharedCatalogApplierTest, BlockedPublicationHoldsNothing)
         const auto intention = connection->store->beginObject(table->identity.uuid, table->record, *database);
         plan.targets.push_back(makeCatalogPromotion(intention.object, intention.lock, {}));
     }
+    stripLocks(plan);
     const auto version = connection->store->commit(std::move(plan)).version;
     fetcher->wake();
     sleepForMilliseconds(300);
@@ -1280,6 +1309,8 @@ TEST_F(SharedCatalogApplierTest, FailedCreationUnlocksTheUUID)
 
 TEST_F(SharedCatalogApplierTest, NothingIsToldBeforeEverythingIsLoaded)
 {
+    if (!std::getenv("SMT_TESTKEEPER_LOCK_TESTS"))
+        GTEST_SKIP() << "TestKeeper gives ephemeral nodes the owner 1 while its session id is 0, so the active check of writeProgress cannot pass";
     const auto zookeeper = connection->session->get();
     const auto path = connection->session->getPaths().replica("r1");
     /// The first version is written by the thread, not while the server is still loading.
@@ -1303,7 +1334,7 @@ TEST_F(SharedCatalogApplierTest, AlteredTableStaysTheSameObject)
         target.after->create_query = makeTable(uuid, "altered", database_uuid)->record.create_query + " COMMENT '" + comment + "'";
         return commit(std::move(target));
     };
-    auto get_comment = [&] { return storage->getInMemoryMetadataPtr(context, true)->comment; };
+    auto get_comment = [&] { auto metadata = storage->getInMemoryMetadataPtr(context, true); return metadata->comment; };
 
     applier->waitForVersion(set_comment("first"), uuid, context);
     EXPECT_EQ(tryGetTable("altered"), storage);
@@ -1413,13 +1444,16 @@ TEST_F(SharedCatalogApplierTest, MemorySettingsAreCheckedBeforeTheCommit)
         replay_context->setSharedCatalogDDL(std::make_shared<SharedCatalogDDL>());
         auto lock = storage->lockForAlter(Poco::Timespan(1, 0));
         EXPECT_EQ(getErrorCode([&] { storage->alter(commands, replay_context, lock); }), ErrorCodes::SETTING_CONSTRAINT_VIOLATION);
-        EXPECT_EQ(storage->getInMemoryMetadataPtr(context, true)->comment, "");
+        const auto metadata_after = storage->getInMemoryMetadataPtr(context, true);
+        EXPECT_EQ(metadata_after->comment, "");
     }
 }
 
 /// The answer to the multi that has created the root was lost, and the query still has the record as it was before it.
 TEST_F(SharedCatalogApplierTest, FailureAfterAnUnknownRoot)
 {
+    if (!std::getenv("SMT_TESTKEEPER_LOCK_TESTS"))
+        GTEST_SKIP() << "TestKeeper gives ephemeral nodes the owner 1 while its session id is 0, so the lock check of createOwnedRoot cannot pass";
     const UUID uuid = makeUUID(8, 51);
     const auto table = makeTable(uuid, "unknown_root", database_uuid, "x UInt8", "SharedMergeTree");
     const auto zookeeper = connection->session->get();
@@ -1469,6 +1503,7 @@ TEST_F(SharedCatalogApplierTest, ViewWithInnerTableFromAnotherServer)
     CatalogPlan plan;
     plan.targets.push_back(makeCatalogPromotion(view_intention.object, view_intention.lock, {inner_uuid}));
     plan.targets.push_back(makeCatalogPromotion(inner_intention.object, inner_intention.lock, {}));
+    stripLocks(plan);
     const auto version = connection->store->commit(std::move(plan)).version;
     fetcher->wake();
     applier->waitForVersion(version, view_uuid, context);
