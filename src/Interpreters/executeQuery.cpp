@@ -233,6 +233,8 @@ namespace Setting
     extern const SettingsOverflowMode transfer_overflow_mode;
     extern const SettingsSetOperationMode union_default_mode;
     extern const SettingsBool use_query_cache;
+    extern const SettingsInt64 ignore_cold_parts_seconds;
+    extern const SettingsInt64 prefer_warmed_unmerged_parts_seconds;
     extern const SettingsBool wait_for_async_insert;
     extern const SettingsSeconds wait_for_async_insert_timeout;
     extern const SettingsBool implicit_select;
@@ -3023,7 +3025,9 @@ static BlockIO executeQueryImpl(
         QueryResultCachePtr query_result_cache = context->getQueryResultCache();
         const bool can_use_query_result_cache = query_result_cache != nullptr && settings[Setting::use_query_cache] && !internal
             && client_info.query_kind == ClientInfo::QueryKind::INITIAL_QUERY
-            && (out_ast->as<ASTSelectQuery>() || out_ast->as<ASTSelectWithUnionQuery>());
+            && (out_ast->as<ASTSelectQuery>() || out_ast->as<ASTSelectWithUnionQuery>())
+            && settings[Setting::ignore_cold_parts_seconds] <= 0
+            && settings[Setting::prefer_warmed_unmerged_parts_seconds] <= 0;
         context->setCanUseQueryResultCache(can_use_query_result_cache);
         QueryResultCacheUsage query_result_cache_usage = QueryResultCacheUsage::None;
 

@@ -308,11 +308,12 @@ public:
     /// Loads the active part `part_name` from the shared tree and adds it to the working set, unless the part (or a part that
     /// covers it) is there already. `record` is the value of parts/{partition}/<part name>.
     /// Returns whether the part (or a part that covers it) is active now.
-    bool loadSharedPart(const String & part_name, const String & record, int64_t record_czxid);
+    bool loadSharedPart(const String & part_name, const String & record, int64_t record_czxid, int64_t partition_czxid = 0);
     /// Builds a part object of the shared tree and loads its metadata (not its data). `metadata_cache_updated`: a metadata
-    /// hint or a peer fetch already installed the disk metadata cache of this part (step 11).
+    /// hint or a peer fetch already installed the disk metadata cache of this part (step 11). `partition_czxid` is the
+    /// czxid of the `parts/<partition>` node and `record_czxid` of the part record; both feed the G05 local part identity.
     MutableDataPartPtr loadSharedPartObject(const String & part_name, const String & record, bool metadata_cache_updated = false,
-        const std::map<String, String> * file_content_overrides = nullptr);
+        const std::map<String, String> * file_content_overrides = nullptr, int64_t partition_czxid = 0, int64_t record_czxid = 0);
     /// Adds `to_add` (loaded from the shared tree) and makes `to_remove` Outdated, under one lock.
     /// `to_replace` (only the parts updater, which has just checked the state of the partition): the parts of an older instance of
     /// the partition. The new parts can have their names, also the names of outdated ones.
@@ -414,6 +415,14 @@ public:
         /// For the result of a merge: the intention and the commit attempt that published it.
         String merged_by;
         String attempt;
+        /// G05: unique id of this record creation (written by inserts and merges), an immutable part-record identity.
+        String generation;
+        /// G05 (`prefer_warmed_unmerged_parts_seconds`): the exact sources of a pure merge result. The lists are parallel.
+        Strings merge_sources;
+        Strings merge_source_generations;
+        Strings merge_source_record_czxids;
+        /// The czxid of `parts/<partition>` when the merge result was published; not the `block_numbers` instance.
+        Int64 merge_sources_instance = 0;
 
         String toString() const;
         static PartRecord parse(const String & value);
@@ -575,6 +584,47 @@ public:
     CursorPromotersMap buildPromoters() override;
 
 private:
+    /// G05: source names and identities of a merge result; the local identity of a part object.
+    struct WarmUnmergedSourceInfo
+    {
+        Strings source_names;
+        Strings source_generations;
+        std::vector<Int64> source_record_czxids;
+        Int64 source_instance_czxid = 0;
+        String result_generation;
+    };
+    struct LocalPartIdentity
+    {
+        Int64 partition_instance_czxid = 0;
+        String generation;
+        Int64 record_czxid = 0;
+    };
+    using PartWeakPtr = std::weak_ptr<const IMergeTreeDataPart>;
+    mutable std::mutex warm_part_maps_mutex;
+    mutable std::map<PartWeakPtr, WarmUnmergedSourceInfo, std::owner_less<PartWeakPtr>> warm_unmerged_sources;
+    mutable std::map<PartWeakPtr, LocalPartIdentity, std::owner_less<PartWeakPtr>> part_local_identities;
+    void noteMergeProducedPart(const DataPartPtr & part, const PartRecord & record) noexcept;
+    void notePartIdentity(const DataPartPtr & part, const LocalPartIdentity & identity) noexcept;
+    void forgetWarmUnmergedSources(const DataPartPtr & part) noexcept;
+    void forgetPartLocalIdentity(const DataPartPtr & part) noexcept;
+    void clearWarmPartMaps() noexcept;
+
+    struct ColdReadSelection
+    {
+        StorageSnapshotPtr storage_snapshot;
+        RangesInDataPartsPtr parts;
+        MutationsSnapshotPtr mutations_snapshot;
+    };
+    ColdReadSelection selectPartsForColdRead(
+        const MergeTreeData::SnapshotData & snapshot_data,
+        const StorageSnapshotPtr & storage_snapshot,
+        Int64 ignore_cold_parts_seconds,
+        Int64 prefer_warmed_unmerged_parts_seconds) const;
+    std::optional<DataPartsVector> resolveWarmUnmergedSources(
+        const DataPartPtr & merged_part,
+        const WarmUnmergedSourceInfo & info,
+        const LocalPartIdentity & merged_identity) const;
+
     struct DatabaseStartupState
     {
         std::shared_ptr<IDatabase> database;

@@ -279,7 +279,8 @@ private:
     /// Returns whether the whole view of the plan is applied now.
     bool finishCatchUp(const CatchUpPlan & plan, bool complete);
     MergeTreeData::MutableDataPartPtr loadPart(
-        const String & partition_id, const String & name, const String & record, int64_t record_czxid, bool startup);
+        const String & partition_id, const String & name, const String & record, int64_t record_czxid, bool startup,
+        int64_t partition_czxid = 0);
 
     /// The loads of new parts, shared by the background and the synchronous update (one owner per part, by its record).
     struct FetchGuard;

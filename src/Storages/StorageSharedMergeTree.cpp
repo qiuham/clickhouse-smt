@@ -7,6 +7,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeTableRemoval.h>
 #include <Storages/SharedMergeTree/SnapshotMountReplay.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeColdRead.h>
 #include <Storages/MergeTree/MergeTreeDataPartBuilder.h>
 #include <Storages/MergeTree/MergeTreeDataSelectExecutor.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
@@ -75,7 +76,17 @@
 
 #include <algorithm>
 #include <chrono>
+#include <ctime>
+#include <limits>
+#include <unordered_set>
 
+
+namespace
+{
+/// G05: non-zero while StorageSharedMergeTree::getStorageSnapshot creates a snapshot for a query with the
+/// cold-read settings; its getMutationsSnapshot() then freezes the mutation entries into that snapshot.
+thread_local UInt64 cold_read_snapshot_freeze_depth = 0;
+}
 
 namespace ProfileEvents
 {
@@ -92,6 +103,8 @@ namespace ProfileEvents
     extern const Event SharedMergeTreeOptimizeAsync;
     extern const Event SharedMergeTreeOptimizeSync;
     extern const Event SharedMergeTreeVirtualPartsUpdatesForMergesOrStatus;
+    extern const Event IgnoredColdParts;
+    extern const Event PreferredWarmedUnmergedParts;
 }
 
 namespace DB
@@ -110,6 +123,7 @@ namespace Setting
     extern const SettingsBool cloud_mode;
     extern const SettingsInt64 ignore_cold_parts_seconds;
     extern const SettingsInt64 prefer_warmed_unmerged_parts_seconds;
+    extern const SettingsUInt64 automatic_parallel_replicas_mode;
 }
 
 namespace FailPoints
@@ -2011,6 +2025,7 @@ void StorageSharedMergeTree::partialShutdown()
     parts_updater.stop();
     deduplication_hashes_cache.stop();
     cache_warmer.partialShutdown();
+    clearWarmPartMaps();
 }
 
 void StorageSharedMergeTree::shutdown(bool)
@@ -2275,11 +2290,236 @@ StorageSnapshotPtr StorageSharedMergeTree::getStorageSnapshot(const StorageMetad
     /// before the first or run between them.
     const UInt64 restorings = restorings_started;
     assertNotRestoring();
-    auto snapshot = MergeTreeData::getStorageSnapshot(metadata_snapshot, query_context);
+    auto snapshot = [&]() -> StorageSnapshotPtr
+    {
+        const bool cold_read = query_context
+            && (isColdReadSettingEnabled(query_context->getSettingsRef()[Setting::ignore_cold_parts_seconds])
+                || isColdReadSettingEnabled(query_context->getSettingsRef()[Setting::prefer_warmed_unmerged_parts_seconds]));
+        if (!cold_read)
+            return MergeTreeData::getStorageSnapshot(metadata_snapshot, query_context);
+
+        /// G05: a pinned snapshot cannot be frozen into the effective parts; refuse instead of silently ignoring the setting.
+        bool has_pinned_snapshot = query_context->getPinnedStorageSnapshot(getStorageID().uuid) != nullptr;
+        if (!has_pinned_snapshot && query_context->hasQueryContext())
+            has_pinned_snapshot = query_context->getQueryContext()->getPinnedStorageSnapshot(getStorageID().uuid) != nullptr;
+        if (has_pinned_snapshot)
+            throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+                "The settings `ignore_cold_parts_seconds` and `prefer_warmed_unmerged_parts_seconds` are not supported with a pinned storage snapshot in {}",
+                getName());
+
+        /// A cold-read query must not see an unfrozen StorageSnapshot from the query metadata cache, and its frozen
+        /// snapshot must not be reused by other query nodes: bypass the shared snapshot cache entirely.
+        auto bypass_context = Context::createCopy(query_context);
+        bypass_context->setSetting("enable_shared_storage_snapshot_in_query", Field(false));
+        ++cold_read_snapshot_freeze_depth;
+        SCOPE_EXIT({ --cold_read_snapshot_freeze_depth; });
+        return MergeTreeData::getStorageSnapshot(metadata_snapshot, bypass_context);
+    }();
     if (restorings != restorings_started)
         throw Exception(ErrorCodes::ABORTED, "The replica of table {} was restored after a long absence during the query. You can retry this error",
             getStorageID().getNameForLogs());
     return snapshot;
+}
+
+std::optional<DataPartsVector> StorageSharedMergeTree::resolveWarmUnmergedSources(
+    const DataPartPtr & merged_part,
+    const WarmUnmergedSourceInfo & info,
+    const LocalPartIdentity & merged_identity) const
+{
+    if (merged_part->info.isPatch() || info.source_names.empty()
+        || info.source_names.size() != info.source_generations.size()
+        || info.source_names.size() != info.source_record_czxids.size()
+        || info.source_instance_czxid == 0
+        || merged_identity.partition_instance_czxid != info.source_instance_czxid
+        || merged_identity.generation.empty() || merged_identity.generation != info.result_generation)
+        return std::nullopt;
+
+    DataPartsVector sources;
+    sources.reserve(info.source_names.size());
+    {
+        auto parts_lock = readLockParts();
+        for (const auto & name : info.source_names)
+        {
+            if (name.empty())
+                return std::nullopt;
+            auto source = getPartIfExistsUnlocked(name, {DataPartState::Outdated}, parts_lock);
+            if (!source || source->info.isPatch() || source->isProjectionPart())
+                return std::nullopt;
+            sources.push_back(std::move(source));
+        }
+    }
+
+    {
+        std::lock_guard lock(warm_part_maps_mutex);
+        for (size_t i = 0; i < sources.size(); ++i)
+        {
+            const auto & source = sources[i];
+            if (!source->is_prewarmed.load(std::memory_order_relaxed))
+                return std::nullopt;
+            if (source->hasLightweightDelete() || source->getMetadataVersion() != merged_part->getMetadataVersion()
+                || source->info.mutation != merged_part->info.mutation
+                || source->info.getPartitionId() != merged_part->info.getPartitionId())
+                return std::nullopt;
+            auto it = part_local_identities.find(PartWeakPtr(source));
+            if (it == part_local_identities.end())
+                return std::nullopt;
+            const auto & identity = it->second;
+            if (identity.generation.empty() || identity.generation != info.source_generations[i]
+                || identity.partition_instance_czxid != info.source_instance_czxid)
+                return std::nullopt;
+            const Int64 expected_record_czxid = info.source_record_czxids[i];
+            if (expected_record_czxid <= 0 || (identity.record_czxid != 0 && identity.record_czxid != expected_record_czxid))
+                return std::nullopt;
+        }
+    }
+
+    std::vector<MergeTreePartInfo> source_infos;
+    source_infos.reserve(sources.size());
+    for (const auto & source : sources)
+        source_infos.push_back(source->info);
+    if (!mergeSourcesCoverMergedPart(merged_part->info, std::move(source_infos)))
+        return std::nullopt;
+    return sources;
+}
+
+StorageSharedMergeTree::ColdReadSelection StorageSharedMergeTree::selectPartsForColdRead(
+    const MergeTreeData::SnapshotData & snapshot_data,
+    const StorageSnapshotPtr & storage_snapshot,
+    Int64 ignore_cold_parts_seconds,
+    Int64 prefer_warmed_unmerged_parts_seconds) const
+{
+    ColdReadSelection result{storage_snapshot, snapshot_data.parts, snapshot_data.mutations_snapshot};
+    if (!result.parts || result.parts->empty() || !result.mutations_snapshot)
+        return result;
+    if (!isColdReadSettingEnabled(ignore_cold_parts_seconds) && !isColdReadSettingEnabled(prefer_warmed_unmerged_parts_seconds))
+        return result;
+
+    const time_t now = time(nullptr);
+    enum class DecisionKind : uint8_t { Keep, Drop, Replace };
+    struct Decision
+    {
+        DecisionKind kind = DecisionKind::Keep;
+        DataPartsVector sources;
+    };
+    struct PreferCandidate
+    {
+        size_t index = 0;
+        DataPartsVector sources;
+    };
+    std::vector<Decision> decisions(result.parts->size());
+    std::vector<PreferCandidate> candidates;
+
+    auto lookup_source_info = [&](const DataPartPtr & part) -> std::optional<std::pair<WarmUnmergedSourceInfo, LocalPartIdentity>>
+    {
+        std::lock_guard lock(warm_part_maps_mutex);
+        auto it = warm_unmerged_sources.find(PartWeakPtr(part));
+        if (it == warm_unmerged_sources.end())
+            return std::nullopt;
+        auto identity_it = part_local_identities.find(PartWeakPtr(part));
+        if (identity_it == part_local_identities.end())
+            return std::nullopt;
+        return std::make_pair(it->second, identity_it->second);
+    };
+
+    for (size_t i = 0; i < result.parts->size(); ++i)
+    {
+        const auto & part = (*result.parts)[i].data_part;
+        if (part->info.isPatch())
+            continue;
+        const bool prefer_cold = isColdReadSettingEnabled(prefer_warmed_unmerged_parts_seconds)
+            && isPartColdForColdRead(part->is_prewarmed.load(std::memory_order_relaxed), part->modification_time, now, prefer_warmed_unmerged_parts_seconds);
+        if (prefer_cold)
+        {
+            if (auto info = lookup_source_info(part))
+            {
+                if (auto sources = resolveWarmUnmergedSources(part, info->first, info->second))
+                {
+                    candidates.push_back(PreferCandidate{i, std::move(*sources)});
+                    continue;
+                }
+            }
+        }
+        if (isColdReadSettingEnabled(ignore_cold_parts_seconds)
+            && isPartColdForColdRead(part->is_prewarmed.load(std::memory_order_relaxed), part->modification_time, now, ignore_cold_parts_seconds))
+            decisions[i].kind = DecisionKind::Drop;
+    }
+
+    /// The same source part must not be used for two merged parts in one read.
+    std::unordered_map<const IMergeTreeDataPart *, size_t> owners;
+    std::vector<bool> conflict(candidates.size(), false);
+    for (size_t c = 0; c < candidates.size(); ++c)
+        for (const auto & source : candidates[c].sources)
+        {
+            auto [it, inserted] = owners.emplace(source.get(), c);
+            if (!inserted && it->second != c)
+            {
+                conflict[c] = true;
+                conflict[it->second] = true;
+            }
+        }
+
+    for (size_t c = 0; c < candidates.size(); ++c)
+    {
+        const size_t i = candidates[c].index;
+        if (!conflict[c])
+        {
+            decisions[i].kind = DecisionKind::Replace;
+            decisions[i].sources = std::move(candidates[c].sources);
+        }
+        else
+        {
+            const auto & part = (*result.parts)[i].data_part;
+            if (isColdReadSettingEnabled(ignore_cold_parts_seconds)
+                && isPartColdForColdRead(part->is_prewarmed.load(std::memory_order_relaxed), part->modification_time, now, ignore_cold_parts_seconds))
+                decisions[i].kind = DecisionKind::Drop;
+        }
+    }
+
+    size_t ignored_count = 0;
+    size_t preferred_count = 0;
+    DataPartsVector effective_parts;
+    effective_parts.reserve(result.parts->size());
+    for (size_t i = 0; i < result.parts->size(); ++i)
+    {
+        const auto & part = (*result.parts)[i].data_part;
+        if (decisions[i].kind == DecisionKind::Keep)
+            effective_parts.push_back(part);
+        else if (decisions[i].kind == DecisionKind::Drop)
+            ++ignored_count;
+        else
+        {
+            effective_parts.insert(effective_parts.end(), decisions[i].sources.begin(), decisions[i].sources.end());
+            ++preferred_count;
+        }
+    }
+    if (ignored_count == 0 && preferred_count == 0)
+        return result;
+
+    std::sort(effective_parts.begin(), effective_parts.end(), [](const DataPartPtr & left, const DataPartPtr & right)
+    {
+        return left->info < right->info;
+    });
+
+    RangesInDataPartsPtr new_parts = std::make_shared<const RangesInDataParts>(effective_parts);
+    const auto parts_info = effective_parts.empty() ? MergeTreeData::PartsSnapshotInfo{} : getPartsSnapshotInfo(effective_parts);
+    auto rebuilt = mutations.getSnapshotForParts(result.mutations_snapshot, parts_info, effective_parts);
+    if (!rebuilt)
+        return result;   /// Whole fallback: original parts + original snapshot, no events.
+    MergeTreeData::MutationsSnapshotPtr new_mutations = *rebuilt;
+
+    if (preferred_count)
+        ProfileEvents::increment(ProfileEvents::PreferredWarmedUnmergedParts, preferred_count);
+    if (ignored_count)
+        ProfileEvents::increment(ProfileEvents::IgnoredColdParts, ignored_count);
+
+    auto new_snapshot_data = std::make_unique<MergeTreeData::SnapshotData>();
+    new_snapshot_data->storage = snapshot_data.storage;
+    new_snapshot_data->parts = new_parts;
+    new_snapshot_data->mutations_snapshot = new_mutations;
+    result.storage_snapshot = storage_snapshot->clone(std::move(new_snapshot_data));
+    result.parts = new_parts;
+    result.mutations_snapshot = new_mutations;
+    return result;
 }
 
 void StorageSharedMergeTree::read(
@@ -2294,14 +2534,36 @@ void StorageSharedMergeTree::read(
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::read");
     const auto & settings = local_context->getSettingsRef();
+    const Int64 ignore_cold_parts_seconds = settings[Setting::ignore_cold_parts_seconds];
+    const Int64 prefer_warmed_unmerged_parts_seconds = settings[Setting::prefer_warmed_unmerged_parts_seconds];
+    const bool cold_read_enabled = isColdReadSettingEnabled(ignore_cold_parts_seconds) || isColdReadSettingEnabled(prefer_warmed_unmerged_parts_seconds);
 
-    /// They change which parts are read: not ignored silently.
-    using NameAndValue = std::pair<std::string_view, Int64>;
-    for (const auto & [name, value] : {
-             NameAndValue{"ignore_cold_parts_seconds", settings[Setting::ignore_cold_parts_seconds].value},
-             NameAndValue{"prefer_warmed_unmerged_parts_seconds", settings[Setting::prefer_warmed_unmerged_parts_seconds].value}})
-        if (value != 0)
-            throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The setting `{}` is not implemented for {}", name, getName());
+    /// G05: the cold-read settings change which parts are read. Refuse every combination whose semantics they would
+    /// silently weaken, before any Keeper call or parallel-replica branch.
+    if (cold_read_enabled)
+    {
+        auto throw_unsupported = [&](const char * what)
+        {
+            throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+                "Settings `ignore_cold_parts_seconds` and `prefer_warmed_unmerged_parts_seconds` are not supported with {} in {}",
+                what, getName());
+        };
+        if (settings[Setting::select_sequential_consistency])
+            throw_unsupported("select_sequential_consistency");
+        if (query_info.isFinal())
+            throw_unsupported("FINAL");
+        if (query_info.isStream())
+            throw_unsupported("STREAM");
+        if (local_context->canUseParallelReplicasOnInitiator()
+            || local_context->canUseParallelReplicasCustomKey()
+            || local_context->canUseParallelReplicasOnFollower()
+            || local_context->canUseOffsetParallelReplicas()
+            || local_context->isSamplingKeyParallelReplicasFollower()
+            || settings[Setting::automatic_parallel_replicas_mode] != 0)
+            throw_unsupported("parallel replicas");
+        if (local_context->getCanUseQueryResultCache())
+            throw_unsupported("the query result cache of an outer query");
+    }
 
     /// Reading does not depend on the session: a readonly replica reads its local parts (design 5.11, 15.2); a replica that
     /// never loaded them is refused earlier (getStorageSnapshot).
@@ -2380,6 +2642,34 @@ void StorageSharedMergeTree::read(
     }
 
     const bool enable_parallel_reading = local_context->canUseParallelReplicasOnFollower();
+
+    if (cold_read_enabled)
+    {
+        const auto & snapshot_data = assert_cast<const MergeTreeData::SnapshotData &>(*storage_snapshot->data);
+        if (snapshot_data.parts && !snapshot_data.parts->empty())
+        {
+            auto selected = selectPartsForColdRead(
+                snapshot_data, storage_snapshot, ignore_cold_parts_seconds, prefer_warmed_unmerged_parts_seconds);
+            auto step = MergeTreeDataSelectExecutor(*this).readFromParts(
+                selected.parts,
+                selected.mutations_snapshot,
+                column_names,
+                selected.storage_snapshot,
+                query_info,
+                local_context,
+                max_block_size,
+                num_streams,
+                local_context->getPartitionIdToMaxBlock(getStorageID().uuid),
+                /*merge_tree_select_result_ptr=*/ nullptr,
+                enable_parallel_reading);
+            QueryPlan plan;
+            if (step)
+                plan.addStep(std::move(step));
+            query_plan = std::move(plan);
+            return;
+        }
+    }
+
     auto plan = MergeTreeDataSelectExecutor(*this).read(
         column_names,
         storage_snapshot,
@@ -2396,9 +2686,10 @@ void StorageSharedMergeTree::read(
 
 bool StorageSharedMergeTree::supportsTrivialCountOptimization(const StorageSnapshotPtr & storage_snapshot, ContextPtr query_context) const
 {
-    /// read() refuses these settings: a count must get there too.
+    /// The cold-read settings filter the parts of the read: a count must go through the same read path.
     const auto & settings = query_context->getSettingsRef();
-    if (settings[Setting::ignore_cold_parts_seconds] != 0 || settings[Setting::prefer_warmed_unmerged_parts_seconds] != 0)
+    if (isColdReadSettingEnabled(settings[Setting::ignore_cold_parts_seconds])
+        || isColdReadSettingEnabled(settings[Setting::prefer_warmed_unmerged_parts_seconds]))
         return false;
     return MergeTreeData::supportsTrivialCountOptimization(storage_snapshot, query_context);
 }
@@ -2733,6 +3024,43 @@ EphemeralLockInZooKeeper StorageSharedMergeTree::allocatePatchBlockNumber(
     return createEphemeralLockInZooKeeper(fs::path(partition_path) / "block-", /*temp_path=*/ "", zookeeper, deduplication_paths, lock_data);
 }
 
+namespace
+{
+
+String joinCommaSeparated(const Strings & values)
+{
+    String result;
+    for (size_t i = 0; i < values.size(); ++i)
+    {
+        if (i)
+            result.push_back(',');
+        result += values[i];
+    }
+    return result;
+}
+
+Strings splitCommaSeparated(const String & value)
+{
+    Strings result;
+    if (value.empty())
+        return result;
+    size_t begin = 0;
+    while (true)
+    {
+        size_t end = value.find(',', begin);
+        if (end == String::npos)
+        {
+            result.push_back(value.substr(begin));
+            break;
+        }
+        result.push_back(value.substr(begin, end - begin));
+        begin = end + 1;
+    }
+    return result;
+}
+
+}
+
 String StorageSharedMergeTree::PartRecord::toString() const
 {
     /// `metadata_version` is always written (design 5.7); the other attributes only when they are set.
@@ -2744,6 +3072,15 @@ String StorageSharedMergeTree::PartRecord::toString() const
         out << "merged_by: " << merged_by << "\n";
     if (!attempt.empty())
         out << "attempt: " << attempt << "\n";
+    if (!generation.empty())
+        out << "generation: " << generation << "\n";
+    if (!merge_sources.empty())
+    {
+        out << "merge_sources: " << joinCommaSeparated(merge_sources) << "\n";
+        out << "merge_source_generations: " << joinCommaSeparated(merge_source_generations) << "\n";
+        out << "merge_source_record_czxids: " << joinCommaSeparated(merge_source_record_czxids) << "\n";
+        out << "merge_sources_instance: " << merge_sources_instance << "\n";
+    }
     return out.str();
 }
 
@@ -2769,6 +3106,16 @@ StorageSharedMergeTree::PartRecord StorageSharedMergeTree::PartRecord::parse(con
             record.merged_by = field;
         else if (key == "attempt:")
             record.attempt = field;
+        else if (key == "generation:")
+            record.generation = field;
+        else if (key == "merge_sources:")
+            record.merge_sources = splitCommaSeparated(field);
+        else if (key == "merge_source_generations:")
+            record.merge_source_generations = splitCommaSeparated(field);
+        else if (key == "merge_source_record_czxids:")
+            record.merge_source_record_czxids = splitCommaSeparated(field);
+        else if (key == "merge_sources_instance:")
+            record.merge_sources_instance = DB::parse<Int64>(field);
     }
     return record;
 }
@@ -2993,8 +3340,126 @@ bool StorageSharedMergeTree::tryFetchPartMetadataFromPeers(
     return false;
 }
 
+void StorageSharedMergeTree::noteMergeProducedPart(const DataPartPtr & part, const PartRecord & record) noexcept
+{
+    try
+    {
+        if (!part || part->info.isPatch())
+            return;
+        if (record.generation.empty() || record.merge_sources.empty()
+            || record.merge_source_generations.size() != record.merge_sources.size()
+            || record.merge_source_record_czxids.size() != record.merge_sources.size()
+            || record.merge_sources_instance == 0)
+            return;
+
+        std::vector<Int64> source_record_czxids;
+        source_record_czxids.reserve(record.merge_source_record_czxids.size());
+        for (const auto & value : record.merge_source_record_czxids)
+        {
+            Int64 czxid = 0;
+            try
+            {
+                czxid = DB::parse<Int64>(value);
+            }
+            catch (...)
+            {
+                return;
+            }
+            if (czxid <= 0)
+                return;
+            source_record_czxids.push_back(czxid);
+        }
+
+        WarmUnmergedSourceInfo info{
+            .source_names = record.merge_sources,
+            .source_generations = record.merge_source_generations,
+            .source_record_czxids = std::move(source_record_czxids),
+            .source_instance_czxid = record.merge_sources_instance,
+            .result_generation = record.generation,
+        };
+        std::lock_guard lock(warm_part_maps_mutex);
+        warm_unmerged_sources[PartWeakPtr(part)] = std::move(info);
+        if (warm_unmerged_sources.size() > 4096)
+        {
+            auto it = warm_unmerged_sources.begin();
+            while (it != warm_unmerged_sources.end())
+            {
+                if (it->first.expired())
+                    it = warm_unmerged_sources.erase(it);
+                else
+                    ++it;
+            }
+        }
+    }
+    catch (...) // NOLINT(bugprone-empty-catch)
+    {
+    }
+}
+
+void StorageSharedMergeTree::notePartIdentity(const DataPartPtr & part, const LocalPartIdentity & identity) noexcept
+{
+    try
+    {
+        if (!part || (identity.partition_instance_czxid == 0 && identity.generation.empty() && identity.record_czxid == 0))
+            return;
+        std::lock_guard lock(warm_part_maps_mutex);
+        part_local_identities[PartWeakPtr(part)] = identity;
+        if (part_local_identities.size() > 4096)
+        {
+            auto it = part_local_identities.begin();
+            while (it != part_local_identities.end())
+            {
+                if (it->first.expired())
+                    it = part_local_identities.erase(it);
+                else
+                    ++it;
+            }
+        }
+    }
+    catch (...) // NOLINT(bugprone-empty-catch)
+    {
+    }
+}
+
+void StorageSharedMergeTree::forgetWarmUnmergedSources(const DataPartPtr & part) noexcept
+{
+    try
+    {
+        std::lock_guard lock(warm_part_maps_mutex);
+        warm_unmerged_sources.erase(PartWeakPtr(part));
+    }
+    catch (...) // NOLINT(bugprone-empty-catch)
+    {
+    }
+}
+
+void StorageSharedMergeTree::forgetPartLocalIdentity(const DataPartPtr & part) noexcept
+{
+    try
+    {
+        std::lock_guard lock(warm_part_maps_mutex);
+        part_local_identities.erase(PartWeakPtr(part));
+    }
+    catch (...) // NOLINT(bugprone-empty-catch)
+    {
+    }
+}
+
+void StorageSharedMergeTree::clearWarmPartMaps() noexcept
+{
+    try
+    {
+        std::lock_guard lock(warm_part_maps_mutex);
+        warm_unmerged_sources.clear();
+        part_local_identities.clear();
+    }
+    catch (...) // NOLINT(bugprone-empty-catch)
+    {
+    }
+}
+
 MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::loadSharedPartObject(const String & part_name, const String & record, bool metadata_cache_updated,
-    const std::map<String, String> * file_content_overrides)
+    const std::map<String, String> * file_content_overrides, int64_t partition_czxid, int64_t record_czxid)
 {
     /// Official name only; what it does here is [推断]. Every load of a part from the shared tree comes here.
     fiu_do_on(FailPoints::smt_simulate_part_removed_during_load,
@@ -3033,9 +3498,16 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::loadSharedPartObject(c
         part->loadColumnsChecksumsIndexes(require_part_metadata, /*check_consistency=*/ true);
     }
     /// The metadata version of the part is an attribute in Keeper, not a file (storesMetadataVersionInPartAttributes).
-    part->setColumns(part->getColumns(), part->getSerializationInfos(), PartRecord::parse(record).metadata_version);
+    const auto parsed_record = PartRecord::parse(record);
+    part->setColumns(part->getColumns(), part->getSerializationInfos(), parsed_record.metadata_version);
     part->modification_time = disk->getLastModified(part_path).epochTime();
     part->version->loadAndUpdateMetadata();
+    notePartIdentity(part, LocalPartIdentity{
+        .partition_instance_czxid = partition_czxid,
+        .generation = parsed_record.generation,
+        .record_czxid = record_czxid,
+    });
+    noteMergeProducedPart(part, parsed_record);
     return part;
 }
 
@@ -3045,6 +3517,8 @@ void StorageSharedMergeTree::forgetPartUnlocked(const DataPartPtr & part, DataPa
     /// PreActive parts of a rollback, hence the state. The shared files are not touched.
     /// G09: a part that leaves the active set here is no longer a valid postpone record (best-effort hygiene).
     forgetLocallyMergedPart(part->info.getPartitionId(), part->name);
+    forgetWarmUnmergedSources(part);
+    forgetPartLocalIdentity(part);
     modifyPartState(part, DataPartState::PreActive, parts_lock);
     removePartsFromWorkingSetImmediatelyAndSetTemporaryState({part}, parts_lock);
 }
@@ -3130,6 +3604,8 @@ void StorageSharedMergeTree::switchSharedParts(
             invalidateMetadataCache(fs::path(getPartsRootOnDisk()) / part->name, /*recursive=*/ true);
             /// G09: a part that left the active set is no longer a valid postpone record (best-effort hygiene).
             forgetLocallyMergedPart(part->info.getPartitionId(), part->name);
+            /// G05: a part that is Outdated is no longer a prefer candidate (its local identity stays for the sources).
+            forgetWarmUnmergedSources(part);
         }
     }
     }   /// The parts lock is released before the warmer enqueue below.
@@ -3179,12 +3655,13 @@ void StorageSharedMergeTree::forgetOldOutdatedParts()
     removePartsFinally(parts);
 }
 
-bool StorageSharedMergeTree::loadSharedPart(const String & part_name, const String & record, int64_t record_czxid)
+bool StorageSharedMergeTree::loadSharedPart(const String & part_name, const String & record, int64_t record_czxid, int64_t partition_czxid)
 {
     const auto part_info = MergeTreePartInfo::fromPartName(part_name, format_version);
     if (getActiveContainingPart(part_info))
         return true;
-    return parts_updater.installPart(part_info.getPartitionId(), part_name, record_czxid, loadSharedPartObject(part_name, record));
+    return parts_updater.installPart(part_info.getPartitionId(), part_name, record_czxid,
+        loadSharedPartObject(part_name, record, /*metadata_cache_updated=*/ false, /*file_content_overrides=*/ nullptr, partition_czxid, record_czxid));
 }
 
 bool StorageSharedMergeTree::addPartUnderFinalName(MutableDataPartPtr & part, Transaction & transaction)
@@ -3195,15 +3672,27 @@ bool StorageSharedMergeTree::addPartUnderFinalName(MutableDataPartPtr & part, Tr
 
 bool StorageSharedMergeTree::loadSharedPartFromKeeper(const String & part_name)
 {
-    auto part_info = MergeTreePartInfo::fromPartName(part_name, format_version);
-    String record;
-    Coordination::Stat stat;
-    if (!getZooKeeper()->tryGet(fs::path(zookeeper_path) / "parts" / part_info.getPartitionId() / part_name, record, &stat))
+    const auto part_info = MergeTreePartInfo::fromPartName(part_name, format_version);
+    const String partition_id = part_info.getPartitionId();
+    const fs::path partition_path = fs::path(zookeeper_path) / "parts" / partition_id;
+    const fs::path part_path = partition_path / part_name;
+    /// Part first, partition second: a partition re-created between the two reads gets a newer czxid than the part
+    /// record, which the check below rejects (never labels a new part with an older partition instance).
+    auto responses = getZooKeeper()->tryGet(Strings{part_path.string(), partition_path.string()});
+    for (size_t i = 0; i < responses.size(); ++i)
+        if (Coordination::isHardwareError(responses[i].error))
+            throw zkutil::KeeperException::fromPath(responses[i].error, i == 0 ? part_path.string() : partition_path.string());
+    if (responses[0].error == Coordination::Error::ZNONODE)
     {
         LOG_INFO(log, "Part {} is not active in Keeper any more", part_name);
         return false;
     }
-    if (!loadSharedPart(part_name, record, stat.czxid))
+    if (responses[0].error != Coordination::Error::ZOK)
+        throw zkutil::KeeperException::fromPath(responses[0].error, part_path.string());
+    int64_t partition_czxid = 0;
+    if (responses[1].error == Coordination::Error::ZOK && responses[0].stat.czxid > responses[1].stat.czxid)
+        partition_czxid = responses[1].stat.czxid;
+    if (!loadSharedPart(part_name, responses[0].data, responses[0].stat.czxid, partition_czxid))
         return false;   /// Removed meanwhile.
     /// The record is there: the part (or a part that covers it) must be active here now, or the caller must not report success.
     if (!getActiveContainingPart(part_info))
@@ -3214,7 +3703,7 @@ bool StorageSharedMergeTree::loadSharedPartFromKeeper(const String & part_name)
 MergeTreeData::MutationsSnapshotPtr StorageSharedMergeTree::getMutationsSnapshot(const IMutationsSnapshot::Params & params) const
 {
     assertNotRestoring();
-    return mutations.getSnapshot(params);
+    return mutations.getSnapshot(params, cold_read_snapshot_freeze_depth > 0);
 }
 
 CursorPromotersMap StorageSharedMergeTree::buildPromoters()

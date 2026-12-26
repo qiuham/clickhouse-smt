@@ -95,7 +95,16 @@ public:
     /// `barrier_only`, the last such entry with a barrier command (RENAME); with `cutoff`, only entries not after it.
     std::optional<String> getLastUnfinished(bool barrier_only, const std::optional<String> & cutoff = std::nullopt) const;
     std::vector<MergeTreeMutationStatus> getStatus() const;
-    MergeTreeData::MutationsSnapshotPtr getSnapshot(const MergeTreeData::IMutationsSnapshot::Params & params) const;
+    /// When `freeze` is true (a query with the cold-read settings), the snapshot also keeps the exact mutation /
+    /// ALTER entries and patch parts of this moment, so `getSnapshotForParts()` can narrow it to the effective
+    /// parts without reading any later state.
+    MergeTreeData::MutationsSnapshotPtr getSnapshot(const MergeTreeData::IMutationsSnapshot::Params & params, bool freeze = false) const;
+    /// G05: a snapshot for the effective read parts of a cold-read query, rebuilt only from the state frozen in
+    /// `original`. Returns nullopt if `original` was created without `freeze`.
+    std::optional<MergeTreeData::MutationsSnapshotPtr> getSnapshotForParts(
+        const MergeTreeData::MutationsSnapshotPtr & original,
+        const MergeTreeData::PartsSnapshotInfo & parts_info,
+        const MergeTreeData::DataPartsVector & effective_parts) const;
 
     /// The selection of the part mutations, the same for way A and way B (as ReplicatedMergeTreeMergePredicate::
     /// getExpectedMutationVersion): the version to mutate the part to and the alter version of the last ALTER entry included.

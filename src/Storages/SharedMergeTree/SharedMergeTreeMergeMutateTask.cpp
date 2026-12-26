@@ -253,6 +253,8 @@ void SharedMergeTreeMergeMutateTask::prepare()
         table_lock_holder = storage.lockForShare(RWLockImpl::NO_QUERY, storage.getContext()->getSettingsRef()[Setting::lock_acquire_timeout]);
         task_context = Context::createCopy(storage.getContext()->getBackgroundContext());
         task_context->makeQueryContextForMutate(*storage.getSettings());
+        task_context->setSetting("ignore_cold_parts_seconds", Field(0));
+        task_context->setSetting("prefer_warmed_unmerged_parts_seconds", Field(0));
         task_context->setCurrentQueryId(getQueryId());
         merge_list_entry = storage.getContext()->getMergeList().insert(storage.getStorageID(), future_part, task_context);
         auto reservation = storage.reserveSpace(CompactionStatistics::estimateNeededDiskSpace(future_part->parts, false));
@@ -270,6 +272,8 @@ void SharedMergeTreeMergeMutateTask::prepare()
 
     task_context = Context::createCopy(storage.getContext()->getBackgroundContext());
     task_context->makeQueryContextForMerge(*storage.getSettings());
+    task_context->setSetting("ignore_cold_parts_seconds", Field(0));
+    task_context->setSetting("prefer_warmed_unmerged_parts_seconds", Field(0));
     task_context->setCurrentQueryId(getQueryId());
 
     /// Account a TTL merge right before its entry: the merge list counts it down when the entry goes (as MergeFromLogEntryTask).
@@ -396,9 +400,73 @@ void SharedMergeTreeMergeMutateTask::commit()
             version = std::min(version, source->getMetadataVersion());
         part->setColumns(part->getColumns(), part->getSerializationInfos(), version);
     }
+    const String part_generation = toString(UUIDHelpers::generateV4());
     record.metadata_version = part->getMetadataVersion();
     record.merged_by = intention.id;
     record.attempt = attempt;
+    record.generation = part_generation;
+
+    /// G05: persist the exact sources of a pure merge for `prefer_warmed_unmerged_parts_seconds` (only when the
+    /// merged part and all sources are indistinguishable for a read; any doubt leaves the fields empty and the
+    /// result never falls back to its sources).
+    bool prefer_sources_eligible = !is_mutation
+        && intention.merge_type == static_cast<UInt8>(MergeType::Regular)
+        && !intention.final && !intention.cleanup && !intention.deduplicate
+        && !metadata_snapshot->hasAnyTTL()
+        && intention.patch_parts.empty()
+        && !part->info.isPatch()
+        && intention.sources.size() >= 2
+        && intention.sources.size() <= 1024
+        && intention_state.source_records.size() == intention.sources.size()
+        && claimed->future_part->parts.size() == intention.sources.size()
+        && intention_state.partition_czxid != 0
+        && !part->hasLightweightDelete();
+    Strings source_generations;
+    if (prefer_sources_eligible)
+    {
+        source_generations.reserve(intention.sources.size());
+        for (size_t i = 0; i < intention.sources.size(); ++i)
+        {
+            const auto & source = claimed->future_part->parts[i];
+            if (source->name != intention.sources[i].name
+                || source->info.isPatch() || source->isProjectionPart() || source->hasLightweightDelete()
+                || source->getMetadataVersion() != part->getMetadataVersion()
+                || source->info.mutation != part->info.mutation
+                || intention.sources[i].czxid <= 0
+                || intention_state.source_records[i].empty())
+            {
+                prefer_sources_eligible = false;
+                break;
+            }
+            const auto source_record = StorageSharedMergeTree::PartRecord::parse(intention_state.source_records[i]);
+            if (source_record.generation.empty() || source_record.metadata_version != part->getMetadataVersion())
+            {
+                prefer_sources_eligible = false;
+                break;
+            }
+            source_generations.push_back(source_record.generation);
+        }
+    }
+    if (prefer_sources_eligible)
+    {
+        record.merge_sources.reserve(intention.sources.size());
+        record.merge_source_generations.reserve(intention.sources.size());
+        record.merge_source_record_czxids.reserve(intention.sources.size());
+        for (size_t i = 0; i < intention.sources.size(); ++i)
+        {
+            record.merge_sources.push_back(intention.sources[i].name);
+            record.merge_source_generations.push_back(std::move(source_generations[i]));
+            record.merge_source_record_czxids.push_back(toString(intention.sources[i].czxid));
+        }
+        record.merge_sources_instance = intention_state.partition_czxid;
+        if (record.toString().size() > 8192)
+        {
+            record.merge_sources.clear();
+            record.merge_source_generations.clear();
+            record.merge_source_record_czxids.clear();
+            record.merge_sources_instance = 0;
+        }
+    }
     ops.emplace_back(zkutil::makeCreateRequest(partition_path / part->name, record.toString(), zkutil::CreateMode::Persistent));
     {
         /// The sources leave the set of parts: a batch of `outdated_parts` (design 6.1), read by OutdatedPartsQuorumThread.
@@ -648,6 +716,11 @@ void SharedMergeTreeMergeMutateTask::commit()
         {
             transaction.commit();
             local_part_committed = true;
+            storage.notePartIdentity(part, StorageSharedMergeTree::LocalPartIdentity{
+                .partition_instance_czxid = intention_state.partition_czxid,
+                .generation = part_generation,
+                .record_czxid = 0,
+            });
         }
         catch (...)
         {

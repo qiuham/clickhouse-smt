@@ -205,6 +205,8 @@ QueryPipeline StorageSharedMergeTree::updateLightweightInTask(const MutationComm
     auto partitions = std::make_shared<PartitionIdToMaxBlock>(holder.block_numbers.begin(), holder.block_numbers.end());
     context_copy->setPartitionIdToMaxBlock(getStorageID().uuid, std::move(partitions));
     context_copy->setSetting("max_parallel_replicas", Field(1));
+    context_copy->setSetting("ignore_cold_parts_seconds", Field(0));
+    context_copy->setSetting("prefer_warmed_unmerged_parts_seconds", Field(0));
 
     /// The snapshot of the shared storage taken before the wait may predate the writes that arrived during it.
     discardSharedStorageSnapshot(context_copy);
@@ -304,6 +306,8 @@ bool StorageSharedMergeTree::retryLightweightUpdateOnce(
     auto partitions = std::make_shared<PartitionIdToMaxBlock>(holder.block_numbers.begin(), holder.block_numbers.end());
     context_copy->setPartitionIdToMaxBlock(getStorageID().uuid, std::move(partitions));
     context_copy->setSetting("max_parallel_replicas", Field(1));
+    context_copy->setSetting("ignore_cold_parts_seconds", Field(0));
+    context_copy->setSetting("prefer_warmed_unmerged_parts_seconds", Field(0));
     auto [pipeline, patch_metadata] = updateLightweightImpl(commands, context_copy, &holder.metadata_version);
     auto sink = std::make_shared<SharedMergeTreeSinkPatch>(*this, std::move(patch_metadata), std::move(holder), commands, context_copy, /*allow_retry=*/ true);
     pipeline.complete(std::move(sink));

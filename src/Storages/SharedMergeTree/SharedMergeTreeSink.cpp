@@ -115,6 +115,8 @@ struct CommitState
     PublishState publish = PublishState::NotSent;
     /// The czxid of `{table}/parts/<partition>` when the part was prepared.
     int64_t partition_czxid = 0;
+    /// G05: the record identity of this part, generated when the final name is prepared.
+    String generation;
 
     std::vector<DeduplicationHash> conflicts;
 };
@@ -707,6 +709,7 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
 
                 if (!storage.addPartUnderFinalName(part, transaction))
                     throw Exception(ErrorCodes::LOGICAL_ERROR, "New part {} is covered by an existing part", part->name);
+                state.generation = toString(UUIDHelpers::generateV4());
                 state.prepared = true;
                 fiu_do_on(FailPoints::smt_add_part_sleep_after_add_before_commit, { sleepForSeconds(5); });
                 return true;
@@ -765,8 +768,11 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
                 /// fails here (and not at the creation of the record below).
                 const size_t partition_check_idx = ops.size();
                 ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(partition_path, -1, state.partition_czxid));
+                StorageSharedMergeTree::PartRecord part_record;
+                part_record.metadata_version = part->getMetadataVersion();
+                part_record.generation = state.generation;
                 ops.emplace_back(zkutil::makeCreateRequest(
-                    partition_path / part->name, StorageSharedMergeTree::PartRecord{.metadata_version = part->getMetadataVersion(), .locked_by = {}, .merged_by = {}, .attempt = {}}.toString(), zkutil::CreateMode::Persistent));
+                    partition_path / part->name, part_record.toString(), zkutil::CreateMode::Persistent));
                 /// Notifications only, without versions (design 3.4).
                 ops.emplace_back(zkutil::makeSetRequest(partition_path, "", -1));
                 ops.emplace_back(zkutil::makeSetRequest(table_path / "virtual_parts", "", -1));
@@ -1040,6 +1046,11 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
             /// Before the part becomes active: an update that read an older state must not remove it.
             storage.parts_updater.noteLocalCommit(part->name, partition_id_of_part, state.partition_czxid);
             transaction.commit();
+            storage.notePartIdentity(part, StorageSharedMergeTree::LocalPartIdentity{
+                .partition_instance_czxid = state.partition_czxid,
+                .generation = state.generation,
+                .record_czxid = 0,
+            });
             /// A new part may make a merge (as RMT schedules merge selection after an insert).
             storage.merge_selecting_task.trigger();
             return {CommitOutcome::Committed, {}, true};

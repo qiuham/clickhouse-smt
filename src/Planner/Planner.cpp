@@ -98,6 +98,7 @@
 #include <Planner/PlannerWindowFunctions.h>
 #include <Planner/Utils.h>
 #include <base/types.h>
+#include <unordered_set>
 
 
 namespace ProfileEvents
@@ -113,6 +114,8 @@ namespace Setting
 {
     extern const SettingsMap additional_table_filters;
     extern const SettingsBool use_query_cache;
+    extern const SettingsInt64 ignore_cold_parts_seconds;
+    extern const SettingsInt64 prefer_warmed_unmerged_parts_seconds;
     extern const SettingsUInt64 aggregation_in_order_max_block_bytes;
     extern const SettingsUInt64 aggregation_memory_efficient_merge_threads;
     extern const SettingsUInt64 allow_experimental_parallel_reading_from_replicas;
@@ -2364,14 +2367,58 @@ void Planner::buildPlanForUnionNode()
 /// executed by a replica as part of a distributed query). Caching in those kinds would write/read
 /// per-replica or per-internal entries that the outer query already manages or that bypass the
 /// safety gate `executeQuery` applies via `Context::setCanUseQueryResultCache`.
+static bool subtreeUsesColdReadSettings(const IQueryTreeNode & node, std::unordered_set<const IQueryTreeNode *> & visited)
+{
+    if (!visited.insert(&node).second)
+        return false;
+
+    const Settings * node_settings = nullptr;
+    if (const auto * query_node = dynamic_cast<const QueryNode *>(&node))
+    {
+        if (!query_node->getContext())
+            return true;
+        node_settings = &query_node->getContext()->getSettingsRef();
+    }
+    else if (const auto * union_node = dynamic_cast<const UnionNode *>(&node))
+    {
+        if (!union_node->getContext())
+            return true;
+        node_settings = &union_node->getContext()->getSettingsRef();
+    }
+
+    if (node_settings
+        && ((*node_settings)[Setting::ignore_cold_parts_seconds] > 0
+            || (*node_settings)[Setting::prefer_warmed_unmerged_parts_seconds] > 0))
+        return true;
+
+    for (const auto & child : node.getChildren())
+        if (child && subtreeUsesColdReadSettings(*child, visited))
+            return true;
+    return false;
+}
+
 static bool shouldUseQueryCacheForSubquery(
     const QueryNode & query_node, bool outer_can_use_cache, const Settings & settings, bool is_subquery, const ContextPtr & query_context)
 {
+    if (!query_context)
+        return false;
+
     /// Gate every Planner-level cache use by the query kind, so explicit `SETTINGS use_query_cache`
     /// on a subquery cannot bypass the safety check that `executeQuery` performs for the outer query.
     if (query_context->isInternalQuery()
         || query_context->getClientInfo().query_kind != ClientInfo::QueryKind::INITIAL_QUERY)
         return false;
+
+    /// G05: a cold-read setting anywhere in this query subtree makes its result depend on the part temperatures /
+    /// age, so it cannot be cached (including a middle subquery that explicitly enables `use_query_cache` around
+    /// an inner cold-reading subquery). A missing node context is treated as not cacheable.
+    if (!query_node.getContext())
+        return false;
+    {
+        std::unordered_set<const IQueryTreeNode *> visited;
+        if (subtreeUsesColdReadSettings(query_node, visited))
+            return false;
+    }
 
     /// Only check explicit per-node `use_query_cache` for actual subqueries.
     /// For the top-level query, this setting is handled by `executeQuery` (with `is_subquery = false` key).

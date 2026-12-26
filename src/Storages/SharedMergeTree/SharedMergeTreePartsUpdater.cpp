@@ -1462,7 +1462,8 @@ void SharedMergeTreePartsUpdater::forgetLoaded(const std::vector<CatchUpPlan::Pa
 }
 
 MergeTreeData::MutableDataPartPtr SharedMergeTreePartsUpdater::loadPart(
-    const String & partition_id, const String & name, const String & record, int64_t record_czxid, bool startup)
+    const String & partition_id, const String & name, const String & record, int64_t record_czxid, bool startup,
+    int64_t partition_czxid)
 {
     CurrentMetrics::Increment fetch_metric(CurrentMetrics::SharedMergeTreeFetch);
     if (storage.isSnapshotMount())
@@ -1474,14 +1475,15 @@ MergeTreeData::MutableDataPartPtr SharedMergeTreePartsUpdater::loadPart(
     {
         std::map<String, String> file_overrides;
         if (storage.tryFetchPartMetadataFromPeers(partition_id, name, record, record_czxid, startup, file_overrides))
-            return storage.loadSharedPartObject(name, record, /*metadata_cache_updated=*/ false, &file_overrides);
+            return storage.loadSharedPartObject(name, record, /*metadata_cache_updated=*/ false, &file_overrides,
+                partition_czxid, record_czxid);
     }
     setFetchSource(name, record_czxid, "disk");
     bool metadata_cache_updated = false;
     if (storage.tryLoadMetadataCacheHint(partition_id, name, record, record_czxid))
         metadata_cache_updated = true;
     ProfileEvents::increment(ProfileEvents::SharedMergeTreeDataPartsFetchFromS3);
-    return storage.loadSharedPartObject(name, record, metadata_cache_updated, nullptr);
+    return storage.loadSharedPartObject(name, record, metadata_cache_updated, nullptr, partition_czxid, record_czxid);
 }
 
 bool SharedMergeTreePartsUpdater::installPart(
@@ -1561,14 +1563,15 @@ SharedMergeTreePartsUpdater::CatchUpResult SharedMergeTreePartsUpdater::schedule
                 continue;
 
             const String partition_id = partition.partition_id;
-            auto job = [this, part, partition_id, guard = std::move(acquired.guard)]() -> bool
+            const int64_t partition_czxid = partition.state ? partition.state->stat.czxid : 0;
+            auto job = [this, part, partition_id, partition_czxid, guard = std::move(acquired.guard)]() -> bool
             {
                 /// The thread-local component does not follow the job into the fetches executor (as `local_component_guard`
                 /// of StorageReplicatedMergeTree).
                 auto local_component_guard = Coordination::setCurrentComponent("SharedMergeTreePartsUpdater::loadPart");
                 try
                 {
-                    guard->finish(loadPart(partition_id, part.name, part.value, part.record_czxid, /*startup=*/ false));
+                    guard->finish(loadPart(partition_id, part.name, part.value, part.record_czxid, /*startup=*/ false, partition_czxid));
                     return true;
                 }
                 catch (...)
@@ -1669,7 +1672,8 @@ SharedMergeTreePartsUpdater::UpdateResult SharedMergeTreePartsUpdater::catchUpLo
                         MergeTreeData::MutableDataPartPtr loaded;
                         try
                         {
-                            loaded = loadPart(partition.partition_id, part.name, part.value, part.record_czxid, startup);
+                            loaded = loadPart(partition.partition_id, part.name, part.value, part.record_czxid, startup,
+                                partition.state ? partition.state->stat.czxid : 0);
                         }
                         catch (...)
                         {
