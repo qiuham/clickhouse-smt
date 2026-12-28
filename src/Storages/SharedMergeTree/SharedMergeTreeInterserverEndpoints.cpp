@@ -24,7 +24,25 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/getKeeperMetadataStorage.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/DiskObjectStorageMetadata.h>
 #include <IO/ReadBufferFromFileBase.h>
+#include <Storages/MergeTree/IMergeTreeDataPart.h>
+#include <Storages/MergeTree/MergeTreeData.h>
+#include <Storages/MergeTree/MergeTreeDataFormatVersion.h>
+#include <Storages/MergeTree/MergeTreeIndexGranularityAdaptive.h>
+#include <Storages/MergeTree/MergeTreeIndexGranularityConstant.h>
+#include <Storages/MergeTree/MergeTreePartition.h>
+#include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
+#include <Storages/StorageInMemoryMetadata.h>
+#include <Storages/KeyDescription.h>
+#include <DataTypes/IDataType.h>
+#include <DataTypes/DataTypeNullable.h>
+#include <DataTypes/Serializations/SerializationInfo.h>
+#include <Compression/ICompressionCodec.h>
+#include <Formats/FormatSettings.h>
+#include <IO/HashingWriteBuffer.h>
+#include <IO/WriteBufferFromString.h>
 #include <filesystem>
+#include <limits>
+#include <set>
 
 
 namespace ProfileEvents
@@ -413,10 +431,7 @@ namespace
 {
 constexpr auto PARTS_UPDATE_LEADER_PROTOCOL_VERSION = "1";
 constexpr auto METADATA_HINT_PROTOCOL_VERSION = "1";
-constexpr auto PART_FETCH_PROTOCOL_VERSION = "1";
-constexpr size_t MAX_PART_FETCH_FILE_BYTES = 16 * 1024 * 1024;
-constexpr size_t MAX_PART_FETCH_TOTAL_BYTES = 64 * 1024 * 1024;
-constexpr size_t MAX_PART_FETCH_FILES = 10000;
+constexpr auto PART_FETCH_PROTOCOL_VERSION = "2";
 
 void writeStatFields(const Coordination::Stat & stat, WriteBuffer & out)
 {
@@ -456,6 +471,561 @@ MetadataStorageFromKeeper * getKeeperMetadataStorage(const StorageSharedMergeTre
 {
     return DB::getKeeperMetadataStorage(storage.getSharedDisk());
 }
+}
+
+namespace
+{
+
+bool partFetchChecksumMatches(const MergeTreeDataPartChecksum & checksum, const String & content)
+{
+    if (checksum.file_size != content.size() || checksum.is_compressed)
+        return false;
+    WriteBufferFromOwnString sink;
+    HashingWriteBuffer hashing(sink);
+    if (!content.empty())
+        hashing.write(content.data(), content.size());
+    /// Finalize before getHash(), like the writers that compute checksums: a WriteBuffer destructor asserts that it was
+    /// finalized or cancelled.
+    hashing.finalize();
+    auto hash = hashing.getHash();
+    return hash.low64 == checksum.file_hash.low64 && hash.high64 == checksum.file_hash.high64;
+}
+
+struct PartFetchMetadataGenerator
+{
+    const IMergeTreeDataPart & part;
+    PartFetchGeneratedMetadata & generated;
+
+    size_t total_bytes = 0;
+    std::set<String> generated_files;
+
+    bool reserveBudget(size_t bytes)
+    {
+        if (bytes > MAX_PART_FETCH_TOTAL_BYTES || total_bytes > MAX_PART_FETCH_TOTAL_BYTES - bytes)
+            return false;
+        total_bytes += bytes;
+        return true;
+    }
+
+    bool addFile(String name, String content)
+    {
+        if (content.size() > MAX_PART_FETCH_FILE_BYTES || generated.files.size() >= MAX_PART_FETCH_FILES)
+            return false;
+        if (const auto it = part.checksums.files.find(name); it != part.checksums.files.end()
+            && !partFetchChecksumMatches(it->second, content))
+            return false;
+        if (!reserveBudget(content.size()))
+            return false;
+        generated_files.insert(name);
+        generated.files.push_back(PartFetchFile{.relative_path = std::move(name), .content = std::move(content)});
+        return true;
+    }
+
+    bool generateCommonFiles()
+    {
+        const auto metadata_snapshot = part.getMetadataSnapshot();
+        if (!metadata_snapshot)
+            return false;
+
+        if (part.uuid != UUIDHelpers::Nil)
+        {
+            WriteBufferFromOwnString out;
+            writeUUIDText(part.uuid, out);
+            if (!addFile("uuid.txt", out.str()))
+                return false;
+        }
+
+        {
+            WriteBufferFromOwnString out;
+            part.getColumns().writeText(out);
+            if (!addFile("columns.txt", out.str()))
+                return false;
+        }
+
+        if (!part.getColumnsSubstreams().empty())
+        {
+            WriteBufferFromOwnString out;
+            part.getColumnsSubstreams().writeText(out);
+            if (!addFile("columns_substreams.txt", out.str()))
+                return false;
+        }
+
+        {
+            WriteBufferFromOwnString out;
+            writeIntText(part.rows_count, out);
+            if (!addFile("count.txt", out.str()))
+                return false;
+        }
+
+        if (!part.storage.storesMetadataVersionInPartAttributes())
+        {
+            WriteBufferFromOwnString out;
+            writeIntText(part.getMetadataVersion(), out);
+            if (!addFile("metadata_version.txt", out.str()))
+                return false;
+        }
+
+        if (part.getSerializationInfos().needsPersistence())
+        {
+            WriteBufferFromOwnString out;
+            part.getSerializationInfos().writeJSON(out);
+            if (!addFile("serialization.json", out.str()))
+                return false;
+        }
+
+        if (!part.default_codec)
+            return false;
+
+        {
+            WriteBufferFromOwnString out;
+            writeText(part.default_codec->getFullCodecDesc()->formatWithSecretsOneLine(), out);
+            if (!addFile("default_compression_codec.txt", out.str()))
+                return false;
+        }
+
+        if (!part.invalidated_system_columns.empty())
+        {
+            WriteBufferFromOwnString out;
+            IMergeTreeDataPart::writeInvalidatedSystemColumns(out, part.invalidated_system_columns);
+            if (!addFile(IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME, out.str()))
+                return false;
+        }
+
+        if (!part.ttl_infos.empty())
+        {
+            WriteBufferFromOwnString out;
+            part.ttl_infos.write(out);
+            if (!addFile("ttl.txt", out.str()))
+                return false;
+        }
+
+        return true;
+    }
+
+    bool generatePartition()
+    {
+        const auto metadata_snapshot = part.getMetadataSnapshot();
+        if (part.storage.format_version < MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING)
+            return true;
+        if (!metadata_snapshot->hasPartitionKey())
+            return true;
+        const auto partition_key = MergeTreePartition::adjustPartitionKey(metadata_snapshot, part.storage.getContext());
+        const auto & sample_block = partition_key.sample_block;
+        if (sample_block.empty())
+            return true;
+        if (part.partition.value.size() != sample_block.columns())
+            return false;
+        WriteBufferFromOwnString out;
+        for (size_t i = 0; i < sample_block.columns(); ++i)
+        {
+            const auto & column = sample_block.getByPosition(i);
+            column.type->getDefaultSerialization()->serializeBinary(part.partition.value[i], out, {});
+        }
+        return addFile("partition.dat", out.str());
+    }
+
+    bool generateMinMax()
+    {
+        bool has_minmax_checksum = false;
+        for (const auto & [file_name, _] : part.checksums.files)
+        {
+            if (file_name.starts_with("minmax_") && file_name.ends_with(".idx"))
+            {
+                has_minmax_checksum = true;
+                break;
+            }
+        }
+        if (!has_minmax_checksum)
+            return true;
+
+        const auto minmax = part.tryGetMinMaxIndex();
+        if (!minmax || !minmax->initialized)
+            return false;
+
+        const auto metadata_snapshot = part.getMetadataSnapshot();
+        const auto data_settings = part.storage.getSettings();
+        const auto minmax_columns = MergeTreeData::getMinMaxColumns(*metadata_snapshot, data_settings);
+
+        struct MinMaxFile
+        {
+            size_t index;
+            DataTypePtr type;
+        };
+        std::map<String, MinMaxFile> files_by_name;
+        size_t column_index = 0;
+        for (const auto & column : minmax_columns)
+        {
+            /// Use the same resolution against `part.checksums` as MinMaxIndex::load(), so a part written with hashed
+            /// minmax file names still maps to the name the receiver will look up (agy #2).
+            String file_name = "minmax_"
+                + IMergeTreeDataPart::MinMaxIndex::getFileColumnName(column.name, part.checksums)
+                + ".idx";
+            files_by_name.emplace(std::move(file_name), MinMaxFile{.index = column_index, .type = column.type});
+            ++column_index;
+        }
+
+        for (const auto & [file_name, _] : part.checksums.files)
+        {
+            if (!file_name.starts_with("minmax_") || !file_name.ends_with(".idx"))
+                continue;
+            auto it = files_by_name.find(file_name);
+            if (it == files_by_name.end())
+                return false;
+            const auto & file = it->second;
+            if (file.index >= minmax->hyperrectangle.size())
+                return false;
+            if (!isNullableOrLowCardinalityNullable(file.type)
+                && (minmax->hyperrectangle[file.index].left.isNull() || minmax->hyperrectangle[file.index].right.isNull()))
+                return false;
+            WriteBufferFromOwnString out;
+            auto serialization = file.type->getDefaultSerialization();
+            serialization->serializeBinary(minmax->hyperrectangle[file.index].left, out, {});
+            serialization->serializeBinary(minmax->hyperrectangle[file.index].right, out, {});
+            if (!addFile(file_name, out.str()))
+                return false;
+        }
+        return true;
+    }
+
+    bool generateChecksums()
+    {
+        WriteBufferFromOwnString out;
+        part.checksums.write(out);
+        return addFile("checksums.txt", out.str());
+    }
+
+    bool generateStorageAndGranularity()
+    {
+        generated.storage_type = static_cast<uint8_t>(part.getDataPartStorage().getType().getValue());
+        if (generated.storage_type == static_cast<uint8_t>(MergeTreeDataPartStorageType::Packed))
+        {
+#if CLICKHOUSE_CLOUD
+            const auto * packed = dynamic_cast<const DataPartStorageOnDiskPacked *>(&part.getDataPartStorage());
+            if (!packed)
+                return false;
+            WriteBufferFromOwnString out_aux;
+            packed->serializeAuxiliaryInfo(out_aux);
+            generated.auxiliary_info = out_aux.str();
+            if (generated.auxiliary_info.empty() || !reserveBudget(generated.auxiliary_info.size()))
+                return false;
+#else
+            return false;
+#endif
+        }
+        else if (generated.storage_type == static_cast<uint8_t>(MergeTreeDataPartStorageType::Full))
+        {
+            generated.auxiliary_info.clear();
+        }
+        else
+        {
+            return false;
+        }
+
+        if (!part.index_granularity)
+            return false;
+        generated.index_granularity = encodePartFetchIndexGranularity(*part.index_granularity);
+        if (generated.index_granularity.empty() || !reserveBudget(generated.index_granularity.size()))
+            return false;
+        return true;
+    }
+
+    bool generatePrimaryIndex()
+    {
+        const auto metadata_snapshot = part.getMetadataSnapshot();
+        const auto & primary_key = metadata_snapshot->getPrimaryKey();
+        const size_t key_size = primary_key.column_names.size();
+        generated.primary_index_present = true;
+        generated.primary_index_columns = 0;
+        generated.primary_index.clear();
+        if (key_size == 0)
+            return true;
+
+        const auto loaded_index = part.tryGetIndex();
+        if (!loaded_index || !part.index_granularity)
+            return false;
+        const size_t marks_count = part.index_granularity->getMarksCount();
+        const size_t columns = loaded_index->size();
+        if (columns > key_size || (marks_count > 0 && columns == 0))
+            return false;
+        for (size_t j = 0; j < columns; ++j)
+            if (!(*loaded_index)[j] || (*loaded_index)[j]->size() != marks_count)
+                return false;
+        if (columns == 0)
+            return true;
+
+        WriteBufferFromOwnString out_index;
+        FormatSettings format_settings;
+        for (size_t i = 0; i < marks_count; ++i)
+        {
+            for (size_t j = 0; j < columns; ++j)
+                primary_key.data_types[j]->getDefaultSerialization()->serializeBinary(*(*loaded_index)[j], i, out_index, format_settings);
+        }
+        generated.primary_index = out_index.str();
+        generated.primary_index_columns = static_cast<UInt32>(columns);
+        if (generated.primary_index_columns != columns)
+            return false;
+        return reserveBudget(generated.primary_index.size());
+    }
+
+    bool run()
+    {
+        /// Projection parts have their own metadata and patch parts need source_parts.dat loaded before their metadata
+        /// snapshot exists (openai #1): reject before getMetadataSnapshot() so the patch metadata path is never entered.
+        if (part.hasProjection() || part.info.isPatch())
+            return false;
+        const auto metadata_snapshot = part.getMetadataSnapshot();
+        if (!metadata_snapshot)
+            return false;
+        for (const auto & [file_name, _] : part.checksums.files)
+        {
+            if (file_name.empty() || file_name.contains('/') || file_name.contains('\\') || file_name.contains(".."))
+                return false;
+        }
+        if (!generateCommonFiles())
+            return false;
+        if (!generatePartition())
+            return false;
+        if (!generateMinMax())
+            return false;
+        if (!generateStorageAndGranularity())
+            return false;
+        if (!generatePrimaryIndex())
+            return false;
+        if (!generateChecksums())
+            return false;
+        /// Every in-memory metadata file listed by the real checksums must have been generated. `primary.idx`/`primary.cidx`
+        /// are represented by the structured primary index instead; any other omission means the part cannot be served
+        /// completely from memory and the receiver must load it from the shared disk as a whole.
+        for (const auto & [file_name, _] : part.checksums.files)
+        {
+            if (!isPartInMemoryDataFile(file_name))
+                continue;
+            if (file_name == "primary.idx" || file_name == "primary.cidx")
+                continue;
+            if (!generated_files.contains(file_name))
+                return false;
+        }
+        return true;
+    }
+};
+
+void writePartFetchSizedString(WriteBuffer & out, std::string_view name, const String & value)
+{
+    out << name << ": " << value.size() << "\n";
+    if (!value.empty())
+        out.write(value.data(), value.size());
+}
+
+PartFetchResponse readPartFetchResponseBody(ReadBuffer & in)
+{
+    PartFetchResponse response;
+    UInt32 found = 0;
+    UInt32 storage_type = 0;
+    size_t files = 0;
+    in >> "found: " >> found >> "\n"
+        >> "source_generation: " >> response.source_generation >> "\n"
+        >> "storage_type: " >> storage_type >> "\n"
+        >> "files: " >> files >> "\n";
+    if (files > MAX_PART_FETCH_FILES)
+        throw Exception(ErrorCodes::INCORRECT_DATA, "Too many files in a part fetch response: {}", files);
+    if (storage_type > 255)
+        throw Exception(ErrorCodes::INCORRECT_DATA, "Invalid storage type in a part fetch response: {}", storage_type);
+    response.found = found != 0;
+    response.storage_type = static_cast<uint8_t>(storage_type);
+    response.files.reserve(files);
+    size_t total_bytes = 0;
+    for (size_t i = 0; i < files; ++i)
+    {
+        PartFetchFile file;
+        size_t size = 0;
+        in >> escape >> file.relative_path >> "\t" >> size >> "\n";
+        if (file.relative_path.size() > 4096 || size > MAX_PART_FETCH_FILE_BYTES
+            || total_bytes + size > MAX_PART_FETCH_TOTAL_BYTES)
+            throw Exception(ErrorCodes::INCORRECT_DATA, "Too many bytes in a part fetch response: {}", total_bytes + size);
+        total_bytes += size;
+        file.content.resize(size);
+        if (size)
+            in.readStrict(file.content.data(), size);
+        response.files.push_back(std::move(file));
+    }
+
+    auto read_sized = [&](const char * name_prefix, String & target)
+    {
+        size_t size = 0;
+        in >> name_prefix >> size >> "\n";
+        if (size > MAX_PART_FETCH_TOTAL_BYTES || total_bytes > MAX_PART_FETCH_TOTAL_BYTES - size)
+            throw Exception(ErrorCodes::INCORRECT_DATA, "Too many bytes in a part fetch response: {}", total_bytes + size);
+        total_bytes += size;
+        target.resize(size);
+        if (size)
+            in.readStrict(target.data(), size);
+    };
+
+    UInt32 primary_index_present = 0;
+    in >> "primary_index_present: " >> primary_index_present >> "\n"
+        >> "primary_index_columns: " >> response.primary_index_columns >> "\n";
+    response.primary_index_present = primary_index_present != 0;
+    read_sized("primary_index_size: ", response.primary_index);
+    read_sized("auxiliary_info_size: ", response.auxiliary_info);
+    read_sized("index_granularity_size: ", response.index_granularity);
+    return response;
+}
+
+void writePartFetchResponseBody(const PartFetchResponse & response, WriteBuffer & out)
+{
+    out << "found: " << (response.found ? 1 : 0) << "\n"
+        << "source_generation: " << response.source_generation << "\n"
+        << "storage_type: " << static_cast<UInt32>(response.storage_type) << "\n"
+        << "files: " << response.files.size() << "\n";
+    for (const auto & file : response.files)
+    {
+        out << escape << file.relative_path << "\t" << file.content.size() << "\n";
+        if (!file.content.empty())
+            out.write(file.content.data(), file.content.size());
+    }
+    out << "primary_index_present: " << (response.primary_index_present ? 1 : 0) << "\n"
+        << "primary_index_columns: " << response.primary_index_columns << "\n";
+    writePartFetchSizedString(out, "primary_index_size", response.primary_index);
+    writePartFetchSizedString(out, "auxiliary_info_size", response.auxiliary_info);
+    writePartFetchSizedString(out, "index_granularity_size", response.index_granularity);
+}
+
+}
+
+String encodePartFetchIndexGranularity(const MergeTreeIndexGranularity & granularity)
+{
+    const size_t marks_count = granularity.getMarksCount();
+    if (marks_count > MAX_PART_FETCH_MARKS)
+        return {};
+
+    WriteBufferFromOwnString out;
+    if (const auto constant = granularity.getConstantGranularity())
+    {
+        const size_t num_without_final = granularity.getMarksCountWithoutFinal();
+        const bool has_final = granularity.hasFinalMark();
+        if (num_without_final > marks_count || num_without_final + (has_final ? 1 : 0) != marks_count)
+            return {};
+        if (marks_count == 0)
+        {
+            writeBinaryLittleEndian(static_cast<UInt8>('A'), out);
+            writeBinaryLittleEndian(static_cast<UInt64>(0), out);
+            return out.str();
+        }
+        if (*constant == 0 && num_without_final > 0)
+            return {};
+        const size_t last_mark_rows = num_without_final ? granularity.getMarkRows(num_without_final - 1) : 0;
+        if (num_without_final > 1
+            && *constant > (std::numeric_limits<UInt64>::max() - last_mark_rows) / (num_without_final - 1))
+            return {};
+        if (num_without_final > 1
+            && static_cast<UInt64>(*constant) * (num_without_final - 1) + last_mark_rows > std::numeric_limits<size_t>::max())
+            return {};
+        writeBinaryLittleEndian(static_cast<UInt8>('C'), out);
+        writeBinaryLittleEndian(static_cast<UInt64>(*constant), out);
+        writeBinaryLittleEndian(static_cast<UInt64>(num_without_final), out);
+        writeBinaryLittleEndian(static_cast<UInt64>(has_final ? 1 : 0), out);
+        writeBinaryLittleEndian(static_cast<UInt64>(last_mark_rows), out);
+        return out.str();
+    }
+
+    writeBinaryLittleEndian(static_cast<UInt8>('A'), out);
+    writeBinaryLittleEndian(static_cast<UInt64>(marks_count), out);
+    for (size_t i = 0; i < marks_count; ++i)
+        writeBinaryLittleEndian(static_cast<UInt64>(granularity.getMarkRows(i)), out);
+    return out.str();
+}
+
+MergeTreeIndexGranularityPtr decodePartFetchIndexGranularity(const String & data)
+{
+    try
+    {
+        ReadBufferFromString in(data);
+        UInt8 tag = 0;
+        readBinaryLittleEndian(tag, in);
+        if (tag == 'A')
+        {
+            UInt64 count = 0;
+            readBinaryLittleEndian(count, in);
+            if (count > MAX_PART_FETCH_MARKS || count > (data.size() - 9) / sizeof(UInt64))
+                return nullptr;
+            std::vector<size_t> partial_sums;
+            partial_sums.reserve(static_cast<size_t>(count));
+            size_t sum = 0;
+            bool zero_seen = false;
+            for (size_t i = 0; i < count; ++i)
+            {
+                UInt64 rows = 0;
+                readBinaryLittleEndian(rows, in);
+                if (rows > std::numeric_limits<size_t>::max() - sum)
+                    return nullptr;
+                /// Only trailing marks (the final mark) may have zero rows (openai #2).
+                if (rows == 0)
+                    zero_seen = true;
+                else if (zero_seen)
+                    return nullptr;
+                sum += static_cast<size_t>(rows);
+                partial_sums.push_back(sum);
+            }
+            if (!in.eof())
+                return nullptr;
+            return std::make_shared<MergeTreeIndexGranularityAdaptive>(partial_sums);
+        }
+        if (tag == 'C')
+        {
+            UInt64 constant = 0;
+            UInt64 num_without_final = 0;
+            UInt64 has_final = 0;
+            UInt64 last_mark_rows = 0;
+            readBinaryLittleEndian(constant, in);
+            readBinaryLittleEndian(num_without_final, in);
+            readBinaryLittleEndian(has_final, in);
+            readBinaryLittleEndian(last_mark_rows, in);
+            if (!in.eof() || has_final > 1 || num_without_final > MAX_PART_FETCH_MARKS)
+                return nullptr;
+            const UInt64 marks = num_without_final + has_final;
+            if (marks == 0 || marks > MAX_PART_FETCH_MARKS)
+                return nullptr;
+            if (num_without_final > 0 && constant == 0)
+                return nullptr;
+            if (num_without_final == 0 && last_mark_rows != 0)
+                return nullptr;
+            if (num_without_final > 1
+                && constant > (std::numeric_limits<UInt64>::max() - last_mark_rows) / (num_without_final - 1))
+                return nullptr;
+            const UInt64 total_rows = num_without_final > 1
+                ? constant * (num_without_final - 1) + last_mark_rows
+                : last_mark_rows;
+            if (total_rows > std::numeric_limits<size_t>::max())
+                return nullptr;
+            /// fixFromRowsCount computes rows_count + constant - 1: keep that addition from wrapping (agy #4).
+            if (constant > std::numeric_limits<size_t>::max() - total_rows)
+                return nullptr;
+            return std::make_shared<MergeTreeIndexGranularityConstant>(
+                static_cast<size_t>(constant),
+                static_cast<size_t>(last_mark_rows),
+                static_cast<size_t>(num_without_final),
+                has_final != 0);
+        }
+    }
+    catch (...)
+    {
+    }
+    return nullptr;
+}
+
+bool generatePartFetchMetadataFromMemory(const IMergeTreeDataPart & part, PartFetchGeneratedMetadata & out)
+{
+    out = {};
+    try
+    {
+        PartFetchMetadataGenerator generator{part, out};
+        return generator.run();
+    }
+    catch (...)
+    {
+        out = {};
+        return false;
+    }
 }
 
 void SharedMergeTreePartsUpdateLeaderEndpoint::processQuery(const HTMLForm & params, ReadBufferPtr body, WriteBuffer & out, HTTPServerResponse &)
@@ -640,96 +1210,57 @@ void SharedMergeTreeDataPartsFetchEndpoint::processQuery(const HTMLForm & params
           >> "metadata_version: " >> request.metadata_version >> "\n"
           >> "expected_generation: " >> request.expected_generation >> "\n";
 
-    /// Pure in-memory endpoint: every check below is against the local virtual-part view and the generation of this replica; a
-    /// miss returns found=0 without any Keeper read. The small metadata/index file contents are sent raw; nothing is
-    /// written into the receiver's metadata cache (its real Keeper metadata records stay untouched).
+    /// Pure in-memory endpoint: the active part object is selected in memory, bound to the exact record instance by
+    /// `partObjectMatchesRecord`, and every file/field is generated from the part's in-memory metadata (no Keeper and no
+    /// shared-disk read). Any part that cannot be served completely returns found=0; the receiver then loads it from S3.
     PartFetchResponse response;
     response.source_generation = storage.replica_generation.load();
-    auto * metadata_storage = getKeeperMetadataStorage(storage);
-    if (metadata_storage
-        && !storage.isTableReadOnly()
+    if (!storage.isTableReadOnly()
         && request.expected_generation != 0
-        && request.expected_generation == response.source_generation
-        && partRecordMatches(storage, request.partition_id, request.part_name, request.record_czxid, request.metadata_version))
+        && request.expected_generation == response.source_generation)
     {
-        const String part_path = fs::path(storage.getPartsRootOnDisk()) / request.part_name;
-        String serialized;
-        if (metadata_storage->exportCacheSubtree(part_path, serialized))
+        try
         {
-            /// The files of the part, relative to its directory: of its `blobs.list` node, or the file nodes under it.
-            Strings relative_paths;
-            const bool blobs_list = metadata_storage->listCachedBlobsListFiles(part_path, relative_paths);
-            MetadataStorageFromKeeperCache::Nodes nodes;
-            MetadataStorageFromKeeperCache::Children children;
-            try
+            auto partition = storage.parts_updater.getVirtualPartition(request.partition_id);
+            if (partition)
             {
-                if (!blobs_list)
-                    MetadataStorageFromKeeperCache::deserializeDescription(serialized, nodes, children);
-            }
-            catch (...)
-            {
-                nodes.clear();
-            }
-            const String part_keeper_path = metadata_storage->keeperPath(part_path);
-            auto disk = storage.getSharedDisk();
-            auto read_settings = storage.getContext()->getReadSettings();
-            size_t total_bytes = 0;
-            if (!blobs_list)
-            {
-                for (const auto & [keeper_path, node] : nodes)
+                auto record_it = partition->records.find(request.part_name);
+                if (record_it != partition->records.end() && record_it->second.stat.czxid == request.record_czxid)
                 {
-                    if (keeper_path == part_keeper_path || !keeper_path.starts_with(part_keeper_path + "/"))
-                        continue;
-                    if (!node.data || node.data->empty())
-                        continue;
-                    relative_paths.push_back(keeper_path.substr(part_keeper_path.size() + 1));
+                    const auto parsed_record = StorageSharedMergeTree::PartRecord::parse(record_it->second.value);
+                    if (parsed_record.metadata_version == request.metadata_version)
+                    {
+                        auto part = storage.getPartIfExists(request.part_name, {MergeTreeData::DataPartState::Active});
+                        if (part
+                            && storage.partObjectMatchesRecord(
+                                part, request.partition_id, request.part_name, request.record_czxid, parsed_record))
+                        {
+                            PartFetchGeneratedMetadata generated;
+                            if (generatePartFetchMetadataFromMemory(*part, generated))
+                            {
+                                response.found = true;
+                                response.storage_type = generated.storage_type;
+                                response.files = std::move(generated.files);
+                                response.auxiliary_info = std::move(generated.auxiliary_info);
+                                response.index_granularity = std::move(generated.index_granularity);
+                                response.primary_index_present = generated.primary_index_present;
+                                response.primary_index_columns = generated.primary_index_columns;
+                                response.primary_index = std::move(generated.primary_index);
+                            }
+                        }
+                    }
                 }
             }
-            for (const auto & relative_path : relative_paths)
-            {
-                PartFetchFile file;
-                file.relative_path = relative_path;
-                /// In-memory metadata and index files only: the column data, the marks, the skip and inverted indexes and the
-                /// statistics stay on S3 (design 5.4). The sender and the receiver use the same whitelist.
-                if (!isPartInMemoryDataFile(file.relative_path))
-                    continue;
-                const String disk_path = part_path + "/" + file.relative_path;
-                size_t file_size = 0;
-                /// Check the cached real record's size BEFORE reading anything; a miss or a huge file simply stays on S3.
-                if (!metadata_storage->getCachedFileSize(disk_path, file_size))
-                    continue;
-                /// The total budget is spent, or the number of files is at the limit: nothing more is selected.
-                if (total_bytes >= MAX_PART_FETCH_TOTAL_BYTES || response.files.size() >= MAX_PART_FETCH_FILES)
-                    break;
-                /// One file too big, or it does not fit into what is left: skip it and look for smaller ones.
-                if (file_size > MAX_PART_FETCH_FILE_BYTES || total_bytes + file_size > MAX_PART_FETCH_TOTAL_BYTES)
-                    continue;
-                try
-                {
-                    auto buf = disk->readFile(disk_path, read_settings);
-                    readStringUntilEOF(file.content, *buf);
-                }
-                catch (...)
-                {
-                    continue;
-                }
-                if (file.content.size() != file_size)
-                    continue;
-                total_bytes += file.content.size();
-                response.files.push_back(std::move(file));
-            }
-            response.found = !response.files.empty();
+        }
+        catch (...)
+        {
+            /// A partially generated response must never be sent; found=0 lets the receiver use the shared disk.
+            response = PartFetchResponse{};
+            response.source_generation = storage.replica_generation.load();
         }
     }
 
-    out << "found: " << (response.found ? 1 : 0) << "\n"
-        << "source_generation: " << response.source_generation << "\n"
-        << "files: " << response.files.size() << "\n";
-    for (const auto & file : response.files)
-    {
-        out << escape << file.relative_path << "\t" << file.content.size() << "\n";
-        out.write(file.content.data(), file.content.size());
-    }
+    writePartFetchResponseBody(response, out);
 }
 
 PartFetchResponse SharedMergeTreeDataPartsFetchEndpoint::ask(
@@ -746,29 +1277,7 @@ PartFetchResponse SharedMergeTreeDataPartsFetchEndpoint::ask(
          << "metadata_version: " << request.metadata_version << "\n"
          << "expected_generation: " << request.expected_generation << "\n";
     auto in = postInterserverRequest(storage, getEndpointId(replica_path), address, PART_FETCH_PROTOCOL_VERSION, body.str());
-    PartFetchResponse response;
-    UInt32 found = 0;
-    size_t files = 0;
-    *in >> "found: " >> found >> "\n" >> "source_generation: " >> response.source_generation >> "\n" >> "files: " >> files >> "\n";
-    if (files > MAX_PART_FETCH_FILES)
-        throw Exception(ErrorCodes::INCORRECT_DATA, "Too many files in a part fetch response: {}", files);
-    response.found = found != 0;
-    response.files.reserve(files);
-    size_t total_bytes = 0;
-    for (size_t i = 0; i < files; ++i)
-    {
-        PartFetchFile file;
-        size_t size = 0;
-        *in >> escape >> file.relative_path >> "\t" >> size >> "\n";
-        if (size > MAX_PART_FETCH_FILE_BYTES || total_bytes + size > MAX_PART_FETCH_TOTAL_BYTES)
-            throw Exception(ErrorCodes::INCORRECT_DATA, "Too many bytes in a part fetch response: {}", total_bytes + size);
-        total_bytes += size;
-        file.content.resize(size);
-        if (size)
-            in->readStrict(file.content.data(), size);
-        response.files.push_back(std::move(file));
-    }
-    return response;
+    return readPartFetchResponseBody(*in);
 }
 
 }

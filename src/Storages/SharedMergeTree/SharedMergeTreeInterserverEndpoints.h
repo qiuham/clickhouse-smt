@@ -2,8 +2,10 @@
 
 #include <Interpreters/InterserverIOHandler.h>
 #include <Core/Types.h>
+#include <Storages/MergeTree/MergeTreeIndexGranularity.h>
 #include <Common/ZooKeeper/IKeeper.h>
 
+#include <map>
 #include <optional>
 #include <vector>
 
@@ -288,12 +290,63 @@ struct PartFetchFile
     String content;         /// Raw file content (small metadata / index file only).
 };
 
+/// The limits of a part fetch response, used by both the sender and the receiver (agy D1). Every generated file and the
+/// structured in-memory fields share the total budget; a part that does not fit is served from the shared disk instead.
+constexpr size_t MAX_PART_FETCH_FILE_BYTES = 16 * 1024 * 1024;
+constexpr size_t MAX_PART_FETCH_TOTAL_BYTES = 64 * 1024 * 1024;
+constexpr size_t MAX_PART_FETCH_FILES = 10000;
+constexpr size_t MAX_PART_FETCH_MARKS = 10000000;
+
 struct PartFetchResponse
 {
     bool found = false;
     int64_t source_generation = 0;
+    /// G13 (agy #2): MergeTreeDataPartStorageType::Value of the served part; the receiver checks it against the loaded storage
+    /// and requires the Packed auxiliary info / Full emptiness to match it.
+    uint8_t storage_type = 0;
     std::vector<PartFetchFile> files;
+    /// G13: serialized in-memory archive index of a Packed part (empty for Full) and the serialized index granularity.
+    String auxiliary_info;
+    String index_granularity;
+    /// G13 (agy #4): the in-memory primary index, transferred as structured columns (raw serialized key values) and installed
+    /// directly into the part on the receiver (no primary.* file override, no second read from S3).
+    bool primary_index_present = false;
+    UInt32 primary_index_columns = 0;
+    String primary_index;
 };
+
+/// G13: the result of a complete in-memory peer fetch, used by the receiver's part load.
+struct PartFetchMetadataResult
+{
+    std::map<String, String> file_overrides;
+    String auxiliary_info;
+    String index_granularity;
+    String primary_index;
+    UInt32 primary_index_columns = 0;
+    uint8_t storage_type = 0;
+};
+
+/// G13: what the sender built from the in-memory fields of the Active part.
+struct PartFetchGeneratedMetadata
+{
+    std::vector<PartFetchFile> files;
+    String auxiliary_info;
+    String index_granularity;
+    bool primary_index_present = false;
+    UInt32 primary_index_columns = 0;
+    String primary_index;
+    uint8_t storage_type = 0;
+};
+
+/// G13: encode/decode the index granularity (constant or adaptive marks) for the peer fetch protocol.
+String encodePartFetchIndexGranularity(const MergeTreeIndexGranularity & granularity);
+MergeTreeIndexGranularityPtr decodePartFetchIndexGranularity(const String & data);
+
+class IMergeTreeDataPart;
+/// G13: build the whitelisted metadata files, Packed auxiliary info, index granularity and structured primary index of an
+/// Active part from its in-memory fields only (no disk / Keeper reads). Returns false when the part cannot be served
+/// completely (projection, missing lazy primary index, unknown codec, limits exceeded); the caller falls back to S3.
+bool generatePartFetchMetadataFromMemory(const IMergeTreeDataPart & part, PartFetchGeneratedMetadata & out);
 
 class SharedMergeTreeDataPartsFetchEndpoint final : public InterserverIOEndpoint
 {

@@ -14,6 +14,12 @@
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeAddress.h>
 #include <Storages/MergeTree/checkDataPart.h>
+#include <Storages/StorageInMemoryMetadata.h>
+#include <DataTypes/IDataType.h>
+#include <Formats/FormatSettings.h>
+#include <Common/Jemalloc.h>
+#include <Common/JemallocMergeTreeArena.h>
+#include <Common/MemoryTrackerBlockerInThread.h>
 #include <Storages/MergeTree/PatchParts/PatchPartsUtils.h>
 #include <Parsers/ASTPartition.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/Keeper/MetadataStorageFromKeeper.h>
@@ -190,6 +196,7 @@ namespace ErrorCodes
     extern const int CORRUPTED_DATA;
     extern const int FILE_DOESNT_EXIST;
     extern const int INCOMPATIBLE_COLUMNS;
+    extern const int INCORRECT_DATA;
     extern const int LOGICAL_ERROR;
     extern const int NO_SUCH_DATA_PART;
     extern const int CANNOT_RESTORE_TABLE;
@@ -3086,6 +3093,32 @@ String StorageSharedMergeTree::committingBlockLockData(CommittingBlock::Op op) c
     return writesKeeperPartsExtraData() ? serializeCommittingBlockOpToString(op) : String{};
 }
 
+bool StorageSharedMergeTree::partObjectMatchesRecord(
+    const DataPartPtr & part, const String & partition_id, const String & part_name,
+    int64_t record_czxid, const PartRecord & record) const
+{
+    if (!part || part->name != part_name || part->getMetadataVersion() != record.metadata_version)
+        return false;
+    LocalPartIdentity identity;
+    {
+        std::lock_guard lock(warm_part_maps_mutex);
+        auto it = part_local_identities.find(PartWeakPtr(part));
+        if (it == part_local_identities.end())
+            return false;
+        identity = it->second;
+    }
+    if (identity.record_czxid != 0)
+        return identity.record_czxid == record_czxid
+            && (record.generation.empty() || identity.generation.empty() || identity.generation == record.generation);
+    /// Locally written / merged object: the locally committed record has record_czxid == 0 (the czxid was not known there).
+    /// Bind it through the record generation and the current instance of the partition; an old-format record has no
+    /// generation, so an unknown identity is never served.
+    if (record.generation.empty() || identity.generation != record.generation)
+        return false;
+    auto stat = parts_updater.getPartitionStat(partition_id);
+    return stat && identity.partition_instance_czxid == stat->czxid;
+}
+
 StorageSharedMergeTree::PartRecord StorageSharedMergeTree::PartRecord::parse(const String & value)
 {
     PartRecord record;
@@ -3257,10 +3290,10 @@ bool StorageSharedMergeTree::shouldTryFetchPartMetadataFromPeers(bool startup) c
 }
 
 bool StorageSharedMergeTree::tryFetchPartMetadataFromPeers(
-    const String & partition_id, const String & part_name, const String & record_value, int64_t record_czxid, bool startup,
-    std::map<String, String> & file_content_overrides)
+    const String & partition_id, const String & part_name, const String & record_value, int64_t record_czxid,
+    SharedMergeTreeFetchStrategy fetch_strategy, bool /*startup*/, PartFetchMetadataResult & result)
 {
-    file_content_overrides.clear();
+    result = {};
     if (!getKeeperMetadataForHints(*this))
         return false;
     PartRecord parsed_record;
@@ -3277,22 +3310,19 @@ bool StorageSharedMergeTree::tryFetchPartMetadataFromPeers(
     auto zookeeper = getZooKeeper();
     auto snapshot = replica_set.get(zookeeper);
 
-    /// The three modes differ only in the order of the candidates (design 5.4, [推断]): Full on startup (all active peers),
-    /// Coordinated for the results of way B (a rendezvous seeded with the merge intention), Rendezvous otherwise.
-    bool full = startup;
-    bool coordinated = !full && isCoordinatedMergesTasksActivated() && !parsed_record.merged_by.empty();
-    String seed = coordinated ? part_name + "/" + parsed_record.merged_by : part_name;
-    auto candidates = orderPeerCandidates(*this, *snapshot, seed, full, 0);
+    const bool all_peers = fetch_strategy == SharedMergeTreeFetchStrategy::Full;
+    const String seed = fetch_strategy == SharedMergeTreeFetchStrategy::Coordinated
+        ? part_name + "/" + parsed_record.merged_by
+        : part_name;
+    auto candidates = orderPeerCandidates(*this, *snapshot, seed, all_peers, 0);
     if (candidates.empty())
     {
         snapshot = replica_set.get(zookeeper, /*fresh=*/ true);
-        candidates = orderPeerCandidates(*this, *snapshot, seed, full, 0);
+        candidates = orderPeerCandidates(*this, *snapshot, seed, all_peers, 0);
     }
     if (candidates.empty())
         return false;
 
-    /// Now a peer is actually asked: until this point the load only read local state (and may still fall back to the disk).
-    parts_updater.setFetchSource(part_name, record_czxid, "peer");
     for (const auto * replica : candidates)
     {
         PartFetchRequest request{
@@ -3303,35 +3333,111 @@ bool StorageSharedMergeTree::tryFetchPartMetadataFromPeers(
             .metadata_version = parsed_record.metadata_version,
             .expected_generation = replica->active_czxid,
         };
-        Stopwatch watch;
         try
         {
             auto response = SharedMergeTreeDataPartsFetchEndpoint::ask(
                 *this, fs::path(zookeeper_path) / "replicas" / replica->name, ReplicatedMergeTreeAddress(replica->host), request);
-            if (!response.found || response.source_generation != replica->active_czxid || response.files.empty())
+            if (!response.found || response.source_generation != replica->active_czxid || response.files.empty()
+                || response.index_granularity.empty() || !response.primary_index_present)
+                continue;
+            /// G13 (agy #2): the storage type of the response is a required part of the protocol; Packed must carry the
+            /// in-memory archive index and Full must not carry one.
+            const auto response_storage_type = static_cast<MergeTreeDataPartStorageType::Value>(response.storage_type);
+            if (response_storage_type != MergeTreeDataPartStorageType::Full
+                && response_storage_type != MergeTreeDataPartStorageType::Packed)
+                continue;
+            if (response_storage_type == MergeTreeDataPartStorageType::Packed && response.auxiliary_info.empty())
+                continue;
+            if (response_storage_type == MergeTreeDataPartStorageType::Full && !response.auxiliary_info.empty())
+                continue;
+            /// Validate the granularity before counting the response as a candidate (a bad one is retried on the next peer).
+            if (!decodePartFetchIndexGranularity(response.index_granularity))
                 continue;
             /// The target record must still be the same (part_name, record_czxid, metadata_version): an old fetch must not
             /// supply the in-memory metadata of a part instance that changed meanwhile.
             if (!localPartRecordMatches(*this, partition_id, part_name, record_czxid, parsed_record.metadata_version))
                 return false;
-            std::map<String, String> overrides;
+
+            PartFetchMetadataResult candidate_result;
+            candidate_result.storage_type = response.storage_type;
+            candidate_result.auxiliary_info = response.auxiliary_info;
+            candidate_result.index_granularity = response.index_granularity;
+            candidate_result.primary_index_columns = response.primary_index_columns;
+            candidate_result.primary_index = response.primary_index;
+
+            const String part_path = (fs::path(getPartsRootOnDisk()) / part_name).string();
+            bool valid = true;
             for (const auto & file : response.files)
             {
                 /// The path check is kept; then the same whitelist as the sender: an old or a hostile peer must not supply
                 /// anything else (a file not known here is not an in-memory metadata file).
-                if (file.relative_path.empty() || file.relative_path.contains(".."))
-                    continue;
-                if (!isPartInMemoryDataFile(file.relative_path))
-                    continue;
-                const String disk_path = (fs::path(getPartsRootOnDisk()) / part_name / file.relative_path).string();
-                overrides.emplace(disk_path, file.content);
+                if (file.relative_path.empty() || file.relative_path.contains("..")
+                    || file.relative_path.contains('/') || file.relative_path.contains('\\')
+                    || !isPartInMemoryDataFile(file.relative_path))
+                {
+                    valid = false;
+                    break;
+                }
+                const String disk_path = part_path + "/" + file.relative_path;
+                if (!candidate_result.file_overrides.emplace(disk_path, file.content).second)
+                {
+                    valid = false;
+                    break;
+                }
             }
-            if (overrides.empty())
+            if (!valid)
                 continue;
-            file_content_overrides = std::move(overrides);
-            ProfileEvents::increment(ProfileEvents::SharedMergeTreeDataPartsFetchFromPeer);
-            ProfileEvents::increment(ProfileEvents::SharedMergeTreeDataPartsFetchFromPeerMicroseconds,
-                static_cast<Int64>(watch.elapsedMicroseconds()));
+
+            /// The response must carry every in-memory metadata file that the real checksums list requires (G13: a partial
+            /// in-memory response falls back to the shared disk as a whole; the primary index is the structured field).
+            auto checksums_it = candidate_result.file_overrides.find(part_path + "/checksums.txt");
+            if (checksums_it == candidate_result.file_overrides.end())
+                continue;
+            MergeTreeDataPartChecksums checksums;
+            try
+            {
+                ReadBufferFromString checksums_in(checksums_it->second);
+                if (!checksums.read(checksums_in))
+                    continue;
+                /// A peer checksums list must be exactly one valid checksums document: trailing bytes are rejected as well.
+                assertEOF(checksums_in);
+            }
+            catch (...)
+            {
+                continue;
+            }
+            for (const auto & [file_name, _] : checksums.files)
+            {
+                /// Every checksum entry is used later by the loader/checkConsistency to build a path inside the part
+                /// directory: reject traversal/absolute/empty names before touching the real checksums (openai #1).
+                if (file_name.empty() || file_name.contains("..") || file_name.contains('/') || file_name.contains('\\'))
+                {
+                    valid = false;
+                    break;
+                }
+                if (!isPartInMemoryDataFile(file_name))
+                    continue;
+                if (file_name == "primary.idx" || file_name == "primary.cidx")
+                    continue;
+                if (!candidate_result.file_overrides.contains(part_path + "/" + file_name))
+                {
+                    valid = false;
+                    break;
+                }
+            }
+            if (!valid)
+                continue;
+            for (const char * required : {"columns.txt", "count.txt", "default_compression_codec.txt"})
+            {
+                if (!candidate_result.file_overrides.contains(part_path + "/" + required))
+                {
+                    valid = false;
+                    break;
+                }
+            }
+            if (!valid)
+                continue;
+            result = std::move(candidate_result);
             return true;
         }
         catch (...)
@@ -3461,7 +3567,8 @@ void StorageSharedMergeTree::clearWarmPartMaps() noexcept
 }
 
 MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::loadSharedPartObject(const String & part_name, const String & record, bool metadata_cache_updated,
-    const std::map<String, String> * file_content_overrides, int64_t partition_czxid, int64_t record_czxid)
+    const std::map<String, String> * file_content_overrides, int64_t partition_czxid, int64_t record_czxid,
+    const PartFetchMetadataResult * peer_metadata)
 {
     /// Official name only; what it does here is [推断]. Every load of a part from the shared tree comes here.
     fiu_do_on(FailPoints::smt_simulate_part_removed_during_load,
@@ -3483,18 +3590,105 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::loadSharedPartObject(c
     /// Peer-fetched small metadata/index file contents are served from a transient per-thread override while this part is
     /// loaded; the disk metadata cache keeps only the real Keeper records (step 11 review M1).
     std::optional<MetadataStorageFromKeeper::ScopedFileContentOverrides> overrides_guard;
-    if (file_content_overrides && !file_content_overrides->empty())
+    const auto * effective_overrides = peer_metadata ? &peer_metadata->file_overrides : file_content_overrides;
+    if (effective_overrides && !effective_overrides->empty())
     {
         if (auto * metadata_storage = getKeeperMetadataStorage(disk))
-            overrides_guard.emplace(*metadata_storage, *file_content_overrides);
+            overrides_guard.emplace(*metadata_storage, *effective_overrides);
     }
 
     auto volume = std::make_shared<SingleDiskVolume>("volume_" + part_name, disk, 0);
     /// As getDataPartBuilder(), which only knows the own directory of the table.
-    auto part = MergeTreeDataPartBuilder(*this, part_name, volume, getPartsRootOnDisk(), part_name, getReadSettings(), PartDirIntent::OpenExisting)
-        .withPartInfo(part_info)
-        .withPartFormatFromDisk()
-        .build();
+    MergeTreeDataPartBuilder builder(*this, part_name, volume, getPartsRootOnDisk(), part_name, getReadSettings(), PartDirIntent::OpenExisting);
+    builder.withPartInfo(part_info);
+    if (peer_metadata)
+    {
+        /// G13 (agy #2 / openai #4): the response is accepted only as a complete, self-consistent set; a failure here is
+        /// thrown before any state is installed and the caller falls back to the shared disk.
+        if (peer_metadata->file_overrides.empty() || peer_metadata->index_granularity.empty())
+            throw Exception(ErrorCodes::INCORRECT_DATA, "Incomplete peer metadata for part {}", part_name);
+        if (!peer_metadata->auxiliary_info.empty())
+        {
+#if CLICKHOUSE_CLOUD
+            builder.withPackedAuxiliaryInfo(peer_metadata->auxiliary_info);
+#else
+            throw Exception(ErrorCodes::INCORRECT_DATA, "Packed part fetch is not supported without CLICKHOUSE_CLOUD");
+#endif
+        }
+    }
+    auto part = builder.withPartFormatFromDisk().build();
+    if (peer_metadata)
+    {
+        const auto actual_storage_type = static_cast<uint8_t>(part->getDataPartStorage().getType().getValue());
+        if (actual_storage_type != peer_metadata->storage_type)
+            throw Exception(ErrorCodes::INCORRECT_DATA,
+                "Storage type of part {} does not match the peer response ({} != {})",
+                part_name, actual_storage_type, peer_metadata->storage_type);
+
+        auto granularity = decodePartFetchIndexGranularity(peer_metadata->index_granularity);
+        if (!granularity)
+            throw Exception(ErrorCodes::INCORRECT_DATA, "Cannot decode the index granularity fetched from a peer for part {}", part_name);
+        /// Cross-check the granularity with count.txt before installing it (openai #2): an empty granularity makes
+        /// loadRowsCount() ignore a non-zero count.txt and set rows_count to zero, so mismatches must fall back to S3.
+        UInt64 count_rows = 0;
+        {
+            const auto count_it = effective_overrides->find(part_path + "/count.txt");
+            if (count_it == effective_overrides->end())
+                throw Exception(ErrorCodes::INCORRECT_DATA, "Missing count.txt in peer metadata for part {}", part_name);
+            ReadBufferFromString count_in(count_it->second);
+            readIntText(count_rows, count_in);
+            assertEOF(count_in);
+        }
+        if (count_rows > std::numeric_limits<size_t>::max()
+            || granularity->getTotalRows() != static_cast<size_t>(count_rows))
+            throw Exception(ErrorCodes::INCORRECT_DATA,
+                "Index granularity rows {} do not match count.txt {} of peer part {}",
+                granularity->getTotalRows(), count_rows, part_name);
+        const size_t marks_count = granularity->getMarksCount();
+
+        /// Patch parts are not served by the peer fetch (their metadata snapshot needs source_parts.dat loaded first);
+        /// reject a forged/erroneous response before getMetadataSnapshot() would touch the uninitialized patch index (agy #1).
+        if (part->info.isPatch())
+            throw Exception(ErrorCodes::INCORRECT_DATA, "Patch part {} cannot be loaded from a peer response", part_name);
+
+        const auto metadata_snapshot = part->getMetadataSnapshot();
+        const auto & primary_key = metadata_snapshot->getPrimaryKey();
+        const size_t key_size = primary_key.column_names.size();
+        const UInt32 columns = peer_metadata->primary_index_columns;
+        if (columns > key_size || (key_size == 0 && (columns != 0 || !peer_metadata->primary_index.empty())))
+            throw Exception(ErrorCodes::INCORRECT_DATA, "Invalid primary index columns in peer metadata for part {}", part_name);
+        if (key_size > 0)
+        {
+            if (marks_count > 0 && columns == 0)
+                throw Exception(ErrorCodes::INCORRECT_DATA, "Missing primary index columns in peer metadata for part {}", part_name);
+            MutableColumns loaded_index;
+            {
+                MemoryTrackerBlockerInThread temporarily_disable_memory_tracker;
+                ScopedJemallocThreadArena mergetree_arena_scope(JemallocMergeTreeArena::getArenaIndex());
+                loaded_index.reserve(columns);
+                for (UInt32 j = 0; j < columns; ++j)
+                    loaded_index.push_back(primary_key.data_types[j]->createColumn());
+                ReadBufferFromString index_in(peer_metadata->primary_index);
+                FormatSettings format_settings;
+                for (size_t i = 0; i < marks_count; ++i)
+                {
+                    for (UInt32 j = 0; j < columns; ++j)
+                        primary_key.data_types[j]->getDefaultSerialization()->deserializeBinary(*loaded_index[j], index_in, format_settings);
+                }
+                if (!index_in.eof())
+                    throw Exception(ErrorCodes::INCORRECT_DATA, "Unexpected trailing bytes in the primary index of peer part {}", part_name);
+                for (auto & column : loaded_index)
+                {
+                    if (column->size() != marks_count)
+                        throw Exception(ErrorCodes::INCORRECT_DATA, "Wrong row count in the primary index of peer part {}", part_name);
+                    column->shrinkToFit();
+                    column->protect();
+                }
+                part->setPreloadedIndex(Columns(std::make_move_iterator(loaded_index.begin()), std::make_move_iterator(loaded_index.end())));
+            }
+        }
+        part->setPreloadedIndexGranularity(std::move(granularity));
+    }
     {
         ProfileEventTimeIncrement<Microseconds> load_elapsed(ProfileEvents::SharedMergeTreeLoadChecksumAndIndexesMicroseconds);
         part->loadColumnsChecksumsIndexes(require_part_metadata, /*check_consistency=*/ true);

@@ -4,6 +4,7 @@
 #include <Storages/MergeTree/DataPartStorageOnDiskFull.h>
 #include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
 #include <Storages/MergeTree/MergeTreeData.h>
+#include <IO/ReadBufferFromString.h>
 
 #include <Common/Jemalloc.h>
 #include <Common/MemoryTrackerBlockerInThread.h>
@@ -108,7 +109,8 @@ MutableDataPartStoragePtr MergeTreeDataPartBuilder::getPartStorageByType(
     const String & root_path_,
     const String & part_dir_,
     bool initialize,
-    [[maybe_unused]] const ReadSettings & read_settings)
+    [[maybe_unused]] const ReadSettings & read_settings,
+    [[maybe_unused]] const String * packed_auxiliary_info)
 {
     if (!volume_)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot create part storage, because volume is not specified");
@@ -126,7 +128,20 @@ MutableDataPartStoragePtr MergeTreeDataPartBuilder::getPartStorageByType(
         case Type::Full:
             return std::make_shared<DataPartStorageOnDiskFull>(volume_, root_path_, part_dir_);
         case Type::Packed:
-            return std::make_shared<DataPartStorageOnDiskPacked>(volume_, root_path_, part_dir_, read_settings, initialize);
+        {
+            auto storage = std::make_shared<DataPartStorageOnDiskPacked>(
+                volume_, root_path_, part_dir_, read_settings, initialize && packed_auxiliary_info == nullptr);
+            if (packed_auxiliary_info)
+            {
+#if CLICKHOUSE_CLOUD
+                ReadBufferFromString in(*packed_auxiliary_info);
+                storage->deserializeAuxiliaryInfo(in);
+#else
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Packed auxiliary info is only available with CLICKHOUSE_CLOUD");
+#endif
+            }
+            return storage;
+        }
         default:
             throw Exception(ErrorCodes::UNKNOWN_PART_TYPE,
                 "Unknown type of storage for part {}", fs::path(root_path_) / part_dir_);
@@ -162,7 +177,9 @@ MergeTreeDataPartBuilder & MergeTreeDataPartBuilder::withPartType(MergeTreeDataP
 
 MergeTreeDataPartBuilder & MergeTreeDataPartBuilder::withPartStorageType(MergeTreeDataPartStorageType storage_type_)
 {
-    part_storage = getPartStorageByType(storage_type_, volume, root_path, part_dir, intent == PartDirIntent::OpenExisting, read_settings);
+    part_storage = getPartStorageByType(
+        storage_type_, volume, root_path, part_dir, intent == PartDirIntent::OpenExisting, read_settings,
+        packed_auxiliary_info ? &*packed_auxiliary_info : nullptr);
     return *this;
 }
 
@@ -177,7 +194,8 @@ MergeTreeDataPartBuilder::getPartStorageAndMarkType(
     const VolumePtr & volume_,
     const String & root_path_,
     const String & part_dir_,
-    const ReadSettings & read_settings_)
+    const ReadSettings & read_settings_,
+    const String * packed_auxiliary_info)
 {
     auto disk = volume_->getDisk();
     auto part_relative_path = fs::path(root_path_) / part_dir_;
@@ -195,7 +213,8 @@ MergeTreeDataPartBuilder::getPartStorageAndMarkType(
 
         if (it->name() == DataPartStorageOnDiskPacked::DATA_FILE_NAME)
         {
-            auto storage = getPartStorageByType(MergeTreeDataPartStorageType::Packed, volume_, root_path_, part_dir_, true, read_settings_);
+            auto storage = getPartStorageByType(
+                MergeTreeDataPartStorageType::Packed, volume_, root_path_, part_dir_, true, read_settings_, packed_auxiliary_info);
             auto mark_type = MergeTreeIndexGranularityInfo::getMarksTypeFromFilesystem(*storage);
             return {storage, mark_type};
         }
@@ -216,7 +235,8 @@ MergeTreeDataPartBuilder & MergeTreeDataPartBuilder::withPartFormatFromDisk()
 MergeTreeDataPartBuilder & MergeTreeDataPartBuilder::withPartFormatFromVolume()
 {
     chassert(volume);
-    auto [storage, mark_type] = getPartStorageAndMarkType(volume, root_path, part_dir, read_settings);
+    auto [storage, mark_type] = getPartStorageAndMarkType(
+        volume, root_path, part_dir, read_settings, packed_auxiliary_info ? &*packed_auxiliary_info : nullptr);
 
     if (!storage || !mark_type)
     {
@@ -247,6 +267,12 @@ MergeTreeDataPartBuilder & MergeTreeDataPartBuilder::withPartFormatFromStorage()
 MergeTreeDataPartBuilder & MergeTreeDataPartBuilder::withBytesAndRows(size_t bytes_uncompressed, size_t rows_count, UInt32 part_level)
 {
     return withPartFormat(data.choosePartFormat(bytes_uncompressed, rows_count, part_level, projection));
+}
+
+MergeTreeDataPartBuilder & MergeTreeDataPartBuilder::withPackedAuxiliaryInfo(String auxiliary_info_)
+{
+    packed_auxiliary_info = std::move(auxiliary_info_);
+    return *this;
 }
 
 }

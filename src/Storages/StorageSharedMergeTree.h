@@ -314,7 +314,8 @@ public:
     /// hint or a peer fetch already installed the disk metadata cache of this part (step 11). `partition_czxid` is the
     /// czxid of the `parts/<partition>` node and `record_czxid` of the part record; both feed the G05 local part identity.
     MutableDataPartPtr loadSharedPartObject(const String & part_name, const String & record, bool metadata_cache_updated = false,
-        const std::map<String, String> * file_content_overrides = nullptr, int64_t partition_czxid = 0, int64_t record_czxid = 0);
+        const std::map<String, String> * file_content_overrides = nullptr, int64_t partition_czxid = 0, int64_t record_czxid = 0,
+        const PartFetchMetadataResult * peer_metadata = nullptr);
     /// Adds `to_add` (loaded from the shared tree) and makes `to_remove` Outdated, under one lock.
     /// `to_replace` (only the parts updater, which has just checked the state of the partition): the parts of an older instance of
     /// the partition. The new parts can have their names, also the names of outdated ones.
@@ -353,13 +354,14 @@ public:
     /// monotonic cache rules. Returns whether the hint was loaded (the caller then skips updateCache from Keeper).
     bool tryLoadMetadataCacheHint(
         const String & partition_id, const String & part_name, const String & record_value, int64_t record_czxid);
-    /// Step 11 peer fetch (design 5.4): fetches the in-memory metadata and index files of a part from an active replica.
-    /// Full on startup (`..._on_startup`), Coordinated for way B results, Rendezvous otherwise; only the candidate order
-    /// differs, the safety checks are the same (active source with the matching generation, the same local record instance,
-    /// the disk transaction is not involved). Returns whether the part metadata is in the local disk cache now.
+    /// Step 11 peer fetch (design 5.4), G13: fetches the in-memory metadata, index granularity and Packed archive info
+    /// of a part from an active replica. `fetch_strategy` from the G12 selection layer picks the candidate order; the
+    /// safety checks are the same (active source with the matching generation, the same local record instance).
+    /// Returns whether a complete in-memory response was received (not yet counted as a peer load; loadPart counts it
+    /// after the part is loaded successfully and falls back to the shared disk on any error).
     bool tryFetchPartMetadataFromPeers(
-        const String & partition_id, const String & part_name, const String & record_value, int64_t record_czxid, bool startup,
-        std::map<String, String> & file_content_overrides);
+        const String & partition_id, const String & part_name, const String & record_value, int64_t record_czxid,
+        SharedMergeTreeFetchStrategy fetch_strategy, bool startup, PartFetchMetadataResult & result);
     /// Whether the peer fetch is even attempted for a load: the settings `..._from_replicas` and `..._from_replicas_on_startup`.
     /// The one place that decides it, used by the updater to tell "peer" from "disk" in the fetch source.
     bool shouldTryFetchPartMetadataFromPeers(bool startup) const;
@@ -429,6 +431,11 @@ public:
         String toString(bool with_extra_data) const;
         static PartRecord parse(const String & value);
     };
+
+    /// G13: whether the loaded part object is proven to be the record instance `record_czxid` of `part_name`.
+    bool partObjectMatchesRecord(
+        const DataPartPtr & part, const String & partition_id, const String & part_name,
+        int64_t record_czxid, const PartRecord & record) const;
 
     /// Whether new Keeper part records and committing block locks carry the optional extra data.
     bool writesKeeperPartsExtraData() const;

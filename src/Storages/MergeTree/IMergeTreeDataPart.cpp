@@ -463,6 +463,14 @@ String IMergeTreeDataPart::MinMaxIndex::getFileColumnName(const String & column_
     return stream_name;
 }
 
+#if CLICKHOUSE_CLOUD
+IMergeTreeDataPart::MinMaxIndexPtr IMergeTreeDataPart::tryGetMinMaxIndex() const
+{
+    std::lock_guard lock(minmax_idx_mutex);
+    return minmax_idx;
+}
+#endif
+
 IMergeTreeDataPart::MinMaxIndexPtr IMergeTreeDataPart::getMinMaxIndex() const
 {
     std::lock_guard lock(minmax_idx_mutex);
@@ -1496,13 +1504,35 @@ void IMergeTreeDataPart::loadColumnsChecksumsIndexes(bool require_columns_checks
             loadColumnsSubstreams();
             loadInvalidatedSystemColumns();
             loadChecksums(require_columns_checksums);
-            loadIndexGranularity();
+#if CLICKHOUSE_CLOUD
+            if (preloaded_index_granularity)
+            {
+                /// Wide marks have a non-adaptive variant declared by file extension; loadIndexGranularityImpl normally
+                /// updates the info from the filesystem before reading marks (agy #4.3). Keep that for a preloaded index.
+                if (part_type == MergeTreeDataPartType::Wide)
+                    index_granularity_info.changeGranularityIfRequired(getDataPartStorage());
+                index_granularity = std::exchange(preloaded_index_granularity, nullptr);
+            }
+            else
+#endif
+                loadIndexGranularity();
 
             /// Load `source_parts.dat` before the primary index: a v2 patch's rebuilt metadata takes
             /// the sort-key columns from it, and the index cannot be deserialized without them.
             loadPatchPartIndex();
 
             /// It's important to load index after index granularity.
+#if CLICKHOUSE_CLOUD
+            if (has_preloaded_index)
+            {
+                auto index_columns = std::move(preloaded_index);
+                preloaded_index.clear();
+                has_preloaded_index = false;
+                std::scoped_lock lock(index_mutex);
+                index = std::make_shared<Index>(std::move(index_columns));
+            }
+            else
+#endif
             if (!(*storage.getSettings())[MergeTreeSetting::primary_key_lazy_load])
                 index = loadIndex();
 

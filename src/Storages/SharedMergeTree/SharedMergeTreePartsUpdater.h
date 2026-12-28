@@ -27,6 +27,24 @@ class StorageSharedMergeTree;
 class BackgroundJobsAssignee;
 class QueryStatus;
 
+/// G12: which selection path chose a part for loading (and which peer order its fetch uses).
+enum class SharedMergeTreeFetchStrategy : uint8_t
+{
+    Full,
+    Rendezvous,
+    Coordinated,
+};
+
+/// G12: the pure strategy decision for a part selected by a catch-up plan.
+inline SharedMergeTreeFetchStrategy selectFetchStrategyForPart(bool startup, bool coordinated_merges_activated, bool has_coordinated_merge)
+{
+    if (startup)
+        return SharedMergeTreeFetchStrategy::Full;
+    if (coordinated_merges_activated && has_coordinated_merge)
+        return SharedMergeTreeFetchStrategy::Coordinated;
+    return SharedMergeTreeFetchStrategy::Rendezvous;
+}
+
 /// Whether a failed load of a part may succeed when it is repeated. True also for ABORTED: an interruption is told apart before it.
 bool isRetryableLoadError(std::exception_ptr error);
 
@@ -239,6 +257,7 @@ private:
             String name;
             String value;   /// The record.
             int64_t record_czxid = 0;
+            SharedMergeTreeFetchStrategy fetch_strategy = SharedMergeTreeFetchStrategy::Rendezvous;
         };
         struct Partition
         {
@@ -265,7 +284,7 @@ private:
     UpdateResult tryUpdate(const zkutil::ZooKeeperPtr & zookeeper, const std::function<void()> & check_interrupted, bool startup,
         const std::set<String> * filter);
     UpdateResult catchUpLocally(
-        const CatchUpPlan & plan, const zkutil::ZooKeeperPtr & zookeeper, const std::function<void()> & check_interrupted, bool startup,
+        CatchUpPlan & plan, const zkutil::ZooKeeperPtr & zookeeper, const std::function<void()> & check_interrupted, bool startup,
         const std::set<String> * filter);
     /// The delays between the attempts to update the parts are settings of the table.
     SyncPolicy getForcedPolicy() const;
@@ -279,8 +298,8 @@ private:
     /// Returns whether the whole view of the plan is applied now.
     bool finishCatchUp(const CatchUpPlan & plan, bool complete);
     MergeTreeData::MutableDataPartPtr loadPart(
-        const String & partition_id, const String & name, const String & record, int64_t record_czxid, bool startup,
-        int64_t partition_czxid = 0);
+        const String & partition_id, const String & name, const String & record, int64_t record_czxid,
+        SharedMergeTreeFetchStrategy fetch_strategy, bool startup, int64_t partition_czxid = 0);
 
     /// The loads of new parts, shared by the background and the synchronous update (one owner per part, by its record).
     struct FetchGuard;
@@ -298,9 +317,12 @@ private:
     /// Registers the part for the plan (its entry is marked as wanted by plan `plan_id`); takes the load if `take` and nobody has it.
     /// `respect_backoff`: a part whose last load failed is not taken before its delay is over.
     Acquired acquire(const CatchUpPlan::PartToLoad & part, UInt64 plan_id, bool take, bool respect_backoff);
-    /// `acquire` timed and counted ("this part is selected to be loaded by this replica"): the shared entry point of the
-    /// background and the synchronous update.
-    Acquired selectPartForFullFetch(const CatchUpPlan::PartToLoad & part, UInt64 plan_id, bool take, bool respect_backoff);
+    /// G12: assigns a fetch strategy to every part of the plan that the filter lets through and times the three selection
+    /// paths (Full on startup, Coordinated for coordinated merge/mutation results, Rendezvous for the rest). The parts counter
+    /// is incremented only when a part is actually selected for fetching (Owner acquired and scheduled/loaded), not for the
+    /// plan's already loaded / busy / stale / postponed parts (agy #3).
+    void selectPartsForFetch(CatchUpPlan & plan, bool startup, const std::set<String> * filter);
+    void recordSelectedPart(SharedMergeTreeFetchStrategy strategy);
     /// After the switch of a partition: its loaded parts are not kept any more (the working set has them).
     void forgetLoaded(const std::vector<CatchUpPlan::PartToLoad> & parts);
     void clearLoaded();

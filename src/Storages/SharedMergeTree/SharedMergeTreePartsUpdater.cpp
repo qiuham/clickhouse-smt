@@ -43,6 +43,10 @@ namespace ProfileEvents
     extern const Event SharedMergeTreeHandleOutdatedPartsMicroseconds;
     extern const Event SharedMergeTreeSelectPartsForFullFetchMicroseconds;
     extern const Event SharedMergeTreeSelectPartsForFullFetchParts;
+    extern const Event SharedMergeTreeSelectPartsForRendezvousFetchMicroseconds;
+    extern const Event SharedMergeTreeSelectPartsForRendezvousFetchParts;
+    extern const Event SharedMergeTreeSelectPartsForCoordinatedFetchMicroseconds;
+    extern const Event SharedMergeTreeSelectPartsForCoordinatedFetchParts;
     extern const Event SharedMergeTreeFetchDeduplicated;
     extern const Event SharedMergeTreeHandleBlockingParts;
     extern const Event SharedMergeTreeHandleBlockingPartsMicroseconds;
@@ -50,6 +54,8 @@ namespace ProfileEvents
     extern const Event SharedMergeTreeVirtualPartsUpdatesFromPeer;
     extern const Event SharedMergeTreeVirtualPartsUpdatesFromPeerMicroseconds;
     extern const Event SharedMergeTreeVirtualPartsUpdatesPeerNotFound;
+    extern const Event SharedMergeTreeDataPartsFetchFromPeer;
+    extern const Event SharedMergeTreeDataPartsFetchFromPeerMicroseconds;
     extern const Event SharedMergeTreeDataPartsFetchFromS3;
 }
 
@@ -1404,11 +1410,83 @@ SharedMergeTreePartsUpdater::Acquired SharedMergeTreePartsUpdater::acquire(
     return {.state = Acquired::State::Owner, .part = {}, .guard = std::move(guard), .retry_at = {}};
 }
 
-SharedMergeTreePartsUpdater::Acquired SharedMergeTreePartsUpdater::selectPartForFullFetch(
-    const CatchUpPlan::PartToLoad & part, UInt64 plan_id, bool take, bool respect_backoff)
+void SharedMergeTreePartsUpdater::selectPartsForFetch(CatchUpPlan & plan, bool startup, const std::set<String> * filter)
 {
-    ProfileEventTimeIncrement<Microseconds> elapsed(ProfileEvents::SharedMergeTreeSelectPartsForFullFetchMicroseconds);
-    return acquire(part, plan_id, take, respect_backoff);
+    auto selected_by_filter = [&](const CatchUpPlan::Partition & partition)
+    {
+        return !filter || filter->contains(partition.partition_id) || filter->contains(partition.boundary_partition_id);
+    };
+
+    if (startup)
+    {
+        ProfileEventTimeIncrement<Microseconds> elapsed(ProfileEvents::SharedMergeTreeSelectPartsForFullFetchMicroseconds);
+        for (auto & partition : plan.partitions)
+        {
+            if (!selected_by_filter(partition))
+                continue;
+            for (auto & part : partition.to_load)
+                part.fetch_strategy = selectFetchStrategyForPart(/*startup=*/ true, /*coordinated_merges_activated=*/ false, /*has_coordinated_merge=*/ false);
+        }
+        return;
+    }
+
+    {
+        ProfileEventTimeIncrement<Microseconds> elapsed(ProfileEvents::SharedMergeTreeSelectPartsForCoordinatedFetchMicroseconds);
+        if (storage.isCoordinatedMergesTasksActivated())
+        {
+            for (auto & partition : plan.partitions)
+            {
+                if (!selected_by_filter(partition))
+                    continue;
+                for (auto & part : partition.to_load)
+                {
+                    bool coordinated_result = false;
+                    try
+                    {
+                        coordinated_result = !StorageSharedMergeTree::PartRecord::parse(part.value).merged_by.empty();
+                    }
+                    catch (...)
+                    {
+                        coordinated_result = false;
+                    }
+                    if (selectFetchStrategyForPart(/*startup=*/ false, /*coordinated_merges_activated=*/ true, coordinated_result)
+                        == SharedMergeTreeFetchStrategy::Coordinated)
+                        part.fetch_strategy = SharedMergeTreeFetchStrategy::Coordinated;
+                }
+            }
+        }
+    }
+
+    {
+        ProfileEventTimeIncrement<Microseconds> elapsed(ProfileEvents::SharedMergeTreeSelectPartsForRendezvousFetchMicroseconds);
+        for (auto & partition : plan.partitions)
+        {
+            if (!selected_by_filter(partition))
+                continue;
+            for (auto & part : partition.to_load)
+            {
+                if (part.fetch_strategy == SharedMergeTreeFetchStrategy::Coordinated)
+                    continue;
+                part.fetch_strategy = SharedMergeTreeFetchStrategy::Rendezvous;
+            }
+        }
+    }
+}
+
+void SharedMergeTreePartsUpdater::recordSelectedPart(SharedMergeTreeFetchStrategy strategy)
+{
+    switch (strategy)
+    {
+        case SharedMergeTreeFetchStrategy::Full:
+            ProfileEvents::increment(ProfileEvents::SharedMergeTreeSelectPartsForFullFetchParts);
+            break;
+        case SharedMergeTreeFetchStrategy::Rendezvous:
+            ProfileEvents::increment(ProfileEvents::SharedMergeTreeSelectPartsForRendezvousFetchParts);
+            break;
+        case SharedMergeTreeFetchStrategy::Coordinated:
+            ProfileEvents::increment(ProfileEvents::SharedMergeTreeSelectPartsForCoordinatedFetchParts);
+            break;
+    }
 }
 
 void SharedMergeTreePartsUpdater::setFetchSource(const String & name, int64_t record_czxid, const char * source)
@@ -1462,8 +1540,8 @@ void SharedMergeTreePartsUpdater::forgetLoaded(const std::vector<CatchUpPlan::Pa
 }
 
 MergeTreeData::MutableDataPartPtr SharedMergeTreePartsUpdater::loadPart(
-    const String & partition_id, const String & name, const String & record, int64_t record_czxid, bool startup,
-    int64_t partition_czxid)
+    const String & partition_id, const String & name, const String & record, int64_t record_czxid,
+    SharedMergeTreeFetchStrategy fetch_strategy, bool startup, int64_t partition_czxid)
 {
     CurrentMetrics::Increment fetch_metric(CurrentMetrics::SharedMergeTreeFetch);
     if (storage.isSnapshotMount())
@@ -1473,10 +1551,27 @@ MergeTreeData::MutableDataPartPtr SharedMergeTreePartsUpdater::loadPart(
     /// of the fetch follows the path actually taken.
     if (storage.shouldTryFetchPartMetadataFromPeers(startup))
     {
-        std::map<String, String> file_overrides;
-        if (storage.tryFetchPartMetadataFromPeers(partition_id, name, record, record_czxid, startup, file_overrides))
-            return storage.loadSharedPartObject(name, record, /*metadata_cache_updated=*/ false, &file_overrides,
-                partition_czxid, record_czxid);
+        PartFetchMetadataResult peer_result;
+        Stopwatch peer_watch;
+        if (storage.tryFetchPartMetadataFromPeers(
+                partition_id, name, record, record_czxid, fetch_strategy, startup, peer_result))
+        {
+            try
+            {
+                auto part = storage.loadSharedPartObject(name, record, /*metadata_cache_updated=*/ false,
+                    /*file_content_overrides=*/ nullptr, partition_czxid, record_czxid, &peer_result);
+                setFetchSource(name, record_czxid, "peer");
+                ProfileEvents::increment(ProfileEvents::SharedMergeTreeDataPartsFetchFromPeer);
+                ProfileEvents::increment(ProfileEvents::SharedMergeTreeDataPartsFetchFromPeerMicroseconds, peer_watch.elapsedMicroseconds());
+                return part;
+            }
+            catch (...)
+            {
+                /// The peer response was complete but the part could not be loaded from it: the overrides are already
+                /// unwound, the half-built part is discarded, and the same load falls back to the shared disk.
+                tryLogCurrentException(log, "Cannot load part " + name + " from peer metadata, falling back to the shared disk");
+            }
+        }
     }
     setFetchSource(name, record_czxid, "disk");
     bool metadata_cache_updated = false;
@@ -1532,6 +1627,7 @@ SharedMergeTreePartsUpdater::CatchUpResult SharedMergeTreePartsUpdater::schedule
     if (update_blocker.isCancelled())
         return result;
     auto plan = makePlan();
+    selectPartsForFetch(plan, /*startup=*/ false, /*filter=*/ nullptr);
     const auto settings = storage.getSettings();
     const size_t load_batch = std::max<UInt64>(1, (*settings)[MergeTreeSetting::shared_merge_tree_parts_load_batch_size]);
     bool complete = plan.complete;
@@ -1550,7 +1646,7 @@ SharedMergeTreePartsUpdater::CatchUpResult SharedMergeTreePartsUpdater::schedule
             /// The metadata of a new part is loaded by the fetches executor, `shared_merge_tree_parts_load_batch_size` jobs at
             /// a time ("Amount of fetch parts metadata jobs to schedule at once"); the partition switches when all are here.
             const bool take = !executor_full && result.scheduled_loads < load_batch;
-            auto acquired = selectPartForFullFetch(part, plan.id, take, /*respect_backoff=*/ true);
+            auto acquired = acquire(part, plan.id, take, /*respect_backoff=*/ true);
             if (acquired.state == Acquired::State::Loaded)
             {
                 to_add.push_back(acquired.part);
@@ -1571,7 +1667,7 @@ SharedMergeTreePartsUpdater::CatchUpResult SharedMergeTreePartsUpdater::schedule
                 auto local_component_guard = Coordination::setCurrentComponent("SharedMergeTreePartsUpdater::loadPart");
                 try
                 {
-                    guard->finish(loadPart(partition_id, part.name, part.value, part.record_czxid, /*startup=*/ false, partition_czxid));
+                    guard->finish(loadPart(partition_id, part.name, part.value, part.record_czxid, part.fetch_strategy, /*startup=*/ false, partition_czxid));
                     return true;
                 }
                 catch (...)
@@ -1601,7 +1697,7 @@ SharedMergeTreePartsUpdater::CatchUpResult SharedMergeTreePartsUpdater::schedule
             if (assignee.scheduleFetchTask(std::make_shared<ExecutableLambdaAdapter>(std::move(job), storage.common_assignee_trigger, storage.getStorageID())))
             {
                 ++result.scheduled_loads;
-                ProfileEvents::increment(ProfileEvents::SharedMergeTreeSelectPartsForFullFetchParts);
+                recordSelectedPart(part.fetch_strategy);
             }
             else
                 executor_full = true;
@@ -1631,13 +1727,14 @@ SharedMergeTreePartsUpdater::CatchUpResult SharedMergeTreePartsUpdater::schedule
 }
 
 SharedMergeTreePartsUpdater::UpdateResult SharedMergeTreePartsUpdater::catchUpLocally(
-    const CatchUpPlan & plan, const zkutil::ZooKeeperPtr & zookeeper, const std::function<void()> & check_interrupted, bool startup,
+    CatchUpPlan & plan, const zkutil::ZooKeeperPtr & zookeeper, const std::function<void()> & check_interrupted, bool startup,
     const std::set<String> * filter)
 {
     /// Synchronous (activation, SYSTEM SYNC REPLICA): a complete view is needed before going on (design 5.11). The parts are
     /// shared with the background: a part loaded by it is taken, a part it is loading is waited for, the others are loaded
     /// here (with the same registration, so the background does not load them too).
     bool complete = filter || plan.complete;
+    selectPartsForFetch(plan, startup, filter);
     UpdateResult result;
     /// Set while the check runs: what it throws is not an error of a load.
     bool interrupted = false;
@@ -1661,7 +1758,7 @@ SharedMergeTreePartsUpdater::UpdateResult SharedMergeTreePartsUpdater::catchUpLo
                 check();
                 for (;;)
                 {
-                    auto acquired = selectPartForFullFetch(part, plan.id, /*take=*/ true, /*respect_backoff=*/ false);
+                    auto acquired = acquire(part, plan.id, /*take=*/ true, /*respect_backoff=*/ false);
                     if (acquired.state == Acquired::State::Loaded)
                     {
                         to_add.push_back(acquired.part);
@@ -1669,11 +1766,12 @@ SharedMergeTreePartsUpdater::UpdateResult SharedMergeTreePartsUpdater::catchUpLo
                     }
                     if (acquired.state == Acquired::State::Owner)
                     {
+                        recordSelectedPart(part.fetch_strategy);
                         MergeTreeData::MutableDataPartPtr loaded;
                         try
                         {
-                            loaded = loadPart(partition.partition_id, part.name, part.value, part.record_czxid, startup,
-                                partition.state ? partition.state->stat.czxid : 0);
+                            loaded = loadPart(partition.partition_id, part.name, part.value, part.record_czxid,
+                                part.fetch_strategy, startup, partition.state ? partition.state->stat.czxid : 0);
                         }
                         catch (...)
                         {

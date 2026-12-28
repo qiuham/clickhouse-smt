@@ -3,6 +3,9 @@
 #include <IO/Expect404ResponseScope.h>
 #include <IO/Operators.h>
 #include <IO/ReadBufferFromString.h>
+#include <IO/ReadBufferFromMemory.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/Keeper/MetadataStorageFromKeeper.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/getKeeperMetadataStorage.h>
 #include <IO/ReadBufferFromFileBase.h>
 #include <IO/ReadBufferFromFileView.h>
 #include <IO/ReadPipeline.h>
@@ -202,8 +205,21 @@ Poco::Timestamp DataPartStorageOnDiskPacked::getFileLastModified(const String & 
     return disk->getLastModified(getRelativeDataPath());
 }
 
+const String * DataPartStorageOnDiskPacked::findFileOverride(const std::string & file_name) const
+{
+    /// Use the shared capability lookup: it unwraps a filesystem cache disk (`type = cache`) to the Keeper metadata
+    /// storage, while a direct cast to DiskObjectStorage would fail for a cached shared disk (agy #3).
+    const auto * keeper_storage = getKeeperMetadataStorage(volume->getDisk());
+    if (!keeper_storage)
+        return nullptr;
+    return keeper_storage->getScopedFileContentOverride((fs::path(root_path) / part_dir / file_name).string());
+}
+
 bool DataPartStorageOnDiskPacked::existsFileImpl(const std::string & file_name) const
 {
+    if (findFileOverride(file_name))
+        return true;
+
     /// Packed skip-index substreams live inside the per-part skp_idx.packed archive (which is
     /// itself a virtual file inside data.packed). The outer data.packed reader's index only
     /// knows about skp_idx.packed as a single blob, not about its inner virtual files — so we
@@ -226,6 +242,9 @@ bool DataPartStorageOnDiskPacked::existsFileImpl(const std::string & file_name) 
 
 size_t DataPartStorageOnDiskPacked::getFileSizeImpl(const String & file_name) const
 {
+    if (const auto * override_content = findFileOverride(file_name))
+        return override_content->size();
+
     /// See existsFileImpl() for why we consult the skip-indices overlay first.
     if (looksLikePackedSkipIndexFile(file_name))
     {
@@ -323,6 +342,20 @@ void DataPartStorageOnDiskPacked::prepareReadImpl(
     std::optional<size_t> read_hint,
     ReadPipeline & pipeline) const
 {
+    if (const auto * override_content = findFileOverride(name))
+    {
+        String content = *override_content;
+        pipeline.setSource(
+            [file_name = name, content = std::move(content)](const StoredObject &, const ReadSettings &, bool, bool)
+                -> std::unique_ptr<ReadBufferFromFileBase>
+            {
+                return std::make_unique<ReadBufferFromOwnMemoryFile>(file_name, content);
+            },
+            StoredObjects{StoredObject(name, "", content.size())},
+            settings);
+        return;
+    }
+
     /// See existsFileImpl() for why we consult the skip-indices overlay first. The overlay's offsets
     /// are relative to skp_idx.packed, which is itself a virtual file inside data.packed rather
     /// than a standalone file on disk. So compose: get the virtual file's offset+size from the
@@ -376,6 +409,9 @@ std::unique_ptr<ReadBufferFromFileBase> DataPartStorageOnDiskPacked::readFileIfE
     const ReadSettings & settings,
     std::optional<size_t> read_hint) const
 {
+    if (const auto * override_content = findFileOverride(name))
+        return std::make_unique<ReadBufferFromOwnMemoryFile>(name, *override_content);
+
     /// The base file-read overlay is disabled for packed storage (getArchiveReaderForFile returns
     /// nullptr), so this hook serves both the packed index substreams and the native part files.
     /// prepareReadImpl already routes skip-index substreams through the inner-archive composition,

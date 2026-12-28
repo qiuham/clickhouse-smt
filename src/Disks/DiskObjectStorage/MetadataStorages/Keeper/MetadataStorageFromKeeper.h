@@ -186,6 +186,8 @@ public:
     private:
         const MetadataStorageFromKeeper * storage;
     };
+    /// The transient content of a file received from a peer on this thread, if any (G13 Packed read path).
+    const String * getScopedFileContentOverride(const String & path) const { return findFileOverride(path); }
     /// Exports the cached subtree of `path` without going to Keeper (a metadata hint or a peer fetch of a part).
     bool exportCacheSubtree(const std::string & path, std::string & serialized_cache_update_description) const;
     bool hasCachedNode(const std::string & path) const;

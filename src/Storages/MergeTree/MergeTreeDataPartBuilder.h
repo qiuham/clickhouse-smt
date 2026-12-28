@@ -54,6 +54,8 @@ public:
     Self & withPartFormat(MergeTreeDataPartFormat format_);
     Self & withPartFormatFromDisk();
     Self & withBytesAndRows(size_t bytes_uncompressed, size_t rows_count, UInt32 part_level);
+    /// Reads the archive index of a Packed part from the serialized in-memory index of a peer instead of the disk.
+    Self & withPackedAuxiliaryInfo(String auxiliary_info_);
 
     using PartStorageAndMarkType = std::pair<MutableDataPartStoragePtr, std::optional<MarkType>>;
 
@@ -61,7 +63,8 @@ public:
         const VolumePtr & volume_,
         const String & root_path_,
         const String & part_dir_,
-        const ReadSettings & read_settings);
+        const ReadSettings & read_settings,
+        const String * packed_auxiliary_info = nullptr);
 
 private:
     Self & withPartFormatFromVolume();
@@ -73,7 +76,8 @@ private:
         const String & root_path_,
         const String & part_dir_,
         bool initialize,
-        const ReadSettings & read_settings);
+        const ReadSettings & read_settings,
+        const String * packed_auxiliary_info = nullptr);
 
     const MergeTreeData & data;
     const String name;
@@ -89,6 +93,7 @@ private:
 
     const PartDirIntent intent;
     const ReadSettings read_settings;
+    std::optional<String> packed_auxiliary_info;
 };
 
 }

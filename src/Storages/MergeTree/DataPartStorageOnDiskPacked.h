@@ -118,6 +118,9 @@ public:
 #endif
 
 private:
+    /// G13: a metadata file served from a transient peer override on this thread, without reading the archive.
+    const String * findFileOverride(const std::string & file_name) const;
+
     /// Reader is initialized from index of archive if file
     /// with archive exists or after finalization of writer.
     std::optional<PackedFilesReader> reader;

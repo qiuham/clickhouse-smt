@@ -464,6 +464,15 @@ private:
 public:
     /// Returns the per-part MinMaxIndex. Lazy-creates an empty one for temporary parts and lazy-loads from disk for committed parts.
     MinMaxIndexPtr getMinMaxIndex() const;
+#if CLICKHOUSE_CLOUD
+    /// G13 (agy #4.3): the already loaded MinMaxIndex, or nullptr. Never loads from disk.
+    MinMaxIndexPtr tryGetMinMaxIndex() const;
+    /// Index granularity received with the part metadata from a peer; loadColumnsChecksumsIndexes takes it instead of reading marks.
+    void setPreloadedIndexGranularity(MergeTreeIndexGranularityPtr preloaded_granularity) { preloaded_index_granularity = std::move(preloaded_granularity); }
+    /// Primary index columns received as a structured in-memory value from a peer; loadColumnsChecksumsIndexes installs them
+    /// directly (independent of primary_key_lazy_load / primary_key_cache) instead of reading primary.* from the shared disk.
+    void setPreloadedIndex(Columns preloaded_index_) { preloaded_index = std::move(preloaded_index_); has_preloaded_index = true; }
+#endif
 
     /// Replace the in-memory MinMaxIndex pointer; pass nullptr to drop and force reload on next access.
     void setMinMaxIndex(MinMaxIndexPtr minmax_index) const;
@@ -489,6 +498,13 @@ public:
 
     /// Version of part metadata (columns, pk and so on). Managed properly only for replicated merge tree.
     int32_t metadata_version{};
+
+#if CLICKHOUSE_CLOUD
+    /// Set before loadColumnsChecksumsIndexes for a peer-fetched part; consumed there.
+    MergeTreeIndexGranularityPtr preloaded_index_granularity;
+    Columns preloaded_index;
+    bool has_preloaded_index = false;
+#endif
 
     /// The number of temporary projection block.
     /// It is set while rebuilding projections in merges or mutations.
