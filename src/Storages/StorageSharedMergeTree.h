@@ -8,6 +8,7 @@
 #include <Storages/MergeTree/EphemeralLockInZooKeeper.h>
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/MergeTree/MergeTreeDataWriter.h>
+#include <Storages/MergeTree/MergeTreeCommittingBlock.h>
 #include <Storages/MergeTree/ReplicatedTableStatus.h>
 #include <Storages/MergeTree/MergeTreeDataMergerMutator.h>
 #include <Storages/SharedMergeTree/MergeCoordinator.h>
@@ -424,9 +425,15 @@ public:
         /// The czxid of `parts/<partition>` when the merge result was published; not the `block_numbers` instance.
         Int64 merge_sources_instance = 0;
 
-        String toString() const;
+        /// `with_extra_data` false writes the old format: required columns only, no G05 identities/sources.
+        String toString(bool with_extra_data) const;
         static PartRecord parse(const String & value);
     };
+
+    /// Whether new Keeper part records and committing block locks carry the optional extra data.
+    bool writesKeeperPartsExtraData() const;
+    /// The data of a block number lock: the op under extra data, an empty legacy string otherwise.
+    String committingBlockLockData(CommittingBlock::Op op) const;
 
     /// The partition commands of one ALTER. An error after one of them was committed says so (CommittedStatement.cpp).
     Pipe alterPartition(const StorageMetadataPtr & metadata_snapshot, const PartitionCommands & commands, ContextPtr query_context) override;

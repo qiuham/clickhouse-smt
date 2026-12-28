@@ -612,12 +612,14 @@ std::vector<MergeAssignment> SharedMergeTreeMergeSelectingTask::selectMutations(
         auto expected = get_expected(part);
         if (!expected)
             continue;
-        /// No in-flight Op::Update below the mutation version in this partition (agy M7).
+        /// No in-flight Op::Update below the mutation version in this partition (agy M7). Without extra data the lock
+        /// data is empty and parses as Op::Unknown, which may be an Update: skip conservatively as well.
         if (auto cit = committing.find(part->info.getPartitionId()); cit != committing.end())
         {
             bool update_in_flight = false;
             for (const auto & block : cit->second)
-                if (block.op == CommittingBlock::Op::Update && block.number < expected->mutation_version)
+                if ((block.op == CommittingBlock::Op::Update || block.op == CommittingBlock::Op::Unknown)
+                    && block.number < expected->mutation_version)
                 {
                     update_in_flight = true;
                     break;
@@ -863,7 +865,7 @@ ClaimedIntentionPtr SharedMergeTreeMergeSelectingTask::claim(
             return nullptr;
         record.locked_by = intention.id;
         intention.sources.push_back({future_part->parts[i]->name, response.stat.czxid});
-        ops.emplace_back(zkutil::makeSetRequest(paths[i + 1], record.toString(), response.stat.version));
+        ops.emplace_back(zkutil::makeSetRequest(paths[i + 1], record.toString(/*with_extra_data=*/true), response.stat.version));
     }
     ops[intention_idx] = zkutil::makeCreateRequest(
         partition_path / MergeMutateIntention::nodeName(intention.result_name), intention.toString(), zkutil::CreateMode::Persistent);

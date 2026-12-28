@@ -70,7 +70,7 @@ StorageSharedMergeTree::MutationBlockNumbers StorageSharedMergeTree::allocateUpd
     /// As allocateMutationBlockNumbers (design 5.7) with the Op::Update lock data (design 5.9).
     MutationBlockNumbers result;
     const std::set<String> affected = getPartitionIdsAffectedByCommands(commands, query_context);
-    const String lock_data = serializeCommittingBlockOpToString(CommittingBlock::Op::Update);
+    const String lock_data = committingBlockLockData(CommittingBlock::Op::Update);
     const fs::path block_numbers_path = fs::path(zookeeper_path) / "block_numbers";
     if (affected.size() == 1)
     {

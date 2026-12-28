@@ -642,7 +642,7 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
                 }
 
                 auto lock = storage.allocateBlockNumber(
-                    partition_id, zookeeper, deduplication_paths, serializeCommittingBlockOpToString(CommittingBlock::Op::NewPart));
+                    partition_id, zookeeper, deduplication_paths, storage.committingBlockLockData(CommittingBlock::Op::NewPart));
 
                 if (!lock.getConflictPath().empty())
                 {
@@ -768,11 +768,17 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
                 /// fails here (and not at the creation of the record below).
                 const size_t partition_check_idx = ops.size();
                 ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(partition_path, -1, state.partition_czxid));
+                const bool write_extra_data = storage.writesKeeperPartsExtraData();
+                if (!write_extra_data)
+                    state.generation.clear();
+                else if (state.generation.empty())
+                    state.generation = toString(UUIDHelpers::generateV4());
                 StorageSharedMergeTree::PartRecord part_record;
                 part_record.metadata_version = part->getMetadataVersion();
-                part_record.generation = state.generation;
+                if (write_extra_data)
+                    part_record.generation = state.generation;
                 ops.emplace_back(zkutil::makeCreateRequest(
-                    partition_path / part->name, part_record.toString(), zkutil::CreateMode::Persistent));
+                    partition_path / part->name, part_record.toString(write_extra_data), zkutil::CreateMode::Persistent));
                 /// Notifications only, without versions (design 3.4).
                 ops.emplace_back(zkutil::makeSetRequest(partition_path, "", -1));
                 ops.emplace_back(zkutil::makeSetRequest(table_path / "virtual_parts", "", -1));

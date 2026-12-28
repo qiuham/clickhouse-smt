@@ -187,7 +187,7 @@ void SharedMergeTreeSinkPatch::commit(const std::shared_ptr<DatabaseDDLOperation
         /// created here: parts/patch-… is created by the publish multi (agy M3.3).
         auto patch_lock = storage.allocatePatchBlockNumber(part_to_commit.patch_partition_id,
             ZooKeeperWithFaultInjection::createInstance(0, 0, holder.zookeeper, "lightweight_update", log), {},
-            serializeCommittingBlockOpToString(CommittingBlock::Op::Unknown));
+            storage.committingBlockLockData(CommittingBlock::Op::Unknown));
         part->info.min_block = patch_lock.getNumber();
         part->info.max_block = patch_lock.getNumber();
         part->info.mutation = part_to_commit.data_version;
@@ -353,8 +353,8 @@ void SharedMergeTreeSinkPatch::commit(const std::shared_ptr<DatabaseDDLOperation
             StorageSharedMergeTree::PartRecord record;
             record.metadata_version = holder.metadata_version;
             ops.emplace_back(zkutil::makeCreateRequest(
-                table_path / "parts" / p.part->patch_partition_id / p.part->temp_part->part->name, record.toString(),
-                zkutil::CreateMode::Persistent));
+                table_path / "parts" / p.part->patch_partition_id / p.part->temp_part->part->name,
+                record.toString(storage.writesKeeperPartsExtraData()), zkutil::CreateMode::Persistent));
             ops.emplace_back(zkutil::makeSetRequest(table_path / "parts" / p.part->patch_partition_id, "", -1));
             /// A new patch partition directory appears: readers that check the version of `parts/<orig>` and `parts` notice it.
             ops.emplace_back(zkutil::makeSetRequest(table_path / "parts" / p.part->original_partition_id, "", -1));

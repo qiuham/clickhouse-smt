@@ -375,7 +375,7 @@ StorageSharedMergeTree::MutationBlockNumbers StorageSharedMergeTree::allocateMut
     /// (design 5.7, the entry applies only to it).
     MutationBlockNumbers result;
     const std::set<String> affected = getPartitionIdsAffectedByCommands(commands, query_context);
-    const String lock_data = serializeCommittingBlockOpToString(CommittingBlock::Op::Mutation);
+    const String lock_data = committingBlockLockData(CommittingBlock::Op::Mutation);
     const fs::path block_numbers_path = fs::path(zookeeper_path) / "block_numbers";
     if (affected.size() == 1)
     {

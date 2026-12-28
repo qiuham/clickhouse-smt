@@ -64,7 +64,7 @@ TEST(SharedMergeTreeColdRead, PartRecordRoundTrip)
     record.merge_source_record_czxids = {"101", "102"};
     record.merge_sources_instance = 999;
 
-    const auto parsed = StorageSharedMergeTree::PartRecord::parse(record.toString());
+    const auto parsed = StorageSharedMergeTree::PartRecord::parse(record.toString(true));
     EXPECT_EQ(parsed.metadata_version, 42);
     EXPECT_EQ(parsed.locked_by, "lock-1");
     EXPECT_EQ(parsed.merged_by, "intention-1");
@@ -84,6 +84,28 @@ TEST(SharedMergeTreeColdRead, PartRecordRoundTrip)
     EXPECT_TRUE(legacy.merge_source_generations.empty());
     EXPECT_TRUE(legacy.merge_source_record_czxids.empty());
     EXPECT_EQ(legacy.merge_sources_instance, 0);
+
+    /// Old format without extra data keeps the required columns and omits the G05 identity/source columns.
+    const auto minimal = record.toString(false);
+    EXPECT_NE(minimal.find("metadata_version: 42\n"), String::npos);
+    EXPECT_NE(minimal.find("locked_by: lock-1\n"), String::npos);
+    EXPECT_NE(minimal.find("merged_by: intention-1\n"), String::npos);
+    EXPECT_NE(minimal.find("attempt: attempt-1\n"), String::npos);
+    EXPECT_EQ(minimal.find("generation:"), String::npos);
+    EXPECT_EQ(minimal.find("merge_sources:"), String::npos);
+    EXPECT_EQ(minimal.find("merge_source_generations:"), String::npos);
+    EXPECT_EQ(minimal.find("merge_source_record_czxids:"), String::npos);
+    EXPECT_EQ(minimal.find("merge_sources_instance:"), String::npos);
+    const auto parsed_minimal = StorageSharedMergeTree::PartRecord::parse(minimal);
+    EXPECT_EQ(parsed_minimal.metadata_version, 42);
+    EXPECT_EQ(parsed_minimal.locked_by, "lock-1");
+    EXPECT_EQ(parsed_minimal.merged_by, "intention-1");
+    EXPECT_EQ(parsed_minimal.attempt, "attempt-1");
+    EXPECT_TRUE(parsed_minimal.generation.empty());
+    EXPECT_TRUE(parsed_minimal.merge_sources.empty());
+    EXPECT_TRUE(parsed_minimal.merge_source_generations.empty());
+    EXPECT_TRUE(parsed_minimal.merge_source_record_czxids.empty());
+    EXPECT_EQ(parsed_minimal.merge_sources_instance, 0);
 }
 
 TEST(SharedMergeTreeColdRead, SourcesCoverMergedPart)

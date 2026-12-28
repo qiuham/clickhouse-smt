@@ -734,7 +734,7 @@ bool StorageSharedMergeTree::tryPublishMountedParts(
     zookeeper->get(table_path / "metadata", &metadata_stat);
     PartRecord record;
     record.metadata_version = metadata_stat.version;
-    const String record_data = record.toString();
+    const String record_data = record.toString(writesKeeperPartsExtraData());
 
     struct PartToPublish
     {

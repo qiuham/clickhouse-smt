@@ -868,12 +868,6 @@ void StorageSharedMergeTree::checkNewSettings(
         throw Exception(ErrorCodes::NOT_IMPLEMENTED,
             "SharedMergeTree does not support the setting `merge_selector_algorithm = 'manual'`");
 
-    /// Only if stated: an older `compatibility` makes 0 the default (SettingsChangesHistory.cpp).
-    if (is_stated("shared_merge_tree_enable_keeper_parts_extra_data")
-        && !new_settings[MergeTreeSetting::shared_merge_tree_enable_keeper_parts_extra_data])
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
-            "The setting `shared_merge_tree_enable_keeper_parts_extra_data = 0` is not implemented");
-
     /// The text of tests/clickhouse-test ("cloud_mode=1 restricts index_granularity=0"). A new definition is checked in
     /// InterpreterCreateQuery, which knows what the user wrote. Only a stated 0, there and here.
     if (old_settings && local_context->getSettingsRef()[Setting::cloud_mode]
@@ -3055,9 +3049,10 @@ Strings splitCommaSeparated(const String & value)
 
 }
 
-String StorageSharedMergeTree::PartRecord::toString() const
+String StorageSharedMergeTree::PartRecord::toString(bool with_extra_data) const
 {
-    /// `metadata_version` is always written (design 5.7); the other attributes only when they are set.
+    /// Required columns: `metadata_version` (structure conversions, design 5.7), the source lock and the merge commit
+    /// identity are always written. The G05 identity/source columns are written only with extra data.
     WriteBufferFromOwnString out;
     out << PART_RECORD_FORMAT << "metadata_version: " << metadata_version << "\n";
     if (!locked_by.empty())
@@ -3066,16 +3061,29 @@ String StorageSharedMergeTree::PartRecord::toString() const
         out << "merged_by: " << merged_by << "\n";
     if (!attempt.empty())
         out << "attempt: " << attempt << "\n";
-    if (!generation.empty())
-        out << "generation: " << generation << "\n";
-    if (!merge_sources.empty())
+    if (with_extra_data)
     {
-        out << "merge_sources: " << joinCommaSeparated(merge_sources) << "\n";
-        out << "merge_source_generations: " << joinCommaSeparated(merge_source_generations) << "\n";
-        out << "merge_source_record_czxids: " << joinCommaSeparated(merge_source_record_czxids) << "\n";
-        out << "merge_sources_instance: " << merge_sources_instance << "\n";
+        if (!generation.empty())
+            out << "generation: " << generation << "\n";
+        if (!merge_sources.empty())
+        {
+            out << "merge_sources: " << joinCommaSeparated(merge_sources) << "\n";
+            out << "merge_source_generations: " << joinCommaSeparated(merge_source_generations) << "\n";
+            out << "merge_source_record_czxids: " << joinCommaSeparated(merge_source_record_czxids) << "\n";
+            out << "merge_sources_instance: " << merge_sources_instance << "\n";
+        }
     }
     return out.str();
+}
+
+bool StorageSharedMergeTree::writesKeeperPartsExtraData() const
+{
+    return (*getSettings())[MergeTreeSetting::shared_merge_tree_enable_keeper_parts_extra_data];
+}
+
+String StorageSharedMergeTree::committingBlockLockData(CommittingBlock::Op op) const
+{
+    return writesKeeperPartsExtraData() ? serializeCommittingBlockOpToString(op) : String{};
 }
 
 StorageSharedMergeTree::PartRecord StorageSharedMergeTree::PartRecord::parse(const String & value)
@@ -3996,7 +4004,7 @@ void StorageSharedMergeTree::releaseIntention(const IntentionState & state_to_re
                 record.locked_by.clear();
                 const String source_path = partition_path / state.intention.sources[i].name;
                 ops.emplace_back(makeCheckStatRequest(source_path, state.source_versions[i], state.intention.sources[i].czxid));
-                ops.emplace_back(zkutil::makeSetRequest(source_path, record.toString(), state.source_versions[i]));
+                ops.emplace_back(zkutil::makeSetRequest(source_path, record.toString(/*with_extra_data=*/true), state.source_versions[i]));
             }
             ops.emplace_back(zkutil::makeSetRequest(partition_path, "", -1));
             ops.emplace_back(zkutil::makeSetRequest(fs::path(zookeeper_path) / "virtual_parts", "", -1));

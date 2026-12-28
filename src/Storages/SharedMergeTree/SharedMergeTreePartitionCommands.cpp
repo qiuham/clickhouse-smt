@@ -475,7 +475,7 @@ struct DropRange
 DropRange makeDropRange(StorageSharedMergeTree & storage, const String & partition_id, const zkutil::ZooKeeperPtr & zookeeper)
 {
     DropRange range;
-    range.lock = storage.allocateBlockNumber(partition_id, withoutFaults(zookeeper), {}, serializeCommittingBlockOpToString(CommittingBlock::Op::NewPart));
+    range.lock = storage.allocateBlockNumber(partition_id, withoutFaults(zookeeper), {}, storage.committingBlockLockData(CommittingBlock::Op::NewPart));
     range.lock_ref = statLock(zookeeper, range.lock->getPath());
     const UInt64 right = range.lock->getNumber();
     if (right == 0)
@@ -817,7 +817,7 @@ NewPart allocateNewPart(StorageSharedMergeTree & table, const String & partition
     for (size_t i = 0; i < 1000; ++i)
     {
         NewPart part;
-        part.lock = table.allocateBlockNumber(partition_id, withoutFaults(zookeeper), {}, serializeCommittingBlockOpToString(CommittingBlock::Op::NewPart));
+        part.lock = table.allocateBlockNumber(partition_id, withoutFaults(zookeeper), {}, table.committingBlockLockData(CommittingBlock::Op::NewPart));
         part.lock_ref = statLock(zookeeper, part.lock->getPath());
         part.name = partName(MergeTreePartInfo(partition_id, part.lock->getNumber(), part.lock->getNumber(), level, 0));
         const fs::path dir = fs::path(table.getSharedPathOnDisk()) / part.name;
@@ -1043,7 +1043,7 @@ std::optional<PartitionCommandResultInfo> StorageSharedMergeTree::attachSharedPa
         }
         const size_t alter_entries_end = ops.size();
         check.addInstance(fs::path(zookeeper_path) / "block_numbers" / partition_id, target.partition_czxid, ops);
-        ops.emplace_back(zkutil::makeCreateRequest(record_path, record.toString(), zkutil::CreateMode::Persistent));
+        ops.emplace_back(zkutil::makeCreateRequest(record_path, record.toString(writesKeeperPartsExtraData()), zkutil::CreateMode::Persistent));
         removeLock(ops, target.lock_ref);
         notify(ops, *this, partition_id);
 
@@ -1253,7 +1253,7 @@ bool StorageSharedMergeTree::dropPartitionById(const String & partition_id, bool
         }
 
         const String range_path = fs::path(zookeeper_path) / "parts" / partition_id / range.name;
-        ops.emplace_back(zkutil::makeCreateRequest(range_path, PartRecord{}.toString(), zkutil::CreateMode::Persistent));
+        ops.emplace_back(zkutil::makeCreateRequest(range_path, PartRecord{}.toString(writesKeeperPartsExtraData()), zkutil::CreateMode::Persistent));
         check.proof_records.push_back(range_path);
         removeLock(ops, range.lock_ref);
         notify(ops, *this, partition_id);
@@ -1314,7 +1314,7 @@ void StorageSharedMergeTree::truncateImpl(
 
         /// One lock in every partition, the empty ones too (O6-1); the constructor checks the version of `block_numbers`.
         EphemeralLocksInAllPartitions all_locks(
-            table_path / "block_numbers", "block-", "", serializeCommittingBlockOpToString(CommittingBlock::Op::NewPart), *zookeeper);
+            table_path / "block_numbers", "block-", "", committingBlockLockData(CommittingBlock::Op::NewPart), *zookeeper);
         const bool nothing_to_drop = std::ranges::all_of(all_locks.getLocks(), [](const auto & lock) { return lock.number == 0; });
         if (nothing_to_drop)
         {
@@ -1346,7 +1346,7 @@ void StorageSharedMergeTree::truncateImpl(
                 throw Exception(ErrorCodes::ABORTED, "Partition {} was removed during TRUNCATE", lock.partition_id);
             const String range_path = table_path / "parts" / lock.partition_id / partName(info);
             check.addInstance(block_numbers_path, partition_stat.czxid, ops);
-            ops.emplace_back(zkutil::makeCreateRequest(range_path, PartRecord{}.toString(), zkutil::CreateMode::Persistent));
+            ops.emplace_back(zkutil::makeCreateRequest(range_path, PartRecord{}.toString(writesKeeperPartsExtraData()), zkutil::CreateMode::Persistent));
             ops.emplace_back(zkutil::makeSetRequest(table_path / "parts" / lock.partition_id, "", -1));
             check.proof_records.push_back(range_path);
             partition_ids.insert(lock.partition_id);
@@ -1841,7 +1841,7 @@ bool StorageSharedMergeTree::replacePartitionFromById(
         {
             const String range_path = fs::path(zookeeper_path) / "parts" / partition_id / range->name;
             check.addInstance(fs::path(zookeeper_path) / "block_numbers" / partition_id, range->partition_czxid, ops);
-            ops.emplace_back(zkutil::makeCreateRequest(range_path, PartRecord{}.toString(), zkutil::CreateMode::Persistent));
+            ops.emplace_back(zkutil::makeCreateRequest(range_path, PartRecord{}.toString(writesKeeperPartsExtraData()), zkutil::CreateMode::Persistent));
             removeLock(ops, range->lock_ref);
             check.locks.push_back(range->lock_ref);
             check.proof_records.push_back(range_path);
@@ -1865,7 +1865,7 @@ bool StorageSharedMergeTree::replacePartitionFromById(
                 ? PartRecord::parse(source_part.record).metadata_version : structures.target->getMetadataVersion();
             const String record_path = fs::path(zookeeper_path) / "parts" / partition_id / target.name;
             check.addInstance(fs::path(zookeeper_path) / "block_numbers" / partition_id, target.partition_czxid, ops);
-            ops.emplace_back(zkutil::makeCreateRequest(record_path, record.toString(), zkutil::CreateMode::Persistent));
+            ops.emplace_back(zkutil::makeCreateRequest(record_path, record.toString(writesKeeperPartsExtraData()), zkutil::CreateMode::Persistent));
             removeLock(ops, target.lock_ref);
             check.locks.push_back(target.lock_ref);
             check.proof_records.push_back(record_path);
@@ -2005,7 +2005,7 @@ void StorageSharedMergeTree::movePartitionToTable(const StoragePtr & dest_table,
             ops.emplace_back(zkutil::makeCheckRequest(fs::path(zookeeper_path) / "parts", parts_root_version));
         checkSourcePartition(ops, fs::path(zookeeper_path) / "parts" / partition_id, *read_sources);
         check.addInstance(fs::path(zookeeper_path) / "block_numbers" / partition_id, range.partition_czxid, ops);
-        ops.emplace_back(zkutil::makeCreateRequest(range_path, PartRecord{}.toString(), zkutil::CreateMode::Persistent));
+        ops.emplace_back(zkutil::makeCreateRequest(range_path, PartRecord{}.toString(writesKeeperPartsExtraData()), zkutil::CreateMode::Persistent));
         removeLock(ops, range.lock_ref);
 
         std::vector<NewPart> targets;
@@ -2022,7 +2022,7 @@ void StorageSharedMergeTree::movePartitionToTable(const StoragePtr & dest_table,
             record.metadata_version = structures.target->getMetadataVersion();
             const String record_path = fs::path(dest->zookeeper_path) / "parts" / partition_id / target.name;
             check.addInstance(fs::path(dest->zookeeper_path) / "block_numbers" / partition_id, target.partition_czxid, ops);
-            ops.emplace_back(zkutil::makeCreateRequest(record_path, record.toString(), zkutil::CreateMode::Persistent));
+            ops.emplace_back(zkutil::makeCreateRequest(record_path, record.toString(dest->writesKeeperPartsExtraData()), zkutil::CreateMode::Persistent));
             removeLock(ops, target.lock_ref);
             check.locks.push_back(target.lock_ref);
             check.proof_records.push_back(record_path);

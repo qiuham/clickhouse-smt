@@ -288,7 +288,7 @@ bool ReduceBlockingPartsTask::clearCoveredPatches(const zkutil::ZooKeeperPtr & z
                 if (record.locked_by != parsed.id)
                     continue;   /// Not locked by this intention any more.
                 record.locked_by.clear();
-                sources.push_back({(partition_path / source.name).string(), record.toString(), source_stat.version, source_stat.czxid});
+                sources.push_back({(partition_path / source.name).string(), record.toString(/*with_extra_data=*/true), source_stat.version, source_stat.czxid});
             }
             if (read_failed)
                 continue;

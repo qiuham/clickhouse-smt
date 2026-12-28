@@ -400,7 +400,8 @@ void SharedMergeTreeMergeMutateTask::commit()
             version = std::min(version, source->getMetadataVersion());
         part->setColumns(part->getColumns(), part->getSerializationInfos(), version);
     }
-    const String part_generation = toString(UUIDHelpers::generateV4());
+    const bool write_extra_data = storage.writesKeeperPartsExtraData();
+    const String part_generation = write_extra_data ? toString(UUIDHelpers::generateV4()) : String{};
     record.metadata_version = part->getMetadataVersion();
     record.merged_by = intention.id;
     record.attempt = attempt;
@@ -420,7 +421,8 @@ void SharedMergeTreeMergeMutateTask::commit()
         && intention_state.source_records.size() == intention.sources.size()
         && claimed->future_part->parts.size() == intention.sources.size()
         && intention_state.partition_czxid != 0
-        && !part->hasLightweightDelete();
+        && !part->hasLightweightDelete()
+        && write_extra_data;
     Strings source_generations;
     if (prefer_sources_eligible)
     {
@@ -459,7 +461,7 @@ void SharedMergeTreeMergeMutateTask::commit()
             record.merge_source_record_czxids.push_back(toString(intention.sources[i].czxid));
         }
         record.merge_sources_instance = intention_state.partition_czxid;
-        if (record.toString().size() > 8192)
+        if (record.toString(write_extra_data).size() > 8192)
         {
             record.merge_sources.clear();
             record.merge_source_generations.clear();
@@ -467,7 +469,8 @@ void SharedMergeTreeMergeMutateTask::commit()
             record.merge_sources_instance = 0;
         }
     }
-    ops.emplace_back(zkutil::makeCreateRequest(partition_path / part->name, record.toString(), zkutil::CreateMode::Persistent));
+    ops.emplace_back(zkutil::makeCreateRequest(
+        partition_path / part->name, record.toString(write_extra_data), zkutil::CreateMode::Persistent));
     {
         /// The sources leave the set of parts: a batch of `outdated_parts` (design 6.1), read by OutdatedPartsQuorumThread.
         OutdatedPartsBatch batch{.partition_id = intention_state.partition_id, .parts = {}, .min_metadata_version = {}};
