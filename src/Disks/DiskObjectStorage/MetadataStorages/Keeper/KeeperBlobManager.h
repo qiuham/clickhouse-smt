@@ -66,6 +66,8 @@ public:
     const String & refcountRoot() const { return refcount_path; }
     /// The `pending_copies` directory (`_blob_manager/pending_copies`).
     const String & pendingCopiesRoot() const { return pending_copies_path; }
+    /// The `dead` directory (`_blob_manager/dead`).
+    const String & deadRoot() const { return dead_path; }
 
     /// Atomically consumes one pending copy record: CheckStat(record, version, czxid) + Remove(record) + Create(dead/<n>)
     /// with the real sizes. Returns whether the multi won; a lost race or a Keeper error returns false and leaves the record.
@@ -85,6 +87,10 @@ public:
 
     /// Requests that put `objects` into the dead queue (one node per `MAX_OBJECTS_IN_BATCH` objects).
     void addEnqueueRequests(const StoredObjects & objects, Coordination::Requests & requests) const;
+
+    /// The dead-queue batch node value. Exposed (with deserializeBatch) so the orphan reclaim can size batches against
+    /// the Keeper request limit without duplicating the batch format.
+    static String serializeBatch(const StoredObjects & objects);
 
     void createNodes(zkutil::ZooKeeper & zookeeper) const;
 
@@ -150,8 +156,6 @@ private:
     /// The batches of the queue are read in order, one multi-read page (multiReadBatch names) at a time.
     Strings listBatches(zkutil::ZooKeeper & zookeeper) const;
     std::vector<Batch> readBatchPage(zkutil::ZooKeeper & zookeeper, const Strings & names, size_t begin, size_t page_size) const;
-
-    static String serializeBatch(const StoredObjects & objects);
 
     const String root;
     const String links_path;

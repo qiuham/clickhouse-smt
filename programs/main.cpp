@@ -103,7 +103,6 @@ int mainEntryClickHouseSharedCatalogUtil(int argc, char ** argv);
 int mainEntryClickHouseDistributedCache(int argc, char ** argv);
 #endif
 int mainEntryClickHouseSharedMergeTreeGarbageCleaner(int argc, char ** argv);
-int mainEntryClickHouseSharedMergeTreeOrphanInventory(int argc, char ** argv);
 int mainEntryClickHouseClearZooKeeperLocks(int argc, char ** argv);
 int mainEntryClickHouseMangler(int argc, char ** argv);
 #endif
@@ -188,7 +187,6 @@ std::pair<std::string_view, MainFunc> clickhouse_applications[] =
 /// Private-only programs
 #if CLICKHOUSE_CLOUD
     {"shared-merge-tree-garbage-cleaner", mainEntryClickHouseSharedMergeTreeGarbageCleaner},
-    {"shared-merge-tree-orphan-inventory", mainEntryClickHouseSharedMergeTreeOrphanInventory},
     {"clear-zookeeper-locks", mainEntryClickHouseClearZooKeeperLocks},
     {"shared-catalog-util", mainEntryClickHouseSharedCatalogUtil},
     {"mangler", mainEntryClickHouseMangler},

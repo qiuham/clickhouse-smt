@@ -29,6 +29,14 @@ namespace DB
 /// The directory instances `(czxid, version, cversion, pzxid, numChildren)` and the file instances `(czxid, version)` read in
 /// every pass are compared; a change triggers a rescan (up to a few rounds), and a walk that cannot be confirmed complete is
 /// marked `degraded` (the caller must then never report an `orphan_candidate`).
+struct KeeperBlobReferenceWalkOptions
+{
+    /// Run sync(keeper_path) on the actual session before the required-node check on every round.
+    bool sync_on_start = false;
+    /// Fail with Unstable on session loss instead of reconnecting and rerunning (reclaim requires the synced session).
+    bool reject_session_reconnect = false;
+};
+
 class KeeperBlobReferenceWalker
 {
 public:
@@ -114,14 +122,22 @@ public:
         Int64 last_transaction_ctime = 0;
         /// A human-readable note about the status.
         String note;
+        /// The root node instance `czxid:version:cversion:pzxid:numChildren` of the final converged pass. Conservative
+        /// identity check for reclaim (not a globally unique cluster identity).
+        String keeper_root_instance;
+        Int64 keeper_root_czxid = 0;
+        Int32 keeper_root_version = 0;
+        /// The `_blob_manager/dead` directory czxid of the final converged pass, for the enqueue CheckStat.
+        Int64 dead_czxid = 0;
     };
+
 
     explicit KeeperBlobReferenceWalker(size_t batch_size_hint_ = 0) : batch_size_hint(batch_size_hint_) {}
 
     /// Walks the Keeper tree rooted at `keeper_path` (the object key prefix of the disk; empty or `/` is refused). The
     /// connection is read-only and is created by the caller with `ZooKeeper::createWithoutKillingPreviousSessions` (no session
     /// node is written). On a lost session the walker reconnects once with the same args and reruns; a second loss is `unstable`.
-    WalkResult walk(zkutil::ZooKeeperPtr zookeeper, const String & keeper_path);
+    WalkResult walk(zkutil::ZooKeeperPtr zookeeper, const String & keeper_path, const KeeperBlobReferenceWalkOptions & options = {});
 
     /// The flat classification (design 5). Rule 1 (form and life together -> inconsistent) is per-pass: the caller of the
     /// report passes whether the key was actually inconsistent within one pass, so a key that moved between a file and the dead

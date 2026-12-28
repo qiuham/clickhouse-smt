@@ -972,7 +972,7 @@ KeeperBlobReferenceWalker::Classification KeeperBlobReferenceWalker::classify(co
     return Classification::NotReferenced;
 }
 
-KeeperBlobReferenceWalker::WalkResult KeeperBlobReferenceWalker::walk(zkutil::ZooKeeperPtr zookeeper, const String & keeper_path)
+KeeperBlobReferenceWalker::WalkResult KeeperBlobReferenceWalker::walk(zkutil::ZooKeeperPtr zookeeper, const String & keeper_path, const KeeperBlobReferenceWalkOptions & options)
 {
     const String root = normalizeRootChecked(keeper_path);
     const String blob = blobManagerPath(root);
@@ -981,6 +981,8 @@ KeeperBlobReferenceWalker::WalkResult KeeperBlobReferenceWalker::walk(zkutil::Zo
     {
         try
         {
+            if (options.sync_on_start)
+                zookeeper->sync(root);
             validateRequiredNodes(zookeeper, root);
             const String compatible_prefix = root.substr(1) + "/";
             WalkResult result;
@@ -1000,6 +1002,8 @@ KeeperBlobReferenceWalker::WalkResult KeeperBlobReferenceWalker::walk(zkutil::Zo
             runPassSafe(zookeeper, ctx2, root, batch_size_hint);
             mergeInto(result, ctx2.result);
 
+            PassResult last_pass_storage = ctx2.result;
+            const PassResult * last_pass = &last_pass_storage;
             bool read_error = ctx1.result.read_error || ctx2.result.read_error;
             bool any_structural = false;
             bool any_active_czxid = false;
@@ -1041,6 +1045,8 @@ KeeperBlobReferenceWalker::WalkResult KeeperBlobReferenceWalker::walk(zkutil::Zo
                         return result;
                     }
                     previous = extra_ctx.result;
+                    last_pass_storage = extra_ctx.result;
+                    last_pass = &last_pass_storage;
                     if (!extra_changes.any)
                     {
                         resolved = true;
@@ -1066,11 +1072,22 @@ KeeperBlobReferenceWalker::WalkResult KeeperBlobReferenceWalker::walk(zkutil::Zo
             else
                 result.status = Status::Complete;
             result.degraded = result.status != Status::Complete;
+            if (const auto it = last_pass->dirs.find(root); it != last_pass->dirs.end())
+            {
+                const auto & instance = it->second;
+                result.keeper_root_instance = std::to_string(instance.czxid) + ":" + std::to_string(instance.version) + ":"
+                    + std::to_string(instance.cversion) + ":" + std::to_string(instance.pzxid) + ":"
+                    + std::to_string(instance.numChildren);
+                result.keeper_root_czxid = instance.czxid;
+                result.keeper_root_version = instance.version;
+            }
+            if (const auto it = last_pass->dirs.find(fs::path(blob) / String(DEAD_NODE)); it != last_pass->dirs.end())
+                result.dead_czxid = it->second.czxid;
             return result;
         }
         catch (const zkutil::KeeperException & e)
         {
-            if (round == 0 && (zookeeper->expired() || Coordination::isHardwareError(e.code)))
+            if (round == 0 && !options.reject_session_reconnect && (zookeeper->expired() || Coordination::isHardwareError(e.code)))
             {
                 zookeeper = zkutil::ZooKeeper::createWithoutKillingPreviousSessions(zookeeper->getArgs());
                 continue;
@@ -1079,7 +1096,7 @@ KeeperBlobReferenceWalker::WalkResult KeeperBlobReferenceWalker::walk(zkutil::Zo
             result.status = Status::Unstable;
             result.degraded = true;
             result.keeper_start = std::chrono::system_clock::now();
-            result.note = "the Keeper session was lost";
+            result.note = options.sync_on_start ? "the Keeper session was lost or sync failed" : "the Keeper session was lost";
             return result;
         }
     }

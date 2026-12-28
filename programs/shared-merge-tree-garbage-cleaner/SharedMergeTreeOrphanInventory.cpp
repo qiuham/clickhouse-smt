@@ -2,7 +2,13 @@
 
 #include <iostream>
 #include <filesystem>
-#include <boost/program_options.hpp>
+#include <fstream>
+#include <sstream>
+#include <algorithm>
+#include <chrono>
+#include <ctime>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <base/types.h>
 #include <base/scope_guard.h>
@@ -15,7 +21,10 @@
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/ZooKeeper/KeeperException.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/Keeper/KeeperBlobManager.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/Keeper/KeeperBlobReferenceWalker.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/Keeper/OrphanReclaimPolicy.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/StoredObject.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/S3/S3ObjectStorage.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/ObjectStorageIterator.h>
 #include <IO/S3/Client.h>
@@ -26,26 +35,14 @@
 #include <IO/WriteHelpers.h>
 #include <Formats/FormatSettings.h>
 #include <Interpreters/Context.h>
+#include <Poco/URI.h>
 #include <Poco/Util/XMLConfiguration.h>
 #if USE_SSL
 #include <Poco/Net/Context.h>
 #include <Poco/Net/SSLManager.h>
 #endif
 
-#include <chrono>
-#include <ctime>
-#include <fcntl.h>
-#include <unistd.h>
-
-/// `clickhouse shared-merge-tree-orphan-inventory`: a read-only inventory of the S3 objects under a disk's object key prefix.
-///
-/// It walks the disk's Keeper metadata tree (KeeperBlobReferenceWalker, which only reads Keeper) and lists the S3 objects of the
-/// same prefix; every S3 object is classified against the referenced set. Nothing is deleted and nothing is written to Keeper or
-/// S3: the only output is a local report (a TSV or JSONL file, written to a temporary file, fsynced and atomically renamed). An
-/// object that no Keeper node mentions is only an `orphan_candidate` when the walk is complete and undegraded and the object is
-/// older than `--min-age-sec` at the time the Keeper traversal started; even then it is a candidate, not a proof that it can be
-/// deleted.
-int mainEntryClickHouseSharedMergeTreeOrphanInventory(int argc, char ** argv);
+#include "SharedMergeTreeOrphanInventory.h"
 
 namespace DB
 {
@@ -53,6 +50,27 @@ namespace ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
     extern const int SUPPORT_IS_DISABLED;
+}
+
+String normalizeOrphanKeeperRoot(const String & raw)
+{
+    if (raw.empty() || raw == "/")
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "The --keeper-path must not be empty or the root '/'");
+    if (raw.front() != '/' || raw.find("//") != String::npos || raw.back() == '/')
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "The --keeper-path must be exactly '/prefix' or '/a/b' (one leading slash, no trailing slash, no empty components): '{}'", raw);
+    return raw;
+}
+
+String normalizeOrphanObjectKeyPrefix(const String & raw, bool allow_trailing_slash)
+{
+    String result = raw;
+    if (allow_trailing_slash && result.size() > 1 && result.back() == '/')
+        result.pop_back();
+    if (result.empty() || result.front() == '/' || result.back() == '/' || result.find("//") != String::npos)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "The object key prefix must be 'prefix' (no leading slash, no empty components, no trailing slash): '{}'", raw);
+    return result;
 }
 
 namespace
@@ -100,27 +118,47 @@ String formatTime(Int64 epoch_sec)
     return String(buf);
 }
 
-/// The only accepted slash convention: a Keeper root is exactly `/prefix` (one leading slash, no trailing slash, no empty
-/// components); an S3 key prefix is exactly `prefix` (no leading slash, at most one trailing slash). Anything else is refused
-/// instead of being normalized: `prefix//` and `prefix/` are different S3 prefixes.
-String normalizeKeeperRoot(const String & raw)
+String normalizeKeeperAddresses(const String & raw)
 {
-    if (raw.empty() || raw == "/")
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "The --keeper-path must not be empty or the root '/'");
-    if (raw.front() != '/' || raw.find("//") != String::npos || raw.back() == '/')
-        throw Exception(ErrorCodes::BAD_ARGUMENTS,
-            "The --keeper-path must be exactly '/prefix' (one leading slash, no trailing slash, no empty components): '{}'", raw);
-    return raw;
+    Strings parts;
+    size_t begin = 0;
+    while (begin <= raw.size())
+    {
+        size_t end = raw.find(',', begin);
+        if (end == String::npos)
+            end = raw.size();
+        String part = raw.substr(begin, end - begin);
+        size_t first = part.find_first_not_of(" \t");
+        size_t last = part.find_last_not_of(" \t");
+        if (first != String::npos)
+            parts.push_back(part.substr(first, last - first + 1));
+        begin = end + 1;
+    }
+    if (parts.empty())
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "--keeper-address is empty");
+    std::sort(parts.begin(), parts.end());
+    parts.erase(std::unique(parts.begin(), parts.end()), parts.end());
+    String result;
+    for (const String & part : parts)
+    {
+        if (!result.empty())
+            result += ",";
+        result += part;
+    }
+    return result;
 }
 
-String normalizeObjectKeyPrefix(const String & raw, bool allow_trailing_slash)
+String endpointIdentityFromURI(const Poco::URI & uri)
 {
-    String result = raw;
-    if (allow_trailing_slash && result.size() > 1 && result.back() == '/')
-        result.pop_back();
-    if (result.empty() || result.front() == '/' || result.back() == '/' || result.find("//") != String::npos)
-        throw Exception(ErrorCodes::BAD_ARGUMENTS,
-            "The object key prefix must be 'prefix' (no leading slash, no empty components, no trailing slash): '{}'", raw);
+    String scheme = uri.getScheme();
+    std::transform(scheme.begin(), scheme.end(), scheme.begin(), [](unsigned char c) { return std::tolower(c); });
+    String host = uri.getHost();
+    std::transform(host.begin(), host.end(), host.begin(), [](unsigned char c) { return std::tolower(c); });
+    int port = uri.getPort();
+    String result = scheme + "://" + host;
+    if (!((scheme == "http" && port == 80) || (scheme == "https" && port == 443)))
+        if (port > 0)
+            result += ":" + std::to_string(port);
     return result;
 }
 
@@ -137,102 +175,83 @@ struct InventoryRow
     String life;
     String keeper_node;
 };
-
 }
 }
 
-int mainEntryClickHouseSharedMergeTreeOrphanInventory(int argc, char ** argv)
-try
+namespace DB
 {
-    namespace po = boost::program_options;
-    using namespace DB;
 
-    po::options_description desc("Allowed options");
-    desc.add_options()
-        ("help,h", "produce help message")
-        ("keeper-address,a", po::value<std::string>()->required(),
-            "addresses of ZooKeeper instances, comma separated. Example: example01e.clickhouse.com:2181")
-        ("keeper-path,p", po::value<std::string>()->required(),
-            "the Keeper prefix of the disk (equals the object key prefix under the default key generator), e.g. /clickhouse-smt-test/run123")
-        ("endpoint", po::value<std::string>()->required(),
-            "the S3 endpoint URL, e.g. https://s3.example.com:9000/bucket/prefix/ (the bucket is the first path segment, the rest is the key prefix)")
-        ("bucket", po::value<std::string>(), "the S3 bucket; must match the bucket in --endpoint when both are given")
-        ("object-key-prefix", po::value<std::string>(),
-            "the S3 object key prefix (no leading slash); defaults to --keeper-path without its leading slash. It must match the Keeper root literally")
-        ("min-age-sec", po::value<UInt64>()->default_value(3600),
-            "an unmatched object is an orphan_candidate only when its mtime is at least this old at the start of the Keeper walk; minimum 3600")
-        ("allow-short-min-age", "test-only: allow --min-age-sec below 3600; the report then does not claim the production lower bound")
-        ("batch-size", po::value<UInt64>(), "Keeper multi-read page size hint (still capped by max_request_size)")
-        ("output,o", po::value<std::string>()->required(), "report file (written via a temporary file and atomically renamed)")
-        ("output-format", po::value<std::string>()->default_value("tsv"), "report format: tsv or jsonl")
-        ("include-referenced", "also report fully referenced objects (default reports everything except `referenced`)")
-        ("ca-file", po::value<std::string>(), "CA bundle for the S3 endpoint (optional; env SMT_S3_CA / AWS_CA_BUNDLE are used otherwise)");
-
-    po::variables_map options;
-    po::store(po::parse_command_line(argc, argv, desc), options);
-
-    if (options.contains("help"))
-    {
-        std::cout << "Read-only inventory of the S3 objects under a Keeper-metadata disk prefix.\n"
-                     "Nothing is deleted and nothing is written to Keeper or S3; the output is a local report.\n\n"
-                     "Usage: " << argv[0] << " --keeper-address <host:port> --keeper-path <disk prefix> --endpoint <s3 url> --output <file>\n"
-                  << desc << std::endl;
-        return 0;
-    }
-
-    po::notify(options);
-
-    const String address = options.at("keeper-address").as<std::string>();
-
-    const String keeper_path = normalizeKeeperRoot(options.at("keeper-path").as<std::string>());
-
-    String object_key_prefix;
-    if (options.contains("object-key-prefix"))
-        object_key_prefix = normalizeObjectKeyPrefix(options.at("object-key-prefix").as<std::string>(), /*allow_trailing_slash=*/ false);
-    else
-        object_key_prefix = normalizeObjectKeyPrefix(keeper_path.substr(1), /*allow_trailing_slash=*/ false);
-
-    /// The caller pairs a Keeper root and an S3 prefix: they must correspond literally (only the leading/trailing slash
-    /// convention differs).
-    if (keeper_path != "/" + object_key_prefix)
-        throw Exception(ErrorCodes::BAD_ARGUMENTS,
-            "The Keeper root '{}' and the object key prefix '{}' do not correspond: they must match literally",
-            keeper_path, object_key_prefix);
-
-    UInt64 min_age_sec = options.at("min-age-sec").as<UInt64>();
-    const bool allow_short_min_age = options.contains("allow-short-min-age");
+int runOrphanMode(const OrphanModeOptions & options)
+{
+    const String address = options.keeper_address;
+    const String keeper_path = options.keeper_path;
+    const String object_key_prefix = options.object_key_prefix;
+    const UInt64 min_age_sec = options.orphan_min_age_sec;
+    const bool allow_short_min_age = options.allow_short_min_age;
+    const String output = options.report_output;
+    const String output_format = options.output_format;
+    const bool include_referenced = options.include_referenced;
+    const size_t batch_size_hint = options.batch_size_hint;
+    const bool reclaim_mode = !options.reclaim_from.empty();
+    if (reclaim_mode && !options.offline_reclaim)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Reclaim requires --offline-reclaim");
     if (!allow_short_min_age && min_age_sec < 3600)
         throw Exception(ErrorCodes::BAD_ARGUMENTS,
-            "--min-age-sec {} is below the production lower bound of 3600 seconds; pass --allow-short-min-age only for tests",
+            "--orphan-min-age-sec {} is below the production lower bound of 3600 seconds; pass --allow-short-min-age only for tests",
             min_age_sec);
 
-    const String output = options.at("output").as<std::string>();
-    String output_format = options.at("output-format").as<std::string>();
-    if (output_format != "tsv" && output_format != "jsonl")
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "--output-format must be tsv or jsonl, got '{}'", output_format);
-    const bool include_referenced = options.contains("include-referenced");
-    const size_t batch_size_hint = options.contains("batch-size") ? static_cast<size_t>(options.at("batch-size").as<UInt64>()) : 0;
-
     /// Validate the report path up front: no trailing slash, not a directory, and a writable parent directory.
-    if (!output.empty() && output.back() == '/')
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "--output must be a file path, not a directory (no trailing slash): '{}'", output);
+    if (output.empty())
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "--orphan-report must not be empty");
+    if (output.back() == '/')
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "--orphan-report must be a file path, not a directory (no trailing slash): '{}'", output);
     {
         const std::filesystem::path output_path(output);
         if (std::filesystem::is_directory(output_path))
-            throw Exception(ErrorCodes::BAD_ARGUMENTS, "--output must not be an existing directory: '{}'", output);
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "--orphan-report must not be an existing directory: '{}'", output);
         std::filesystem::path parent = output_path.parent_path();
         if (parent.empty())
             parent = ".";
         if (!std::filesystem::is_directory(parent))
-            throw Exception(ErrorCodes::BAD_ARGUMENTS, "The parent directory of --output does not exist: '{}'", parent.string());
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "The parent directory of --orphan-report does not exist: '{}'", parent.string());
         if (::access(parent.c_str(), W_OK) != 0)
-            throw Exception(ErrorCodes::BAD_ARGUMENTS, "The parent directory of --output is not writable: '{}'", parent.string());
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "The parent directory of --orphan-report is not writable: '{}'", parent.string());
     }
 
-    const String endpoint = options.at("endpoint").as<std::string>();
-    String bucket;
-    if (options.contains("bucket"))
-        bucket = options.at("bucket").as<std::string>();
+    std::optional<OrphanPriorReport> prior_report;
+    if (reclaim_mode)
+    {
+        if (options.reclaim_from.back() == '/' || std::filesystem::is_directory(options.reclaim_from))
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "--orphan-reclaim-from must be a report file: '{}'", options.reclaim_from);
+        std::error_code ec;
+        bool same = false;
+        if (std::filesystem::exists(output, ec) && !ec)
+            same = std::filesystem::equivalent(output, options.reclaim_from, ec);
+        if (!same)
+        {
+            std::error_code ec2;
+            same = std::filesystem::weakly_canonical(output, ec2) == std::filesystem::weakly_canonical(options.reclaim_from, ec2) && !ec2;
+        }
+        if (same)
+            throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                "--orphan-report output and --orphan-reclaim-from input must be different files: '{}'", output);
+        std::ifstream prior_in(options.reclaim_from, std::ios::binary);
+        if (!prior_in)
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Cannot read --orphan-reclaim-from report: '{}'", options.reclaim_from);
+        /// Read in chunks and check the stream state explicitly: a short prefix must never be accepted as a complete report
+        /// (extracting rdbuf() directly can hide a source read error on the target stream).
+        String prior_text;
+        char read_buffer[65536];
+        while (prior_in.read(read_buffer, sizeof(read_buffer)))
+            prior_text.append(read_buffer, static_cast<size_t>(prior_in.gcount()));
+        prior_text.append(read_buffer, static_cast<size_t>(prior_in.gcount()));
+        if (prior_in.bad() || !prior_in.eof())
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Cannot read --orphan-reclaim-from report: '{}'", options.reclaim_from);
+        prior_report = parseOrphanReportTsv(prior_text);
+    }
+
+    const String endpoint = options.endpoint;
+    String bucket = options.bucket;
 
     /// S3 credentials come only from the environment (the same variables the server disk config reads); the command line never
     /// carries a plaintext key. One source is used: SMT_S3_* first, then the standard AWS_* variables, never a mix.
@@ -262,7 +281,7 @@ try
             "No S3 credentials found: set SMT_S3_AK and SMT_S3_SK (or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY). "
             "This tool never falls back to instance-profile or other implicit credential providers.");
 
-    String ca_file = options.contains("ca-file") ? options.at("ca-file").as<std::string>() : String();
+    String ca_file = options.ca_file;
     if (ca_file.empty())
         ca_file = get_env("SMT_S3_CA");
     if (ca_file.empty())
@@ -288,19 +307,29 @@ try
     }
 #endif
 
-    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeOrphanInventory");
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeGarbageCleaner");
     auto zookeeper = zkutil::ZooKeeper::createWithoutKillingPreviousSessions(address);
 
     KeeperBlobReferenceWalker walker(batch_size_hint);
-    KeeperBlobReferenceWalker::WalkResult walk = walker.walk(zookeeper, keeper_path);
+    KeeperBlobReferenceWalkOptions walk_options;
+    walk_options.sync_on_start = true;
+    walk_options.reject_session_reconnect = reclaim_mode;
+    KeeperBlobReferenceWalker::WalkResult walk = walker.walk(zookeeper, keeper_path, walk_options);
+    const String keeper_addresses = normalizeKeeperAddresses(address);
+    OrphanTargetIdentity current_target;
+    current_target.keeper_addresses = keeper_addresses;
+    current_target.keeper_path = keeper_path;
+    current_target.keeper_root_instance = walk.keeper_root_instance;
 
     /// The S3 prefix is the object key prefix with a trailing slash (so a prefix that is also the prefix of another disk's is not
     /// swept in). The bucket is the first path segment of the endpoint; --bucket must not silently override it.
     RemoteHostFilter remote_host_filter; /// Must outlive the S3 client and the async list iterator (the client holds a reference).
     ObjectStoragePtr s3;
+    String s3_endpoint_identity;
 #if USE_AWS_S3
     {
         S3::URI uri(endpoint, false, true, S3UriStyle::AUTO);
+        s3_endpoint_identity = endpointIdentityFromURI(Poco::URI(uri.endpoint.empty() ? endpoint : uri.endpoint));
 
         if (!bucket.empty() && !uri.bucket.empty() && bucket != uri.bucket)
             throw Exception(ErrorCodes::BAD_ARGUMENTS,
@@ -313,7 +342,7 @@ try
         uri.bucket = bucket;
 
         /// The key prefix of the endpoint URL and the object key prefix must be one and the same source.
-        const String url_key_prefix = uri.key.empty() ? String() : normalizeObjectKeyPrefix(uri.key, /*allow_trailing_slash=*/ true);
+        const String url_key_prefix = uri.key.empty() ? String() : normalizeOrphanObjectKeyPrefix(uri.key, /*allow_trailing_slash=*/ true);
         if (!url_key_prefix.empty() && url_key_prefix != object_key_prefix)
             throw Exception(ErrorCodes::BAD_ARGUMENTS,
                 "The object key prefix '{}' in --endpoint does not match --object-key-prefix '{}'",
@@ -357,11 +386,15 @@ try
         auto s3_settings = std::make_unique<S3Settings>();
         s3 = std::make_shared<S3ObjectStorage>(
             std::move(client), std::move(s3_settings), uri, S3Capabilities{},
-            createObjectStorageKeyGeneratorByPrefix(uri.key), "shared-merge-tree-orphan-inventory");
+            createObjectStorageKeyGeneratorByPrefix(uri.key), "shared-merge-tree-garbage-cleaner");
     }
 #else
     throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "The S3 orphan inventory needs a build with S3 support");
 #endif
+
+    current_target.s3_endpoint_identity = s3_endpoint_identity;
+    current_target.bucket = bucket;
+    current_target.object_key_prefix = object_key_prefix;
 
     const String s3_prefix = object_key_prefix + "/";
     const String layout_regex = "^" + re2::RE2::QuoteMeta(object_key_prefix) + "/[a-z]{3}/[a-z]{29}$";
@@ -371,6 +404,8 @@ try
     const Int64 keeper_start_sec = static_cast<Int64>(std::chrono::system_clock::to_time_t(walk.keeper_start));
 
     std::vector<InventoryRow> rows;
+    std::vector<OrphanCurrentObject> current_objects;
+    std::map<String, UInt64> size_by_key;
     /// Every classification is emitted in the summary (0 when absent) so the report is stable for automation.
     const std::vector<String> all_classifications = {
         "referenced", "referenced_reserved", "link_without_path", "refcount_without_owner",
@@ -438,6 +473,15 @@ try
             row.classification = "orphan_candidate";
         }
 
+        OrphanCurrentObject current_object;
+        current_object.key = row.key;
+        current_object.size = row.size;
+        current_object.last_modified = row.mtime_known ? formatTime(row.mtime_sec) : String();
+        current_object.etag = row.etag;
+        current_object.classification = row.classification;
+        current_objects.push_back(std::move(current_object));
+        size_by_key[row.key] = row.size;
+
         ++counts[row.classification].first;
         counts[row.classification].second += row.size;
 
@@ -477,11 +521,19 @@ try
 
         auto write_summary_pairs = [&](const auto & emit)
         {
+            emit("report_type", String(ORPHAN_REPORT_TYPE));
+            emit("mode", reclaim_mode ? "reclaim" : "inventory");
+            emit("reclaim_from", reclaim_mode ? options.reclaim_from : String());
+            emit("offline_reclaim", (reclaim_mode && options.offline_reclaim) ? "1" : "0");
             emit("scan_start", formatTime(scan_start_sec));
             emit("scan_end", formatTime(scan_end_sec));
             emit("keeper_start", formatTime(keeper_start_sec));
+            emit("s3_endpoint_identity", current_target.s3_endpoint_identity);
             emit("bucket", bucket);
             emit("object_key_prefix", object_key_prefix);
+            emit("keeper_addresses", keeper_addresses);
+            emit("keeper_path", keeper_path);
+            emit("keeper_root_instance", walk.keeper_root_instance);
             emit("min_age_sec", toString(min_age_sec));
             emit("allow_short_min_age", allow_short_min_age ? "1" : "0");
             emit("status", KeeperBlobReferenceWalker::statusName(walk.status));
@@ -507,7 +559,10 @@ try
             emit("only_currently_listable_objects", "versioned or in-progress multipart objects are not listed");
             emit("exclusive_prefix_assumption", "the caller must guarantee no other disk, backup or external writer shares this object key prefix");
             emit("default_key_layout_assumption", "object keys are assumed to follow the default <prefix>/[a-z]{3}/[a-z]{29} layout; foreign keys are reported as foreign_or_unknown");
-            emit("no_delete_authorization", "this report is a candidate list, not a deletion authorization");
+            emit("no_delete_authorization",
+                reclaim_mode
+                    ? "this report itself authorizes nothing; offline reclaim only enqueues candidates that also match the prior inventory report and all gates"
+                    : "this report is a candidate list, not a deletion authorization");
             emit("note", walk.note);
         };
 
@@ -596,9 +651,79 @@ try
     std::filesystem::rename(temp_output, output_path);
     renamed = true;
 
+    size_t enqueued = 0;
+    if (reclaim_mode)
+    {
+        OrphanReclaimGates gates;
+        gates.current_target = current_target;
+        gates.current_report_type = String(ORPHAN_REPORT_TYPE);
+        gates.current_walk_complete = walk.status == KeeperBlobReferenceWalker::Status::Complete;
+        gates.current_walk_degraded = walk.degraded;
+        gates.current_unparseable_nodes = walk.unparseable_nodes.size();
+        gates.current_layout_violations = walk.layout_violations.size();
+        gates.orphan_min_age_sec = min_age_sec;
+        gates.allow_short_min_age = allow_short_min_age;
+        std::vector<String> selected = selectOrphansForReclaim(*prior_report, current_objects, gates);
+
+        KeeperBlobManager blob_manager(keeper_path);
+        const String & dead_path = blob_manager.deadRoot();
+        const UInt64 max_request_size = zookeeper->getArgs().max_request_size;
+        const UInt64 byte_budget = max_request_size ? std::max<UInt64>(1, max_request_size / 2) : 0;
+        size_t position = 0;
+        while (position < selected.size())
+        {
+            StoredObjects chunk;
+            chunk.reserve(KeeperBlobManager::MAX_OBJECTS_IN_BATCH);
+            while (position + chunk.size() < selected.size() && chunk.size() < KeeperBlobManager::MAX_OBJECTS_IN_BATCH)
+            {
+                const String & key = selected[position + chunk.size()];
+                auto size_it = size_by_key.find(key);
+                if (size_it == size_by_key.end())
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS, "Internal error: selected key '{}' has no listed size", key);
+                chunk.emplace_back(key, String(), size_it->second);
+            }
+            if (byte_budget)
+            {
+                const UInt64 overhead = static_cast<UInt64>(keeper_path.size()) * 2 + dead_path.size() + 128;
+                while (!chunk.empty())
+                {
+                    const UInt64 payload = KeeperBlobManager::serializeBatch(chunk).size();
+                    if (payload + overhead <= byte_budget)
+                        break;
+                    if (chunk.size() == 1)
+                        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                            "A single dead-queue batch entry ({} bytes + {} overhead) exceeds the max_request_size/2 budget {}",
+                            payload, overhead, byte_budget);
+                    chunk.pop_back();
+                }
+            }
+            if (chunk.empty())
+                throw Exception(ErrorCodes::BAD_ARGUMENTS, "Internal error: empty dead-queue chunk");
+
+            Coordination::Requests requests;
+            requests.push_back(KeeperBlobManager::makeCheckStat(keeper_path, walk.keeper_root_version, walk.keeper_root_czxid));
+            requests.push_back(KeeperBlobManager::makeCheckStat(dead_path, -1, walk.dead_czxid));
+            blob_manager.addEnqueueRequests(chunk, requests);
+            try
+            {
+                zookeeper->multi(requests);
+            }
+            catch (...)
+            {
+                std::cerr << "Dead-queue enqueue failed after " << enqueued << " of " << selected.size()
+                          << " object(s); stopping without retry" << std::endl;
+                throw;
+            }
+            enqueued += chunk.size();
+            position += chunk.size();
+        }
+    }
+
     std::cerr << "Status " << KeeperBlobReferenceWalker::statusName(walk.status)
               << (walk.degraded ? " (degraded)" : "") << ": " << rows.size() << " object(s) reported ("
               << total_objects << " listed), " << counts["orphan_candidate"].first << " orphan candidate(s). Report: " << output << std::endl;
+    if (reclaim_mode)
+        std::cerr << "Offline reclaim enqueued " << enqueued << " object(s) into the dead queue (no direct S3 deletion)." << std::endl;
     if (!walk.unparseable_nodes.empty())
         std::cerr << "Unparseable Keeper nodes (" << walk.unparseable_nodes.size() << "): " << unparseable_list << std::endl;
     if (!walk.refcount_mismatch.empty())
@@ -607,8 +732,5 @@ try
         std::cerr << "Unknown-layout nodes (" << walk.layout_violations.size() << "): " << layout_violations_list << std::endl;
     return 0;
 }
-catch (...)
-{
-    std::cerr << DB::getCurrentExceptionMessage(false) << '\n';
-    return 1;
+
 }
