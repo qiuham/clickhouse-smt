@@ -227,6 +227,7 @@ MergeTreeReadTask::Readers MergeTreeReadTask::createReaders(
             new_readers.prewhere.back()->setReadHints(read_info->read_hints, pre_columns_per_step);
     }
 
+    const auto & patch_reader_settings = extras.patch_reader_settings ? *extras.patch_reader_settings : extras.reader_settings;
     auto create_patch_reader = [&](size_t part_idx)
     {
         return createMergeTreeReader(
@@ -239,7 +240,7 @@ MergeTreeReadTask::Readers MergeTreeReadTask::createReaders(
             extras.uncompressed_cache,
             extras.mark_cache,
             /*deserialization_prefixes_cache=*/ nullptr,
-            extras.reader_settings,
+            patch_reader_settings,
             extras.value_size_map,
             extras.profile_callback);
     };

@@ -40,7 +40,10 @@ struct MergeTreeReaderSettings
     /// True if we read in order of sorting key.
     bool read_in_order = false;
     /// Use one buffer for each column or for all columns while reading from compact.
-    CompactPartsReadMethod compact_parts_read_method = CompactPartsReadMethod::SingleBuffer;
+    /// MultiBuffer is the default: the compact reader chooses a shared or a per-column buffer per read task.
+    CompactPartsReadMethod compact_parts_read_method = CompactPartsReadMethod::MultiBuffer;
+    /// A read of fewer granules than this threshold and fewer granules than the physical columns to read uses a single buffer.
+    size_t compact_parts_min_granules_to_multibuffer_read = 16;
     /// True if we read stream for dictionary of LowCardinality type.
     bool is_low_cardinality_dictionary = false;
     /// True if we read stream that contains some metadata and will be read as a whole at once.
@@ -158,6 +161,8 @@ struct MergeTreeWriterSettings
     size_t min_columns_to_activate_adaptive_write_buffer{};
     size_t adaptive_write_buffer_initial_size{};
     bool compress_per_column_in_compact_parts{};
+    size_t compact_parts_max_bytes_to_buffer{};
+    size_t compact_parts_max_granules_to_buffer{};
     bool apply_adaptive_codec = false;
 };
 

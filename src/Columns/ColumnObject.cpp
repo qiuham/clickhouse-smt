@@ -2127,9 +2127,19 @@ void ColumnObject::takeExactDynamicStructureFrom(const IColumn & source)
 
 void ColumnObject::fixDynamicStructure()
 {
+    checkStackSize();
+
     /// Set max_dynamic_paths to the number of dynamic paths.
     /// It's needed to avoid adding new unexpected dynamic paths during later inserts into this column.
     max_dynamic_paths = dynamic_paths.size();
+
+    /// Typed and dynamic paths can contain nested types with their own dynamic structure
+    /// (Dynamic, Object, Tuple, Array, ...). Freeze them too, otherwise inserting more rows
+    /// into an accumulated column can extend their variants after the block sample is fixed.
+    for (auto & [_, column] : typed_paths)
+        column->fixDynamicStructure();
+    for (auto & [_, column] : dynamic_paths)
+        column->fixDynamicStructure();
 }
 
 ColumnObject::StatisticsPtr ColumnObject::getOrCalculateStatistics() const

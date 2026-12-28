@@ -47,11 +47,24 @@ private:
     void fillIndexGranularity(size_t index_granularity_for_block, size_t rows_in_block) override;
 
     /// Write block of rows into .bin file and marks in .mrk files
-    void writeDataBlock(const Block & block, const Granules & granules);
+    void writeDataBlock(const Block & block, size_t block_bytes, const Granules & granules);
+
+    /// Write one stripe: the granules of every column in a row, then the next column.
+    void writeStripe(const Block & block, const Granules & granules, bool set_vector_dimensions);
+
+    std::vector<size_t> getGranulesBytes(const Block & block, size_t block_bytes, const Granules & granules, size_t max_granules_per_stripe) const;
+
+    struct CompleteGranules
+    {
+        size_t rows = 0;
+        size_t num_granules = 0;
+    };
+    CompleteGranules getCompleteGranules(size_t rows) const;
+    bool shouldWriteStripe(size_t rows, size_t bytes) const;
 
     /// Write block of rows into .bin file and marks in .mrk files, primary index in .idx file
     /// and skip indices in their corresponding files.
-    void writeDataBlockPrimaryIndexAndSkipIndices(const Block & block, const Granules & granules);
+    void writeDataBlockPrimaryIndexAndSkipIndices(const Block & block, size_t block_bytes, const Granules & granules);
 
     void addToChecksums(MergeTreeDataPartChecksums & checksums);
 
@@ -68,11 +81,13 @@ private:
     class ColumnsBuffer
     {
     public:
-        void add(MutableColumns && columns);
+        void add(Columns && columns, size_t bytes);
         size_t size() const;
+        size_t bytes() const { return accumulated_bytes; }
         Columns releaseColumns();
     private:
-        MutableColumns accumulated_columns;
+        Columns accumulated_columns;
+        size_t accumulated_bytes = 0;
     };
 
     ColumnsBuffer columns_buffer;

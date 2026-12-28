@@ -33,6 +33,20 @@ public:
         const ReadBufferFromFileBase::ProfileCallback & profile_callback_,
         clockid_t clock_type_);
 
+    /// Several streams of one Compact part reader share the same mark ranges snapshot.
+    MergeTreeReaderStream(
+        DataPartStoragePtr data_part_storage_,
+        const String & path_prefix_,
+        const String & data_file_extension_,
+        size_t marks_count_,
+        std::shared_ptr<const MarkRanges> all_mark_ranges_,
+        const MergeTreeReaderSettings & settings_,
+        UncompressedCache * uncompressed_cache_,
+        size_t file_size_,
+        MergeTreeMarksLoaderPtr marks_loader_,
+        const ReadBufferFromFileBase::ProfileCallback & profile_callback_,
+        clockid_t clock_type_);
+
     virtual ~MergeTreeReaderStream();
 
     /// Returns true if the mark file has at most `max_transitions` distinct
@@ -69,7 +83,7 @@ private:
 
     const ReadBufferFromFileBase::ProfileCallback profile_callback;
     const clockid_t clock_type;
-    const MarkRanges all_mark_ranges;
+    const std::shared_ptr<const MarkRanges> all_mark_ranges;
 
     const DataPartStoragePtr data_part_storage;
     const std::string path_prefix;
@@ -139,9 +153,23 @@ public:
     }
 
 protected:
-    size_t getRightOffsetOneColumn(size_t right_mark_non_included, size_t column_position);
-    std::pair<size_t, size_t> estimateMarkRangeBytesOneColumn(const MarkRanges & mark_ranges, size_t column_position);
+    size_t getRightOffsetOneColumn(size_t right_mark_non_included, size_t column_position)
+    {
+        return getRightOffsetOneColumn(right_mark_non_included, column_position, column_position);
+    }
+    /// The end of the data of a column with substream marks from `first_column_position` to `column_position`.
+    size_t getRightOffsetOneColumn(size_t right_mark_non_included, size_t first_column_position, size_t column_position);
+    std::pair<size_t, size_t> estimateMarkRangeBytesOneColumn(const MarkRanges & mark_ranges, size_t column_position)
+    {
+        return estimateMarkRangeBytesOneColumn(mark_ranges, column_position, column_position);
+    }
+    std::pair<size_t, size_t> estimateMarkRangeBytesOneColumn(const MarkRanges & mark_ranges, size_t first_column_position, size_t column_position);
     MarkInCompressedFile getStartOfNextStripeMark(size_t row_index, size_t column_position);
+
+public:
+    /// The first granule after `mark` that is in the next stripe (or the number of marks): its first column
+    /// starts after the last column of the granule `mark`. The stripes are common to all columns of the part.
+    size_t getFirstMarkOfNextStripe(size_t mark);
 };
 
 /// Class for reading a single column from file that contains multiple columns
@@ -150,17 +178,22 @@ class MergeTreeReaderStreamOneOfMultipleColumns : public MergeTreeReaderStreamMu
 {
 public:
     template <typename... Args>
-    explicit MergeTreeReaderStreamOneOfMultipleColumns(size_t column_position_, Args &&... args)
+    explicit MergeTreeReaderStreamOneOfMultipleColumns(size_t first_column_position_, size_t column_position_, Args &&... args)
         : MergeTreeReaderStreamMultipleColumns{std::forward<Args>(args)...}
+        , first_column_position(first_column_position_)
         , column_position(column_position_)
     {
     }
 
     size_t getRightOffset(size_t right_mark_non_included) override;
     std::pair<size_t, size_t> estimateMarkRangeBytes(const MarkRanges & mark_ranges) override;
-    void seekToMark(size_t row_index) override { seekToMarkAndColumn(row_index, column_position); }
+    void seekToMark(size_t row_index) override { seekToMarkAndColumn(row_index, first_column_position); }
 
 private:
+    /// With substream marks a column has a mark per substream: the stream reads from the mark of the first
+    /// substream (`first_column_position`) up to the end of the last one (`column_position`).
+    /// Without substream marks both positions are the position of the column.
+    const size_t first_column_position;
     const size_t column_position;
 };
 
