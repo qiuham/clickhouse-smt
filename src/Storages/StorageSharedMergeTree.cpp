@@ -4502,11 +4502,12 @@ bool StorageSharedMergeTree::optimize(
 void StorageSharedMergeTree::syncReplica(SyncReplicaMode mode, const std::unordered_set<String> & source_replicas)
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::syncReplica");
-    /// Design 5.13: LIGHTWEIGHT (the SharedMergeTree default, 02438) refreshes the parts and waits until this replica has
-    /// applied them; STRICT does not wait for the merges and mutations in progress yet, so it is the same as LIGHTWEIGHT;
-    /// PULL only refreshes the virtual parts.
+    /// SharedMergeTree has no replication log queue. DEFAULT and LIGHTWEIGHT (the SMT default, 02438) refresh the virtual
+    /// parts and the local parts, and read the mutations; STRICT currently takes the same path (there is no SMT-private
+    /// evidence of extra wait semantics beyond refreshing the parts and mutations); PULL only refreshes the virtual parts
+    /// (and reads the mutations). FROM names a source replica of a replication log, which SMT does not have.
     if (!source_replicas.empty())
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "SYSTEM SYNC REPLICA ... FROM is not implemented for SharedMergeTree yet");
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "SYSTEM SYNC REPLICA ... FROM is not supported for SharedMergeTree: there is no replication log queue");
     if (is_readonly)
         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Table is in readonly mode: replica_path={}", replica_path);
     /// Every mode also reads the mutations (as RMT: waitForProcessingQueue -> pullLogsToQueue -> updateMutations; stateless fix
