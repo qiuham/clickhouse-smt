@@ -5,9 +5,9 @@
 #include <Storages/MergeTree/IMergeTreeDataPart.h>
 #include <Storages/MergeTree/IDataPartStorage.h>
 #include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
+#include <Storages/MergeTree/FilesystemCachePrewarm.h>
 #include <Storages/MergeTree/MergeTreeDataPartState.h>
 #include <Disks/IDisk.h>
-#include <Disks/DiskObjectStorage/ObjectStorages/StoredObject.h>
 #include <base/scope_guard.h>
 #include <Common/CurrentMetrics.h>
 #include <Common/ProfileEvents.h>
@@ -17,7 +17,6 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/getCacheWarmerThreadPool.h>
 #include <Interpreters/FileCache/FileCache.h>
-#include <Interpreters/FileCache/FileCacheKey.h>
 #include <Interpreters/FileCache/FileCacheFactory.h>
 #include <IO/ReadBufferFromFileBase.h>
 
@@ -54,18 +53,6 @@ namespace
 
 namespace fs = std::filesystem;
 
-/// The physical cache range backing (part of) a logical file: the key is the object's remote path, the
-/// range is the intersection of the file's logical interval with that object's byte range, and the origin
-/// is the one the normal read path uses for the object (so a split cache's system/data segment type is kept).
-struct RemoteRange
-{
-    String remote_path;
-    String local_path;
-    FileCache::OriginInfo origin;
-    size_t offset = 0;
-    size_t size = 0;
-};
-
 /// Returns the physical ranges that must be DOWNLOADED in the filesystem cache for the logical file
 /// `name` to be considered warm, or an empty vector when the file is inline (no remote objects).
 ///
@@ -73,10 +60,8 @@ struct RemoteRange
 /// (including `skp_idx.packed`, which the iterator yields as one member, not its inner substreams) lives
 /// inside the single `data.packed` object at [member_offset, member_offset + member_size). A separately
 /// written file of a Packed part (a projection, delete-on-destroy.txt, ...) is its own object, resolved
-/// with getActualFileNameOnDisk(). A multi-object file is split by the real per-object byte ranges: the
-/// logical interval is intersected with each object's [obj_start, obj_start + bytes_size), and the result
-/// offset is relative to that object (lo - obj_start).
-std::vector<RemoteRange> getRemoteRanges(
+/// with getActualFileNameOnDisk(). The object/range intersection itself is shared with the merge prewarm.
+std::vector<FileCacheRange> getRemoteRanges(
     const IDataPartStorage & storage, const String & name, const DiskPtr & disk, FileCache & cache)
 {
     size_t logical_offset = 0;
@@ -92,43 +77,7 @@ std::vector<RemoteRange> getRemoteRanges(
         object_path = fs::path(storage.getRelativePath()) / packed.getActualFileNameOnDisk(name);
     }
 
-    const auto objects = disk->getStorageObjects(object_path);
-    if (objects.empty())
-        return {};   /// Inline: no remote objects, nothing to download.
-
-    std::vector<RemoteRange> result;
-    result.reserve(objects.size());
-    const size_t logical_end = logical_offset + logical_size;
-    size_t obj_start = 0;
-    for (const auto & object : objects)
-    {
-        const size_t object_size = object.bytes_size == StoredObject::UnknownSize
-            ? (logical_end - obj_start)
-            : static_cast<size_t>(object.bytes_size);
-        const size_t obj_end = obj_start + object_size;
-        const size_t lo = std::max(logical_offset, obj_start);
-        const size_t hi = std::min(logical_end, obj_end);
-        if (hi > lo)
-            result.push_back(RemoteRange{
-                object.remote_path,
-                object.local_path,
-                cache.getCommonOriginWithSegmentKeyType(fs::path(object_path)),
-                lo - obj_start,
-                hi - lo});
-        obj_start = obj_end;
-        if (obj_start >= logical_end)
-            break;
-    }
-    return result;
-}
-
-size_t downloadedBytes(FileCache & cache, const std::vector<RemoteRange> & ranges)
-{
-    size_t downloaded = 0;
-    for (const auto & range : ranges)
-        downloaded += cache.getDownloadedSize(
-            FileCacheKey::fromPath(range.remote_path), range.offset, range.size, range.origin);
-    return downloaded;
+    return getFileCacheRanges(disk, cache, object_path, logical_offset, logical_size);
 }
 
 }
@@ -361,7 +310,7 @@ void SharedMergeTreeCacheWarmer::warm(const std::weak_ptr<const IMergeTreeDataPa
                     continue;   /// Zero-length: nothing to download.
 
                 /// A full cache hit is complete and does not count towards CacheWarmerBytesDownloaded.
-                const size_t downloaded_before = downloadedBytes(*cache, ranges);
+                const size_t downloaded_before = getDownloadedBytes(*cache, ranges);
                 if (downloaded_before >= file_bytes)
                     continue;
 
@@ -384,7 +333,7 @@ void SharedMergeTreeCacheWarmer::warm(const std::weak_ptr<const IMergeTreeDataPa
 
                 /// Count only the bytes this task actually downloaded (a partial hit or a concurrent query
                 /// may have filled some of the range), independent of whether a later file fails.
-                const size_t downloaded_after = downloadedBytes(*cache, ranges);
+                const size_t downloaded_after = getDownloadedBytes(*cache, ranges);
                 if (downloaded_after > downloaded_before)
                     ProfileEvents::increment(ProfileEvents::CacheWarmerBytesDownloaded, downloaded_after - downloaded_before);
 

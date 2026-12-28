@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <list>
 #include <memory>
 
@@ -37,6 +38,7 @@ namespace ProfileEvents
     extern const Event MergeVerticalStageTotalMilliseconds;
     extern const Event MergeTextIndexStageTotalMilliseconds;
     extern const Event MergeProjectionStageTotalMilliseconds;
+    extern const Event MergePrewarmStageTotalMilliseconds;
 }
 
 namespace DB
@@ -44,6 +46,7 @@ namespace DB
 
 class MergeTask;
 using MergeTaskPtr = std::shared_ptr<MergeTask>;
+struct MergePrewarmState;
 class RowsSourcesTemporaryFile;
 
 class MergedPartOffsets;
@@ -138,8 +141,8 @@ public:
             global_ctx->data_settings
                 = global_ctx->data->getSettings(global_ctx->projection ? &global_ctx->projection->settings_changes : nullptr);
 
-            auto prepare_stage_ctx = std::make_shared<ExecuteAndFinalizeHorizontalPartRuntimeContext>();
-            (*stages.begin())->setRuntimeContext(std::move(prepare_stage_ctx), global_ctx);
+            auto prewarm_stage_ctx = std::make_shared<PrewarmRuntimeContext>();
+            (*stages.begin())->setRuntimeContext(std::move(prewarm_stage_ctx), global_ctx);
         }
 
     std::future<MergeTreeData::MutableDataPartPtr> getFuture()
@@ -302,6 +305,38 @@ private:
     };
 
     using GlobalRuntimeContextPtr = std::shared_ptr<GlobalRuntimeContext>;
+
+    /// State of the merge prewarm stage (opaque for this header to keep FileCache/Disk types out of it).
+    struct PrewarmRuntimeContext : public IStageRuntimeContext
+    {
+        std::shared_ptr<MergePrewarmState> state;
+    };
+
+    using PrewarmRuntimeContextPtr = std::shared_ptr<PrewarmRuntimeContext>;
+
+    /// Prewarms the Compact/Packed input parts of the merge into the local filesystem cache before the read
+    /// stages, bounded per part and in total by merge_max_bytes_to_prewarm_cache /
+    /// merge_total_max_bytes_to_prewarm_cache, in cooperative time slices. Best-effort for IO errors; only
+    /// task cancellation aborts the merge. [推断] The public Cloud implementation is not available; the stage
+    /// follows the setting descriptions and the MergePrewarmStage* events.
+    struct PrewarmStage : public IStage
+    {
+        bool execute() override;
+        void cancel() noexcept override;
+
+        void setRuntimeContext(StageRuntimeContextPtr local, StageRuntimeContextPtr global) override
+        {
+            ctx = static_pointer_cast<PrewarmRuntimeContext>(local);
+            global_ctx = static_pointer_cast<GlobalRuntimeContext>(global);
+        }
+
+        StageRuntimeContextPtr getContextForNextStage() override;
+        ProfileEvents::Event getTotalTimeProfileEvent() const override { return ProfileEvents::MergePrewarmStageTotalMilliseconds; }
+
+        PrewarmRuntimeContextPtr ctx;
+        GlobalRuntimeContextPtr global_ctx;
+        std::atomic<bool> cancelled{false};
+    };
 
     /// By default this context is uninitialized, but some variables has to be set after construction,
     /// some variables are used in a process of execution
@@ -589,10 +624,11 @@ private:
 
     GlobalRuntimeContextPtr global_ctx;
 
-    using Stages = std::array<StagePtr, 4>;
+    using Stages = std::array<StagePtr, 5>;
 
     const Stages stages
     {
+        std::make_shared<PrewarmStage>(),
         std::make_shared<ExecuteAndFinalizeHorizontalPart>(),
         std::make_shared<VerticalMergeStage>(),
         std::make_shared<MergeTextIndexStage>(),

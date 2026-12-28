@@ -887,11 +887,6 @@ void StorageSharedMergeTree::checkNewSettings(
         (void)MergeTreeData::compileFilenameRegexpForCachePrewarming(
             new_settings[MergeTreeSetting::cache_populated_by_fetch_filename_regexp].toString());
 
-    /// The Compact part stripe/prefetch settings are implemented in the common MergeTree writer/reader.
-    /// The merge cache prewarm settings are still pending (B3-B).
-    for (std::string_view name : {"merge_max_bytes_to_prewarm_cache", "merge_total_max_bytes_to_prewarm_cache"})
-        if (is_stated(name))
-            LOG_INFO(getLogger("StorageSharedMergeTree"), "The setting `{}` has no effect: this feature is not implemented", name);
 }
 
 Coordination::RequestPtr StorageSharedMergeTree::makeCheckStatRequest(
