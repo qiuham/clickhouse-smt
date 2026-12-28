@@ -1534,6 +1534,7 @@ ContextData::ContextData(const ContextData &o) :
 #if CLICKHOUSE_CLOUD
     shared_catalog_ddl(o.shared_catalog_ddl),
     shared_catalog_query_names(o.shared_catalog_query_names),
+    shared_catalog_query_wait(o.shared_catalog_query_wait),
 #endif
     merge_tree_transaction(o.merge_tree_transaction),
     merge_tree_transaction_holder(o.merge_tree_transaction_holder),

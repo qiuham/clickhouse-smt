@@ -132,7 +132,10 @@ ReplicasInfo SharedCatalogCluster::tryGetReplicasInfo(const ClusterPtr & cluster
             info.is_active = responses[i].error == Coordination::Error::ZOK;
             Int32 replica_version = 0;
             if (responses[i + 1].error == Coordination::Error::ZOK && tryParse(replica_version, responses[i + 1].data))
+            {
                 info.replication_lag = static_cast<UInt32>(std::max(0, version - replica_version));
+                info.catalog_version = replica_version;
+            }
             result.replicas.push_back(info);
         }
         return result;

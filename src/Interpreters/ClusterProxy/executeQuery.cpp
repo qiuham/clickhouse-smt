@@ -25,6 +25,7 @@
 #include <Interpreters/getCustomKeyFilterForParallelReplicas.h>
 #if CLICKHOUSE_CLOUD
 #include <Interpreters/SharedDatabaseCatalog.h>
+#include <Interpreters/SharedCatalogQueryVersions.h>
 #endif
 #include <Parsers/ASTInsertQuery.h>
 #include <Parsers/stripQuerySettings.h>
@@ -88,6 +89,8 @@ namespace Setting
     extern const SettingsNonZeroUInt64 max_parallel_replicas;
     extern const SettingsDouble offset;
     extern const SettingsDouble page;
+    extern const SettingsBool shared_catalog_wait_for_replicas;
+    extern const SettingsUInt64 shared_catalog_wait_for_replicas_timeout_ms;
     extern const SettingsString format;
     extern const SettingsString input_format;
     extern const SettingsString output_format;
@@ -136,6 +139,7 @@ namespace ErrorCodes
     extern const int UNEXPECTED_CLUSTER;
     extern const int INCONSISTENT_CLUSTER_DEFINITION;
     extern const int NOT_IMPLEMENTED;
+    extern const int TIMEOUT_EXCEEDED;
 }
 
 namespace FailPoints
@@ -556,6 +560,38 @@ void executeQuery(
 
     const ClusterPtr & not_optimized_cluster = query_info.cluster;
 
+#if CLICKHOUSE_CLOUD
+    if (settings[Setting::shared_catalog_wait_for_replicas] && not_optimized_cluster && SharedDatabaseCatalog::initialized())
+    {
+        if (const auto state = context->getSharedCatalogQueryWaitState();
+            state && state->isClusterAllReplicasCluster(not_optimized_cluster) && state->getRequiredVersion())
+        {
+            Strings names;
+            for (const auto & shard_addresses : not_optimized_cluster->getShardsAddresses())
+                for (const auto & address : shard_addresses)
+                    if (!address.database_replica_name.empty())
+                        names.push_back(address.database_replica_name);
+            if (!names.empty())
+            {
+                const Int32 required = *state->getRequiredVersion();
+                const UInt64 timeout_ms = settings[Setting::shared_catalog_wait_for_replicas_timeout_ms];
+                const auto behind = SharedDatabaseCatalog::instance().waitForReplicas(context, names, required, timeout_ms);
+                if (!behind.empty())
+                {
+                    String list;
+                    for (size_t i = 0; i < behind.size() && i < 16; ++i)
+                        list += (i ? "," : "") + behind[i];
+                    if (behind.size() > 16)
+                        list += ",...";
+                    throw Exception(ErrorCodes::TIMEOUT_EXCEEDED,
+                        "Timed out after {} ms waiting for Shared Catalog replicas to reach version {}: {}",
+                        timeout_ms, required, list);
+                }
+            }
+        }
+    }
+#endif
+
     std::vector<QueryPlanPtr> plans;
     SelectStreamFactory::Shards remote_shards;
 
@@ -813,6 +849,38 @@ static std::pair<ClusterPtr, size_t> prepareClusterForParallelReplicas(const Log
     return {new_cluster, shard_num};
 }
 
+/// Identifies the local replica and forces it active (same semantics as the original code in
+/// prepareConnectionPoolsForParallelReplicas): the initiator is online by definition even if its active znode is
+/// transiently missing; keeps the test failpoint that simulates such a window. Returns the local index.
+static std::optional<size_t> forceLocalReplicaActiveForParallelReplicas(const ClusterPtr & cluster, std::vector<bool> & is_active)
+{
+    const auto & shard = cluster->getShardsInfo().at(0);
+    const auto & addresses = cluster->getShardsAddresses().at(0);
+    std::optional<size_t> local_replica_index;
+    for (size_t i = 0; i < is_active.size() && i < addresses.size(); ++i)
+    {
+        const auto & address = addresses[i];
+        const bool is_local_replica = std::any_of(
+            shard.local_addresses.begin(),
+            shard.local_addresses.end(),
+            [&](const Cluster::Address & local_addr)
+            { return local_addr.host_name == address.host_name && local_addr.port == address.port; });
+        if (is_local_replica)
+        {
+            local_replica_index = i;
+            break;
+        }
+    }
+    fiu_do_on(FailPoints::parallel_replicas_force_local_replica_inactive,
+    {
+        if (local_replica_index)
+            is_active[*local_replica_index] = false;
+    });
+    if (local_replica_index)
+        is_active[*local_replica_index] = true;
+    return local_replica_index;
+}
+
 /// Returns per-replica liveness for the parallel replicas cluster, aligned with the cluster's replica order
 /// (the same `is_active` signal that is reported in `system.clusters`). Returns an empty vector when the
 /// liveness is unknown - in that case all replicas are considered usable, which preserves the previous behaviour.
@@ -820,6 +888,46 @@ static std::vector<bool> getActiveReplicasForParallelReplicas(const ContextPtr &
 {
     const String cluster_name = context->getSettingsRef()[Setting::cluster_for_parallel_replicas];
 
+#if CLICKHOUSE_CLOUD
+    if (SharedDatabaseCatalog::initialized())
+    {
+        const String & catalog_cluster_name = SharedDatabaseCatalog::instance().getClusterName();
+        if (cluster_name == catalog_cluster_name
+            || cluster_name == SharedDatabaseCatalog::ALL_GROUPS_CLUSTER_PREFIX + catalog_cluster_name)
+        {
+            const auto catalog_cluster = SharedDatabaseCatalog::instance().getCluster(cluster_name);
+            if (catalog_cluster == cluster
+                && !in_insert_select_suitability_probe
+                && context->getSettingsRef()[Setting::shared_catalog_wait_for_replicas])
+            {
+                if (const auto state = context->getSharedCatalogQueryWaitState(); state && state->getRequiredVersion())
+                {
+                    const auto & addresses = cluster->getShardsAddresses().at(0);
+                    if (addresses.empty())
+                        return {};
+                    Strings names;
+                    names.reserve(addresses.size());
+                    for (const auto & address : addresses)
+                        names.push_back(address.database_replica_name);
+                    std::map<String, bool> active;
+                    const auto behind = SharedDatabaseCatalog::instance().waitForReplicas(
+                        context, names, *state->getRequiredVersion(),
+                        context->getSettingsRef()[Setting::shared_catalog_wait_for_replicas_timeout_ms],
+                        /*initial_versions=*/nullptr, &active, /*skip_inactive=*/true);
+                    std::vector<bool> result(names.size(), false);
+                    for (size_t i = 0; i < names.size(); ++i)
+                    {
+                        const auto it = active.find(names[i]);
+                        result[i] = it != active.end() && it->second
+                            && std::find(behind.begin(), behind.end(), names[i]) == behind.end();
+                    }
+                    forceLocalReplicaActiveForParallelReplicas(cluster, result);
+                    return result;
+                }
+            }
+        }
+    }
+#endif
     ReplicasInfo replicas_info;
 #if CLICKHOUSE_CLOUD
     /// The shared catalog cluster is exposed in `system.clusters` both under its plain name and under the

@@ -9293,6 +9293,14 @@ Maximum number of WebAssembly UDF instances that can run in parallel per functio
 Enable experimental table function `eval`.
 )", EXPERIMENTAL) \
     \
+    DECLARE(Bool, shared_catalog_wait_for_replicas, false, R"(
+Wait during query execution until the other servers of the Shared Catalog cluster have applied the required Catalog version
+before sending queries to parallel replicas or clusterAllReplicas over the Catalog cluster. Default off.
+)", 0) \
+    DECLARE(UInt64, shared_catalog_wait_for_replicas_timeout_ms, 1000, R"(
+Timeout in milliseconds for shared_catalog_wait_for_replicas. 0 means no separate wait timeout (only query cancellation and
+max_execution_time). After timeout, parallel replicas treat lagging replicas as unavailable; clusterAllReplicas throws.
+)", 0) \
     /* ####################################################### */ \
     /* ############ END OF EXPERIMENTAL FEATURES ############# */ \
     /* ####################################################### */ \

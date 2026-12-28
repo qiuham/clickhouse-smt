@@ -56,6 +56,7 @@ namespace DB
 namespace FailPoints
 {
     extern const char shared_catalog_fail_to_build_table[];
+    extern const char shared_catalog_pause_before_publish[];
 }
 
 namespace ErrorCodes
@@ -315,6 +316,9 @@ UInt64 SharedCatalogApplier::applyOnce()
 
     if (is_changed || target != applied_target)
     {
+#if CLICKHOUSE_CLOUD
+        FailPointInjection::pauseFailPoint(FailPoints::shared_catalog_pause_before_publish);
+#endif
         if (!publish(target))
             return getPublicationRetryDelay(blocked_publications++);
         alignObjects(*target);

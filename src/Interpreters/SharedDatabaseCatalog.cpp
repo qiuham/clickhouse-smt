@@ -1,5 +1,6 @@
 #include <Interpreters/SharedDatabaseCatalog.h>
 #include <Interpreters/SharedDatabaseCatalogImpl.h>
+#include <Interpreters/SharedCatalogQueryVersions.h>
 
 #include <Core/ServerSettings.h>
 #include <Core/ServerUUID.h>
@@ -1874,6 +1875,18 @@ ClusterPtr SharedDatabaseCatalog::getCluster(const String & cluster_name) const
 ReplicasInfo SharedDatabaseCatalog::tryGetReplicasInfo(const ClusterPtr & catalog_cluster) const
 {
     return cluster->tryGetReplicasInfo(catalog_cluster);
+}
+
+std::vector<String> SharedDatabaseCatalog::waitForReplicas(const ContextPtr & context, const Strings & replica_names, Int32 required_version,
+    UInt64 timeout_ms, const std::map<String, Int32> * initial_versions, std::map<String, bool> * active_out, bool skip_inactive) const
+{
+    const auto state = context->getSharedCatalogQueryWaitState();
+    if (!state)
+        return {};
+    const auto & paths = connection->session->getPaths();
+    connection->query_version_cache->setPaths(paths.getRoot(), paths.replicas());
+    return waitForCatalogReplicasOnCluster(state, *connection->query_version_cache, connection->session, paths, replica_names, required_version,
+        timeout_ms, context, initial_versions, active_out, skip_inactive);
 }
 
 std::pair<ClusterPtr, ReplicasInfo> SharedDatabaseCatalog::getClusterWithReplicasInfo(const String & cluster_name) const

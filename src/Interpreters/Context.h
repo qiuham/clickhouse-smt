@@ -74,6 +74,7 @@ struct ContextSharedPart;
 struct SnapshotMountProvenance;
 struct SharedCatalogDDL;
 class SharedCatalogQueryNames;
+struct SharedCatalogQueryWaitState;
 class StatelessWorkersProvider;
 class SharedMergeTreeServerThread;
 class SnapshotDeadLockReclaimer;
@@ -767,6 +768,8 @@ protected:
     std::shared_ptr<const SharedCatalogDDL> shared_catalog_ddl;
     /// Of a SELECT, see SharedCatalogQueryNames. The copies of the context share it.
     std::shared_ptr<SharedCatalogQueryNames> shared_catalog_query_names;
+    /// Of a query with shared_catalog_wait_for_replicas: collected Catalog dependency version and target sets. Copies share it.
+    std::shared_ptr<SharedCatalogQueryWaitState> shared_catalog_query_wait;
 #endif
     std::optional<UUID> parent_table_uuid; /// See comment on setParentTable().
     StopToken ddl_query_cancellation; // See comment on setDDLQueryCancellation().
@@ -1274,6 +1277,8 @@ public:
     void keepSharedCatalogNames();
     void setSharedCatalogQueryNames(std::shared_ptr<SharedCatalogQueryNames> names) { shared_catalog_query_names = std::move(names); }
     const std::shared_ptr<SharedCatalogQueryNames> & getSharedCatalogQueryNames() const { return shared_catalog_query_names; }
+    void setSharedCatalogQueryWaitState(std::shared_ptr<SharedCatalogQueryWaitState> state) { shared_catalog_query_wait = std::move(state); }
+    const std::shared_ptr<SharedCatalogQueryWaitState> & getSharedCatalogQueryWaitState() const { return shared_catalog_query_wait; }
     std::shared_ptr<StatelessWorkersProvider> getStatelessWorkersProvider() const;
     /// The server-wide threads of SharedMergeTree (PartsKillerThread, SnapshotCleanerThread): created when the first table asks
     /// for them, stopped and destroyed by the shutdown of the server (as the schedule pools).

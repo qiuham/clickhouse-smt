@@ -2,6 +2,7 @@
 
 #include <Interpreters/SharedCatalogKeeper.h>
 #include <Interpreters/SharedCatalogReplica.h>
+#include <Interpreters/SharedCatalogQueryVersions.h>
 #include <Interpreters/SharedCatalogSettings.h>
 #include <Interpreters/SharedCatalogStore.h>
 #include <Core/UUID.h>
@@ -39,6 +40,9 @@ struct SharedCatalogConnection
     std::shared_ptr<const CatalogStore> store;
     std::shared_ptr<CatalogReplica> replica;
     std::shared_ptr<SharedCatalogLiveTables> live_tables = std::make_shared<SharedCatalogLiveTables>();
+#if CLICKHOUSE_CLOUD
+    std::shared_ptr<CatalogReplicaVersionCache> query_version_cache = std::make_shared<CatalogReplicaVersionCache>();
+#endif
     /// Known after startSharedCatalog.
     UUID catalog_uuid{};
 };

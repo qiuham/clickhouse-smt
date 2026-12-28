@@ -131,6 +131,13 @@ public:
     /// nullptr if it is not a cluster of the catalog, or if it cannot be read.
     ClusterPtr getCluster(const String & cluster_name) const;
     ReplicasInfo tryGetReplicasInfo(const ClusterPtr & cluster) const;
+
+    /// U8 query-side Catalog version wait: waits for the given replicas to reach required_version using the connection's
+    /// replica version cache and limited async Keeper batch reads. Returns the replicas still behind. Throws on query
+    /// cancellation/time limit. Does nothing when the query state is missing.
+    std::vector<String> waitForReplicas(const ContextPtr & context, const Strings & replica_names, Int32 required_version,
+        UInt64 timeout_ms, const std::map<String, Int32> * initial_versions = nullptr,
+        std::map<String, bool> * active_out = nullptr, bool skip_inactive = false) const;
     std::pair<ClusterPtr, ReplicasInfo> getClusterWithReplicasInfo(const String & cluster_name) const;
 
     bool isTableInLocalDropOrDetachQueue(const UUID & table_uuid) const;

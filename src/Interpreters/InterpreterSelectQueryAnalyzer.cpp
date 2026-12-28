@@ -35,6 +35,11 @@
 
 #include <Interpreters/Context.h>
 #include <Interpreters/QueryLog.h>
+#include <Interpreters/DatabaseCatalog.h>
+#if CLICKHOUSE_CLOUD
+#include <Interpreters/SharedCatalogPublished.h>
+#include <Interpreters/SharedCatalogQueryVersions.h>
+#endif
 
 #include <Poco/Logger.h>
 #include <Common/logger_useful.h>
@@ -62,6 +67,7 @@ extern const SettingsParallelReplicasMode parallel_replicas_mode;
 extern const SettingsBool use_concurrency_control;
 extern const SettingsBool parallel_replicas_local_plan;
 extern const SettingsString cluster_for_parallel_replicas;
+extern const SettingsBool shared_catalog_wait_for_replicas;
 }
 
 namespace
@@ -136,6 +142,12 @@ ContextMutablePtr buildContext(const ContextPtr & context, const SelectQueryOpti
             Block{{DataTypeUInt32().createColumnConst(1, *select_query_options.shard_count), std::make_shared<DataTypeUInt32>(), "_shard_count"}});
 
     const auto & settings = result_context->getSettingsRef();
+#if CLICKHOUSE_CLOUD
+    if (settings[Setting::shared_catalog_wait_for_replicas]
+        && result_context->getClientInfo().query_kind != ClientInfo::QueryKind::SECONDARY_QUERY
+        && !result_context->getSharedCatalogQueryWaitState())
+        result_context->setSharedCatalogQueryWaitState(std::make_shared<SharedCatalogQueryWaitState>());
+#endif
     if (settings[Setting::automatic_parallel_replicas_mode] != 0)
     {
         // If `automatic_parallel_replicas_mode` is not zero, it means that the heuristic for automatic parallel replicas is enabled.
@@ -176,6 +188,7 @@ ContextMutablePtr copyContextForOtherPlan(const ContextPtr & original_context, [
     auto result_context = Context::createCopy(original_context);
 #if CLICKHOUSE_CLOUD
     result_context->setSharedCatalogQueryNames(context->getSharedCatalogQueryNames());
+    result_context->setSharedCatalogQueryWaitState(context->getSharedCatalogQueryWaitState());
 #endif
     return result_context;
 }
@@ -307,6 +320,53 @@ void replaceStorageInQueryTree(QueryTreeNodePtr & query_tree, const ContextPtr &
     query_tree = query_tree->cloneAndReplace(replacement_map);
 }
 
+#if CLICKHOUSE_CLOUD
+static void collectSharedCatalogQueryWaitState(const ContextPtr & context, const QueryTreeNodePtr & query_tree)
+{
+    if (!context->getSettingsRef()[Setting::shared_catalog_wait_for_replicas])
+        return;
+    const auto state = context->getSharedCatalogQueryWaitState();
+    if (!state || state->isCollected())
+        return;
+    if (context->getClientInfo().query_kind == ClientInfo::QueryKind::SECONDARY_QUERY)
+    {
+        state->setCollected(std::nullopt);
+        return;
+    }
+    bool has_catalog = false;
+    const auto [snapshot, names] = DatabaseCatalog::instance().getSharedCatalogSnapshotAndNames(context);
+    if (snapshot)
+    {
+        for (const auto & node : extractAllTableReferences(query_tree))
+        {
+            const auto * table_node = node->as<TableNode>();
+            if (!table_node)
+                continue;
+            const auto & storage_id = table_node->getStorageID();
+            if (snapshot->tryGet(storage_id.uuid))
+            {
+                has_catalog = true;
+                break;
+            }
+            if (names)
+            {
+                if (const auto db_it = names->databases.find(storage_id.database_name); db_it != names->databases.end())
+                {
+                    if (const auto tables_it = names->tables.find(db_it->second);
+                        (tables_it != names->tables.end() && tables_it->second.contains(storage_id.table_name))
+                        || DatabaseCatalog::instance().tryGetUUIDByNamesOfQuery(storage_id, context).has_value())
+                    {
+                        has_catalog = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    state->setCollected(has_catalog && snapshot ? std::optional<Int32>(snapshot->versions.version) : std::nullopt);
+}
+#endif
+
 static void tweakSettingsForStreamingQuery(const ContextMutablePtr & context, const QueryTreeNodePtr & query_tree)
 {
     for (const auto & node : extractAllTableReferences(query_tree))
@@ -353,6 +413,33 @@ static QueryTreeNodePtr buildQueryTreeAndRunPasses(const ASTPtr & query,
 }
 
 
+#if CLICKHOUSE_CLOUD
+static QueryTreeNodePtr buildQueryTreeAndCollectSharedCatalogWait(
+    const ASTPtr & query, const SelectQueryOptions & select_query_options, const ContextPtr & context, const StoragePtr & storage)
+{
+    auto tree = buildQueryTreeAndRunPasses(query, select_query_options, context, storage);
+    collectSharedCatalogQueryWaitState(context, tree);
+    return tree;
+}
+
+static QueryTreeNodePtr collectSharedCatalogWaitForExistingTree(const QueryTreeNodePtr & tree, const ContextPtr & context)
+{
+    collectSharedCatalogQueryWaitState(context, tree);
+    return tree;
+}
+#else
+static QueryTreeNodePtr buildQueryTreeAndCollectSharedCatalogWait(
+    const ASTPtr & query, const SelectQueryOptions & select_query_options, const ContextPtr & context, const StoragePtr & storage)
+{
+    return buildQueryTreeAndRunPasses(query, select_query_options, context, storage);
+}
+
+static QueryTreeNodePtr collectSharedCatalogWaitForExistingTree(const QueryTreeNodePtr & tree, const ContextPtr &)
+{
+    return tree;
+}
+#endif
+
 InterpreterSelectQueryAnalyzer::InterpreterSelectQueryAnalyzer(
     const ASTPtr & query_,
     const ContextPtr & context_,
@@ -362,7 +449,7 @@ InterpreterSelectQueryAnalyzer::InterpreterSelectQueryAnalyzer(
     : query(normalizeAndValidateQuery(query_, column_names))
     , context(buildContext(context_, select_query_options_))
     , select_query_options(select_query_options_)
-    , query_tree(buildQueryTreeAndRunPasses(query, select_query_options, context, nullptr /*storage*/))
+    , query_tree(buildQueryTreeAndCollectSharedCatalogWait(query, select_query_options, context, nullptr /*storage*/))
     , planner(query_tree, select_query_options, post_filter_)
     , query_plan_with_parallel_replicas_builder(
           // Copy over the original `context_` since we need the original value of  `enable_parallel_replicas` that might be changed in `buildContext`.
@@ -381,7 +468,7 @@ InterpreterSelectQueryAnalyzer::InterpreterSelectQueryAnalyzer(
     : query(normalizeAndValidateQuery(query_, column_names))
     , context(buildContext(context_, select_query_options_))
     , select_query_options(select_query_options_)
-    , query_tree(buildQueryTreeAndRunPasses(query, select_query_options, context, storage_))
+    , query_tree(buildQueryTreeAndCollectSharedCatalogWait(query, select_query_options, context, storage_))
     , planner(query_tree, select_query_options)
     , query_plan_with_parallel_replicas_builder(
           // Copy over the original `context_` since we need the original value of  `enable_parallel_replicas` that might be changed in `buildContext`.
@@ -400,7 +487,7 @@ InterpreterSelectQueryAnalyzer::InterpreterSelectQueryAnalyzer(
     , context(buildContext(context_, select_query_options_))
     , select_query_options(select_query_options_)
     , query_tree(query_tree_)
-    , planner(query_tree_, select_query_options)
+    , planner(collectSharedCatalogWaitForExistingTree(query_tree_, context), select_query_options)
     , query_plan_with_parallel_replicas_builder(
           // Copy over the original `context_` since we need the original value of  `enable_parallel_replicas` that might be changed in `buildContext`.
           [tree = query_tree_->clone(), ctx = copyContextForOtherPlan(context_, context), select_options = select_query_options_]()
