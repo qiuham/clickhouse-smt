@@ -83,7 +83,7 @@ OrphanCurrentObject currentCandidate(const std::string & k, UInt64 size = 7, con
 TEST(OrphanReclaimPolicy, DefaultKeyLayout)
 {
     EXPECT_TRUE(isDefaultOrphanObjectKeyLayout("disk/aaa/abcdefghijklmnopqrstuvwxyzabc", "disk"));
-    EXPECT_TRUE(isDefaultOrphanObjectKeyLayout("a/b/xyz/abcdefghijklmnopqrstuvwxyzabc", "a/b/xyz"));
+    EXPECT_TRUE(isDefaultOrphanObjectKeyLayout("a/b/xyz/abcdefghijklmnopqrstuvwxyzabc", "a/b"));
     EXPECT_FALSE(isDefaultOrphanObjectKeyLayout("disk/aaa/abcdefghijklmnopqrstuvwxyzab", "disk"));
     EXPECT_FALSE(isDefaultOrphanObjectKeyLayout("disk/AAA/abcdefghijklmnopqrstuvwxyzabc", "disk"));
     EXPECT_FALSE(isDefaultOrphanObjectKeyLayout("disk/aaa/abcdefghijklmnopqrstuvwxyzabc0", "disk"));
