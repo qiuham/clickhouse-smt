@@ -4,6 +4,7 @@
 
 #include <Analyzer/ConstantNode.h>
 #include <Analyzer/FunctionNode.h>
+#include <Analyzer/IdentifierNode.h>
 #include <Analyzer/TableFunctionNode.h>
 #include <Analyzer/TableNode.h>
 #include <Core/QualifiedTableName.h>
@@ -18,6 +19,7 @@
 #include <Parsers/ASTFunction.h>
 #include <Parsers/ASTIdentifier.h>
 #include <Parsers/ASTLiteral.h>
+#include <Parsers/ASTSelectQuery.h>
 #include <Parsers/ASTTablesInSelectQuery.h>
 #include <Parsers/ASTWithElement.h>
 #include <Storages/IStorage.h>
@@ -42,6 +44,7 @@ namespace DB
 
 namespace Setting
 {
+    extern const SettingsBool enable_global_with_statement;
     extern const SettingsBool shared_catalog_wait_for_replicas;
 }
 
@@ -79,6 +82,8 @@ public:
             }
             else if (const auto * function = node->as<FunctionNode>(); function && hasNameArgument(function->getFunctionName()))
                 addNameArgument(function->getArguments().getNodes());
+            else if (const auto * constant = node->as<ConstantNode>(); constant && constant->hasSourceExpression())
+                nodes.push_back(constant->getSourceExpression());   /// Not a child. It may be sent to the other servers instead of the value.
             const auto & children = node->getChildren();
             nodes.insert(nodes.end(), children.begin(), children.end());
         }
@@ -88,15 +93,14 @@ public:
     {
         if (!snapshot || !query)
             return;
-        std::unordered_set<String> local_names;
-        collectLocalNames(*query, local_names);
-        visit(*query, default_database, local_names);
+        visit(*query, default_database, /*local_names=*/ {});
     }
 
-    void addTable(StorageID table_id, const String & default_database)
+    /// Returns whether there is such a table.
+    bool addTable(StorageID table_id, const String & default_database)
     {
         if (!snapshot || table_id.table_name.empty())
-            return;
+            return false;
         if (table_id.database_name.empty())
             table_id.database_name = default_database;
         if (const auto uuid = tryGetUUID(table_id))
@@ -109,10 +113,15 @@ public:
             }
             else
                 requireVersion(snapshot->versions.version);
-            return;
+            return true;
         }
+        /// Without a connection to the other system: only the database is in the catalog.
+        if (addExternalDatabase(table_id.database_name))
+            return true;
         /// A view of this server may read the tables of the catalog.
-        addStorage(DatabaseCatalog::instance().tryGetTable(table_id, context));
+        const auto storage = DatabaseCatalog::instance().tryGetTable(table_id, context);
+        addStorage(storage);
+        return storage != nullptr;
     }
 
     const std::optional<CatalogWaitRequirement> & getResult() const { return result; }
@@ -136,9 +145,26 @@ private:
         };
         const auto & object = *published.object;
         requireVersion(get_version(object));
-        if (const auto * database = snapshot->tryGet(object.record.parent_uuid))
-            requireVersion(get_version(*database->object));
         result->uuids.insert(object.identity.uuid);
+        /// If a server could not make the database, or has not made it yet, it cannot use its tables. It reports only the database then.
+        if (const auto * database = snapshot->tryGet(object.record.parent_uuid))
+        {
+            requireVersion(get_version(*database->object));
+            result->uuids.insert(database->object->identity.uuid);
+        }
+    }
+
+    /// A database of the catalog whose tables are not in it (MySQL and others). Returns false for the other databases.
+    bool addExternalDatabase(const String & database_name)
+    {
+        const auto database = names->databases.find(database_name);
+        if (database == names->databases.end() || names->tables.contains(database->second))
+            return false;
+        if (const auto * object = snapshot->tryGet(database->second))
+            addObject(*object);
+        else
+            requireVersion(snapshot->versions.version);   /// The names of the query can be older than the snapshot.
+        return true;
     }
 
     /// By the names that the query uses for all its tables.
@@ -164,7 +190,10 @@ private:
                 addObject(*object);
             else
                 requireVersion(snapshot->versions.version);   /// Dropped since the query has found it.
+            addColumnDefaults(*storage, table_id.database_name);
         }
+        else if (addExternalDatabase(table_id.database_name))
+            return;
 
         if (typeid_cast<const StorageView *>(storage.get()))
         {
@@ -184,20 +213,41 @@ private:
             });
     }
 
-    void addName(const String & name, const String & default_database)
+    /// They are calculated where the table is read: ALIAS, and DEFAULT and MATERIALIZED for the parts without the column.
+    void addColumnDefaults(const IStorage & storage, const String & database_name)
     {
-        if (const auto table = QualifiedTableName::tryParseFromString(name))
-            addTable(StorageID{table->database, table->table}, default_database);
+        const auto metadata = storage.getInMemoryMetadataPtr(context, /*bypass_metadata_cache=*/ false);
+        for (const auto & column : metadata->getColumns())
+            if (const auto & expression = column.default_desc.expression)
+                visit(*expression, database_name, /*local_names=*/ {});
     }
+
+    /// Returns whether there is such a table.
+    bool addName(const String & name, const String & default_database)
+    {
+        const auto table = QualifiedTableName::tryParseFromString(name);
+        return table && addTable(StorageID{table->database, table->table}, default_database);
+    }
+
+    /// The name is calculated for every row, so it can be any object: the servers must have everything that this one has. Which of the objects
+    /// must be usable there is not known.
+    void addUnknownName() { requireVersion(snapshot->versions.version); }
 
     /// The first argument is the name of a dictionary or of a table.
     void addNameArgument(const QueryTreeNodes & arguments)
     {
         if (arguments.empty())
             return;
-        if (const auto * constant = arguments.front()->as<ConstantNode>())
+        const auto & argument = arguments.front();
+        if (const auto * constant = argument->as<ConstantNode>())
+        {
             if (const auto value = constant->getValue(); value.getType() == Field::Types::String)
                 addName(value.safeGet<String>(), context->getCurrentDatabase());
+        }
+        else if (const auto * identifier = argument->as<IdentifierNode>())
+            addName(identifier->getIdentifier().getFullName(), context->getCurrentDatabase());
+        else
+            addUnknownName();
     }
 
     void addNameArgument(const ASTFunction & function, const String & default_database)
@@ -205,21 +255,21 @@ private:
         if (!function.arguments || function.arguments->children.empty())
             return;
         const auto & argument = function.arguments->children.front();
-        if (const auto * identifier = argument->as<ASTIdentifier>())
-            addName(identifier->name(), default_database);
-        else if (const auto * table = argument->as<ASTTableIdentifier>())
+        if (const auto * table = argument->as<ASTTableIdentifier>())
             addTable(table->getTableId(), default_database);
-        else if (const auto * literal = argument->as<ASTLiteral>(); literal && literal->value.getType() == Field::Types::String)
-            addName(literal->value.safeGet<String>(), default_database);
-    }
-
-    static void collectLocalNames(const IAST & ast, std::unordered_set<String> & local_names)
-    {
-        checkStackSize();
-        if (const auto * with = ast.as<ASTWithElement>())
-            local_names.insert(with->name);
-        for (const auto & child : ast.children)
-            collectLocalNames(*child, local_names);
+        else if (const auto * identifier = argument->as<ASTIdentifier>())
+        {
+            /// Not a name of an object: a column or an alias.
+            if (!addName(identifier->name(), default_database))
+                addUnknownName();
+        }
+        else if (const auto * literal = argument->as<ASTLiteral>())
+        {
+            if (literal->value.getType() == Field::Types::String)
+                addName(literal->value.safeGet<String>(), default_database);
+        }
+        else
+            addUnknownName();
     }
 
     void addTableIdentifier(const IAST & ast, const String & default_database, const std::unordered_set<String> & local_names)
@@ -236,6 +286,11 @@ private:
     void visit(const IAST & ast, const String & default_database, const std::unordered_set<String> & local_names)
     {
         checkStackSize();
+        if (const auto * select = ast.as<ASTSelectQuery>(); select && select->with())
+        {
+            visitSelectWithLocalNames(*select, default_database, local_names);
+            return;
+        }
         if (const auto * table = ast.as<ASTTableExpression>())
         {
             if (table->database_and_table_name)
@@ -252,6 +307,25 @@ private:
         }
         for (const auto & child : ast.children)
             visit(*child, default_database, local_names);
+    }
+
+    /// A name from WITH hides a table only in its own SELECT and inside of it, and only after its definition, as in ApplyWithSubqueryVisitor. For the
+    /// other SELECTs of a UNION, ApplyWithGlobalVisitor has already copied what they see.
+    void visitSelectWithLocalNames(const ASTSelectQuery & select, const String & default_database, const std::unordered_set<String> & outer_names)
+    {
+        std::unordered_set<String> local_names;
+        if (context->getSettingsRef()[Setting::enable_global_with_statement])
+            local_names = outer_names;
+        const auto with = select.with();
+        for (const auto & child : with->children)
+        {
+            visit(*child, default_database, local_names);
+            if (const auto * element = child->as<ASTWithElement>())
+                local_names.insert(element->name);
+        }
+        for (const auto & child : select.children)
+            if (child != with)
+                visit(*child, default_database, local_names);
     }
 
     void addMergeFunction(const ASTFunction & function)
@@ -299,7 +373,11 @@ void beginCatalogWaitOfQuery(const ContextMutablePtr & context)
     if (!context->getSettingsRef()[Setting::shared_catalog_wait_for_replicas] || !SharedDatabaseCatalog::initialized()
         || context->getClientInfo().query_kind == ClientInfo::QueryKind::SECONDARY_QUERY || context->getSharedCatalogQueryWaitState())
         return;
-    context->setSharedCatalogQueryWaitState(std::make_shared<SharedCatalogQueryWaitState>());
+    auto state = std::make_shared<SharedCatalogQueryWaitState>();
+    /// One for the whole query: its interpreters share the time, and what gets only the context of the query finds the state as well.
+    if (context->hasQueryContext())
+        state = context->getQueryContext()->keepSharedCatalogQueryWaitState(std::move(state));
+    context->setSharedCatalogQueryWaitState(std::move(state));
 }
 
 bool requireCatalogObjectsOfQuery(const ContextPtr & context, const QueryTreeNodePtr & query_tree)

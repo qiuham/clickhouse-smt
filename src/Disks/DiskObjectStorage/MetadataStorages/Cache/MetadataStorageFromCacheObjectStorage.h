@@ -1,5 +1,7 @@
 #pragma once
 
+#include "config.h"
+
 #include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/InMemoryRemovalQueue.h>
 

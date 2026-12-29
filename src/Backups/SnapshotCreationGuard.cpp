@@ -11,6 +11,8 @@
 #include <Storages/StorageSharedMergeTree.h>
 #include <base/sleep.h>
 
+#include <chrono>
+
 namespace DB
 {
 
@@ -28,6 +30,15 @@ String snapshotCommittedRoot()
     return std::string(SNAPSHOT_ROOT_PATH) + "/" + std::string(SNAPSHOT_COMMITTED_NAME);
 }
 
+}
+
+SnapshotCommitProof getSnapshotCommitProof(bool is_new_session, bool is_marker_ours, bool is_commit_point_ours)
+{
+    if (is_commit_point_ours)
+        return SnapshotCommitProof::Committed;
+    if (is_marker_ours)
+        return is_new_session ? SnapshotCommitProof::OldSessionIsAlive : SnapshotCommitProof::NotApplied;
+    return SnapshotCommitProof::Unknown;
 }
 
 SnapshotCreationGuard::SnapshotCreationGuard(
@@ -203,49 +214,65 @@ zkutil::ZooKeeperPtr SnapshotCreationGuard::getSessionAfterCommit() const
 
 SnapshotCommitOutcome SnapshotCreationGuard::proveCommitOutcome(const String & commit_record)
 {
-    const String committed_path = snapshotCommittedRoot() + "/" + snapshot_id;
+    /// Keeper ends a session that nobody uses after its timeout. The marker of the old session goes away with it.
+    constexpr UInt64 session_end_margin_ms = 5000;
+    constexpr UInt64 poll_delay_ms = 500;
+    const auto deadline = std::chrono::steady_clock::now()
+        + std::chrono::milliseconds(zookeeper->getSessionTimeoutMS() + session_end_margin_ms);
     try
     {
-        const auto session = getSessionAfterCommit();
-        if (!session)
-            return SnapshotCommitOutcome::Unknown;
-        const bool is_new_session = session != zookeeper;
-        const Strings paths{committed_path, in_progress->getPath()};
-        auto nodes = session->tryGet(paths);
-        for (size_t i = 0; i < paths.size(); ++i)
-            if (nodes[i].error != Coordination::Error::ZOK && nodes[i].error != Coordination::Error::ZNONODE)
+        while (true)
+        {
+            const auto session = getSessionAfterCommit();
+            if (!session)
                 return SnapshotCommitOutcome::Unknown;
-        if (session->expired())
-            return SnapshotCommitOutcome::Unknown;
-        /// The rollback removes the part locks, which are not ephemeral. The ephemeral nodes are of the old session, their guards know it.
-        zookeeper = session;
+            const bool is_new_session = session != zookeeper;
+            /// The marker first: if it is gone, the commit point is not read from an older state.
+            const Strings paths{in_progress->getPath(), snapshotCommittedPath(snapshot_id)};
+            auto nodes = session->tryGet(paths);
+            for (size_t i = 0; i < paths.size(); ++i)
+                if (nodes[i].error != Coordination::Error::ZOK && nodes[i].error != Coordination::Error::ZNONODE)
+                    return SnapshotCommitOutcome::Unknown;
+            if (session->expired())
+                return SnapshotCommitOutcome::Unknown;
 
-        const auto & committed = nodes[0];
-        const auto & marker = nodes[1];
-        /// The commit point names this very creation. One of another creation has another czxid in its record, even with the same id and
-        /// info (committed after ours was unlocked, or after our marker was lost).
-        if (committed.error == Coordination::Error::ZOK && committed.data == commit_record)
-        {
-            in_progress->detach();
-            commit_mutex->detach();
-            disarm();
-            return SnapshotCommitOutcome::Committed;
+            const auto & marker = nodes[0];
+            const auto & committed = nodes[1];
+            /// The instance of `in_progress/{id}` identifies this creation: its czxid is unique, and the multi removes exactly it.
+            const bool is_marker_ours = marker.error == Coordination::Error::ZOK && marker.stat.czxid == in_progress->getCzxid()
+                && marker.stat.ephemeralOwner == in_progress->getOwner();
+            /// The commit point names this very creation. One of another creation has another czxid in its record, even with the same id
+            /// and info (committed after ours was unlocked, or after our marker was lost).
+            const bool is_commit_point_ours = committed.error == Coordination::Error::ZOK && committed.data == commit_record;
+
+            switch (getSnapshotCommitProof(is_new_session, is_marker_ours, is_commit_point_ours))
+            {
+                case SnapshotCommitProof::Committed:
+                    in_progress->detach();
+                    commit_mutex->detach();
+                    disarm();
+                    return SnapshotCommitOutcome::Committed;
+                case SnapshotCommitProof::NotApplied:
+                    commit_definitely_failed.store(true, std::memory_order_release);
+                    return SnapshotCommitOutcome::DefinitelyFailed;
+                case SnapshotCommitProof::OldSessionIsAlive:
+                    /// `zookeeper` stays the old session: the rollback does nothing then. Even its fence is not enough here, the commit
+                    /// could apply after the locks are removed.
+                    if (std::chrono::steady_clock::now() >= deadline || (process_list_element && !process_list_element->checkTimeLimitSoft()))
+                    {
+                        LOG_WARNING(log, "The Keeper session that sent the commit of snapshot {} is not over yet, the outcome is unknown", snapshot_id);
+                        return SnapshotCommitOutcome::Unknown;
+                    }
+                    sleepForMilliseconds(poll_delay_ms);
+                    continue;
+                case SnapshotCommitProof::Unknown:
+                    /// The multi is applied already or never will be, so the rollback may remove the part locks, which are not
+                    /// ephemeral, behind its fence. The ephemeral nodes are of the old session, their guards know it.
+                    zookeeper = session;
+                    is_marker_gone = true;
+                    return SnapshotCommitOutcome::Unknown;
+            }
         }
-        /// The instance of `in_progress/{id}` identifies this creation: its czxid is unique, and the multi removes exactly it.
-        /// It is still there: the multi did not apply. The rollback may delete this guard's orphaned locks without the committed fence.
-        const bool is_marker_there = marker.error == Coordination::Error::ZOK && marker.stat.czxid == in_progress->getCzxid()
-            && marker.stat.ephemeralOwner == in_progress->getOwner();
-        /// With a new session the marker may be gone just because the old session is over. But that session can not commit any more, so if
-        /// there is no commit point now, there will be none. (If it was committed and unlocked in between, the snapshot does not exist
-        /// either: whoever unlocked it wanted it to be so.)
-        const bool is_never_committed = is_new_session && committed.error == Coordination::Error::ZNONODE;
-        if (is_marker_there || is_never_committed)
-        {
-            commit_definitely_failed.store(true, std::memory_order_release);
-            return SnapshotCommitOutcome::DefinitelyFailed;
-        }
-        /// The commit point is not there (it may have been committed and unlocked already) or is of another creation. Nothing is proven.
-        return SnapshotCommitOutcome::Unknown;
     }
     catch (...)
     {
@@ -274,15 +301,22 @@ void SnapshotCreationGuard::rollback() noexcept
         /// guard's locks orphaned, so they are deleted without the fence; the `child_version` check still ensures only this
         /// guard's own child instances are removed (the child czxid/version CAS also rejects a foreign child of the same path).
         const bool use_committed_fence = !commit_definitely_failed.load(std::memory_order_acquire);
-        const String committed_path = snapshotCommittedRoot() + "/" + snapshot_id;
+        auto add_fence = [&](Coordination::Requests & ops)
+        {
+            if (use_committed_fence)
+                zkutil::addCheckNotExistsRequest(ops, *zookeeper, snapshotCommittedPath(snapshot_id));
+            /// Without our marker another creation can begin with the same id, and it takes over the locks it finds with the same data
+            /// (establishSnapshotPartLock). It must not commit without them.
+            if (is_marker_gone)
+                zkutil::addCheckNotExistsRequest(ops, *zookeeper, in_progress->getPath());
+        };
         for (auto it = locks.rbegin(); it != locks.rend(); ++it)
         {
             const auto & lock = *it;
             {
                 Coordination::Requests ops;
                 Coordination::Responses responses;
-                if (use_committed_fence)
-                    zkutil::addCheckNotExistsRequest(ops, *zookeeper, committed_path);
+                add_fence(ops);
                 ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(lock.child_path, lock.child_version, lock.child_czxid));
                 ops.emplace_back(zkutil::makeRemoveRequest(lock.child_path, lock.child_version));
                 zookeeper->tryMulti(ops, responses);
@@ -294,8 +328,7 @@ void SnapshotCreationGuard::rollback() noexcept
                 {
                     Coordination::Requests ops;
                     Coordination::Responses responses;
-                    if (use_committed_fence)
-                        zkutil::addCheckNotExistsRequest(ops, *zookeeper, committed_path);
+                    add_fence(ops);
                     ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(lock.parent_path, lock.parent_version, lock.parent_czxid));
                     ops.emplace_back(zkutil::makeRemoveRequest(lock.parent_path, lock.parent_version));
                     zookeeper->tryMulti(ops, responses);

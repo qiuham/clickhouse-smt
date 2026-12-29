@@ -7,6 +7,7 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/DDLGuard.h>
 #include <Interpreters/DatabaseCatalog.h>
+#include <Interpreters/SharedCatalog/SharedCatalogAlter.h>
 #include <Interpreters/SharedCatalog/SharedCatalogApplier.h>
 #include <Interpreters/SharedCatalog/SharedCatalogConnection.h>
 #include <Interpreters/SharedCatalog/SharedCatalogGroups.h>
@@ -292,6 +293,8 @@ BlockIO SharedDatabaseCatalog::exchangeRefreshTable(const ASTPtr & query, const 
         bindPlan(plan, published, database);
         bindRefreshedView(plan, published, view_uuid);
     }
+    /// The first one is the new table.
+    checkReplicaGroupSettingsOfRefreshedTable(*plan.targets.front().after, context);
     addRefreshChecks(plan, context);
 
     CommittedChange change;

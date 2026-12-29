@@ -32,6 +32,7 @@
 #include <Storages/MergeTree/MergeTreeIndexGranularityAdaptive.h>
 #include <Storages/MergeTree/MergeTreeIndexGranularityConstant.h>
 #include <Storages/MergeTree/MergeTreePartition.h>
+#include <Storages/MergeTree/PrimaryIndexCache.h>
 #include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
 #include <Storages/StorageInMemoryMetadata.h>
 #include <Storages/KeyDescription.h>
@@ -757,7 +758,11 @@ struct PartFetchMetadataGenerator
         /// Nothing to send: the receiver makes the empty columns itself.
         if (marks_count == 0)
             return true;
-        const auto loaded_index = part.tryGetIndex();
+        auto loaded_index = part.tryGetIndex();
+        /// With `use_primary_key_cache` it is there (IMergeTreeDataPart::moveIndexToCache). Nothing is loaded for a request.
+        if (!loaded_index)
+            if (const auto index_cache = part.storage.getPrimaryIndexCache())
+                loaded_index = index_cache->get(PrimaryIndexCache::hash(part.getSchemaDependentCacheKey(part.getRelativePathOfActivePart())));
         if (!loaded_index)
             return false;
         const size_t columns = loaded_index->size();

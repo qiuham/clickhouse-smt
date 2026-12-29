@@ -75,12 +75,7 @@ IInterpreterUnionOrSelectQuery::IInterpreterUnionOrSelectQuery(
 
 #if CLICKHOUSE_CLOUD
     /// Before the table functions are executed. Here they get the context of the query, and not the one of the SELECT.
-    if (!context->getSharedCatalogQueryWaitState())
-    {
-        beginCatalogWaitOfQuery(context);
-        if (auto state = context->getSharedCatalogQueryWaitState(); state && context->hasQueryContext())
-            context->setSharedCatalogQueryWaitState(context->getQueryContext()->keepSharedCatalogQueryWaitState(std::move(state)));
-    }
+    beginCatalogWaitOfQuery(context);
     requireCatalogObjectsOfQuery(context, query_ptr);
 #endif
 

@@ -995,10 +995,12 @@ void BackupsWorker::doBackup(
         }
         else
         {
-            /// The commit outcome is unknown (a lost reply / session loss that could not be re-proven): the `.backup` and the
-            /// locks stay for inspection — deleting them could destroy a snapshot that actually committed.
+            /// The commit outcome is unknown (a lost reply / session loss that could not be re-proven): the files stay, deleting them
+            /// could destroy a snapshot that is committed, or the files of another one that has the destination now. The guard
+            /// removes the locks only if the multi can not apply any more and there is no commit point.
             throw Exception(ErrorCodes::ABORTED,
-                "Snapshot {} commit outcome is unknown; the backup files and the locks are left intact for inspection", backup_id);
+                "Snapshot {} commit outcome is unknown; the backup files are left intact. "
+                "Check system.snapshot_locks: if the snapshot is not there, it was not created and its files can be removed", backup_id);
         }
     }
 #endif

@@ -1,4 +1,4 @@
-# A program of ClickHouse Cloud (programs/main.cpp, CLICKHOUSE_CLOUD); not available in this build.
+# A program of ClickHouse Cloud (programs/main.cpp), built only with CLICKHOUSE_CLOUD.
 set (CLICKHOUSE_SHARED_MERGE_TREE_GARBAGE_CLEANER_SOURCES SharedMergeTreeGarbageCleaner.cpp SharedMergeTreeOrphanInventory.cpp)
 
 set (CLICKHOUSE_SHARED_MERGE_TREE_GARBAGE_CLEANER_LINK

@@ -75,8 +75,10 @@ constexpr size_t MAX_DETACH_ATTEMPTS = 3;
 constexpr size_t MAX_REASON_LENGTH = 512;
 /// More suspected loaded parts are not noted: it is not about single parts then.
 constexpr size_t MAX_SUSPECTED_LOADED_PARTS = 1000;
-/// The check of a loaded part that was not decided (its files cannot be read now, for example) is repeated after these delays.
-constexpr UInt64 MIN_SUSPECT_POSTPONE_MS = 60 * 1000;
+/// A check that was not decided (the files cannot be read now, for example) is repeated after these delays. Sooner for a part that is not
+/// loaded: this replica works without it, or does not become active.
+constexpr UInt64 MIN_LOADED_SUSPECT_POSTPONE_MS = 60 * 1000;
+constexpr UInt64 MIN_FAILED_LOAD_POSTPONE_MS = 5 * 1000;
 constexpr UInt64 MAX_SUSPECT_POSTPONE_MS = 3600 * 1000;
 
 /// The snapshot lock of a part (official: /clickhouse/snapshot/{table_uuid}/{part_name}, as SharedMergeTreePartsRemover).
@@ -541,6 +543,35 @@ void SharedMergeTreePartCheckThread::trigger()
     task->schedule();
 }
 
+bool PostponedPartChecks::isPostponed(const String & part_name, int64_t record_czxid, Clock::time_point now) const
+{
+    const auto it = checks.find({part_name, record_czxid});
+    return it != checks.end() && now < it->second.next_attempt;
+}
+
+void PostponedPartChecks::postpone(const String & part_name, int64_t record_czxid, UInt64 min_ms, UInt64 max_ms, Clock::time_point now)
+{
+    auto & check = checks[{part_name, record_czxid}];
+    check.backoff_ms = check.backoff_ms ? std::min(check.backoff_ms * 2, max_ms) : min_ms;
+    check.next_attempt = now + std::chrono::milliseconds(check.backoff_ms);
+}
+
+void PostponedPartChecks::forget(const String & part_name, int64_t record_czxid)
+{
+    checks.erase({part_name, record_czxid});
+}
+
+void PostponedPartChecks::removeOver(const std::map<String, LoadFailure> & suspects, Clock::time_point now)
+{
+    std::erase_if(checks, [&](const auto & entry)
+    {
+        const auto & [part_name, record_czxid] = entry.first;
+        const auto it = suspects.find(part_name);
+        const bool is_suspect = it != suspects.end() && it->second.record_czxid == record_czxid;
+        return !is_suspect && now >= entry.second.next_attempt;
+    });
+}
+
 void SharedMergeTreePartCheckThread::noteSuspectedPart(const String & part_name, int64_t record_czxid) const
 {
     std::lock_guard lock(suspected_loaded_parts_mutex);
@@ -580,8 +611,12 @@ std::map<String, LoadFailure> SharedMergeTreePartCheckThread::getSuspects() cons
     return suspects;
 }
 
-void SharedMergeTreePartCheckThread::forgetSuspect(const String & part_name, int64_t record_czxid) const
+void SharedMergeTreePartCheckThread::forgetSuspect(const String & part_name, int64_t record_czxid)
 {
+    {
+        std::lock_guard lock(postponed_checks_mutex);
+        postponed_checks.forget(part_name, record_czxid);
+    }
     storage.parts_updater.clearLoadFailure(part_name, record_czxid);
     forgetSuspectedLoadedPart(part_name, record_czxid);
 }
@@ -593,15 +628,23 @@ void SharedMergeTreePartCheckThread::forgetSuspectedLoadedPart(const String & pa
         suspected_loaded_parts.erase(it);
 }
 
-void SharedMergeTreePartCheckThread::postponeSuspect(const String & part_name, int64_t record_czxid) const
+void SharedMergeTreePartCheckThread::postponeSuspect(const String & part_name, int64_t record_czxid)
 {
-    std::lock_guard lock(suspected_loaded_parts_mutex);
-    auto it = suspected_loaded_parts.find(part_name);
-    if (it == suspected_loaded_parts.end() || it->second.record_czxid != record_czxid)
-        return;
-    auto & suspect = it->second;
-    suspect.backoff_ms = suspect.backoff_ms ? std::min(suspect.backoff_ms * 2, MAX_SUSPECT_POSTPONE_MS) : MIN_SUSPECT_POSTPONE_MS;
-    suspect.next_attempt = std::chrono::steady_clock::now() + std::chrono::milliseconds(suspect.backoff_ms);
+    bool is_loaded = false;
+    {
+        std::lock_guard lock(suspected_loaded_parts_mutex);
+        const auto it = suspected_loaded_parts.find(part_name);
+        is_loaded = it != suspected_loaded_parts.end() && it->second.record_czxid == record_czxid;
+    }
+    std::lock_guard lock(postponed_checks_mutex);
+    postponed_checks.postpone(part_name, record_czxid, is_loaded ? MIN_LOADED_SUSPECT_POSTPONE_MS : MIN_FAILED_LOAD_POSTPONE_MS,
+        MAX_SUSPECT_POSTPONE_MS, PostponedPartChecks::Clock::now());
+}
+
+bool SharedMergeTreePartCheckThread::isPostponed(const String & part_name, int64_t record_czxid) const
+{
+    std::lock_guard lock(postponed_checks_mutex);
+    return postponed_checks.isPostponed(part_name, record_czxid, PostponedPartChecks::Clock::now());
 }
 
 void SharedMergeTreePartCheckThread::checkDuringActivation()
@@ -611,10 +654,15 @@ void SharedMergeTreePartCheckThread::checkDuringActivation()
         const auto suspects = getSuspects();
         if (suspects.empty())
             return;
+        const auto settings = storage.getSettings();
         LOG_ERROR(log, "{} parts of table {} (e.g. {}) are damaged or can not be read, the replica does not become active because of them. "
             "They are isolated if a full read of them proves it and they are within the limits of the settings "
-            "shared_merge_tree_max_suspicious_broken_parts and shared_merge_tree_max_suspicious_broken_parts_bytes (0: never)",
-            suspects.size(), storage.getStorageID().getNameForLogs(), suspects.begin()->first);
+            "shared_merge_tree_max_suspicious_broken_parts (now {}) and shared_merge_tree_max_suspicious_broken_parts_bytes (now {}); "
+            "with 0 in any of them nothing is isolated. To go on without these parts, set both with ALTER TABLE ... MODIFY SETTING on this "
+            "replica: the next attempt to become active takes them into account. The parts are listed in system.shared_merge_tree_broken_parts",
+            suspects.size(), storage.getStorageID().getNameForLogs(), suspects.begin()->first,
+            (*settings)[MergeTreeSetting::shared_merge_tree_max_suspicious_broken_parts].value,
+            (*settings)[MergeTreeSetting::shared_merge_tree_max_suspicious_broken_parts_bytes].value);
         runImpl(/*activation=*/ true);
     }
     catch (...)
@@ -663,8 +711,13 @@ void SharedMergeTreePartCheckThread::runImpl(bool activation)
     if (!(max_parts > 0 && max_bytes > 0))
         return;
 
-    if (getSuspects().empty())
-        return;
+    {
+        const auto suspects = getSuspects();
+        if (suspects.empty())
+            return;
+        std::lock_guard lock(postponed_checks_mutex);
+        postponed_checks.removeOver(suspects, PostponedPartChecks::Clock::now());
+    }
 
     auto zookeeper = storage.getZooKeeper();
     /// The replicas take turns: a part is of the replica of rank N after N periods. If all of them suspect it, the first one isolates it
@@ -711,8 +764,7 @@ void SharedMergeTreePartCheckThread::runImpl(bool activation)
                 forgetSuspect(name, failure.record_czxid);
                 continue;
             }
-            if (const auto loaded = getSuspectedLoadedParts(); loaded.contains(name)
-                && loaded.at(name).next_attempt > std::chrono::steady_clock::now())
+            if (isPostponed(name, failure.record_czxid))
                 continue;
             confirmation = confirmPartCorrupt(storage, name, record, is_cancelled);
         }
@@ -731,7 +783,14 @@ void SharedMergeTreePartCheckThread::runImpl(bool activation)
             forgetSuspectedLoadedPart(name, failure.record_czxid);
         if (!confirmation.confirmed)
         {
-            postponeSuspect(name, failure.record_czxid);
+            /// A loaded part that is healthy is not a suspect any more: if it is noted again, that is something new.
+            if (getSuspects().contains(name))
+                postponeSuspect(name, failure.record_czxid);
+            else
+            {
+                std::lock_guard lock(postponed_checks_mutex);
+                postponed_checks.forget(name, failure.record_czxid);
+            }
             continue;   /// Keep suspected; the M7 retries of a load keep running.
         }
         confirmed.push_back({

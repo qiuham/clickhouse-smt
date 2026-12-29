@@ -84,7 +84,7 @@ public:
     bool supportsEmptyFilesWithoutBlobs() const override { return true; }
     bool supportsInlineData() const override { return true; }
     /// `shared_merge_tree_blobs_list_inline_file_max_bytes` of the registered table the path is in, if the table writes
-    /// `blobs.list` parts; 0 otherwise. [Inferred] The official way to pass the table's threshold to the writer is not public.
+    /// `blobs.list` parts; 0 otherwise. [inferred] The official way to pass the table's threshold to the writer is not public.
     size_t getInlineFileMaxBytes(const std::string & path) const override;
 
     /// What a SharedMergeTree table asks for its new parts (read when a part directory is created, so a changed setting

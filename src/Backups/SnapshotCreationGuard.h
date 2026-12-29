@@ -25,9 +25,21 @@ using QueryStatusPtr = std::shared_ptr<QueryStatus>;
 enum class SnapshotCommitOutcome : UInt8
 {
     Committed,        /// The committed marker is there and is provably ours; the guard is disarmed.
-    DefinitelyFailed, /// The multi did not apply (a definite user error, or the committed marker is provably absent).
+    DefinitelyFailed, /// The multi did not apply (a definite user error, or its own session still sees the marker it removes).
     Unknown,          /// Cannot prove either way (connection/session loss during the multi or the re-read).
 };
+
+/// What a read of `in_progress/{id}` and `committed/{id}` after an uncertain commit multi says about this multi.
+enum class SnapshotCommitProof : UInt8
+{
+    Committed,         /// The commit point is of this creation.
+    NotApplied,        /// Read by the session that sent the multi, so after it, and the marker that the multi removes is still there.
+    OldSessionIsAlive, /// The marker is there, but another session reads it: the multi may be still on its way. Nothing may be removed.
+    /// The marker is gone and the commit point is not of this creation. Never committed (the session is over), or committed and
+    /// unlocked since; then the id and the destination may be of another creation already.
+    Unknown,
+};
+SnapshotCommitProof getSnapshotCommitProof(bool is_new_session, bool is_marker_ours, bool is_commit_point_ours);
 
 /// The RAII guard of one lightweight-snapshot creation (design 4.1). It is held by `BackupsWorker::doBackup` across the
 /// whole collection/writing/revalidation/commit life: the collector writes the part locks through it (stage 2), any
@@ -90,8 +102,7 @@ private:
     /// Re-reads the commit point after an uncertain multi to prove whether this very multi committed (design 4.1 stage 5, the
     /// lost-reply oracle). Only disarms when the proof is positive.
     SnapshotCommitOutcome proveCommitOutcome(const String & commit_record);
-    /// The session to read the outcome with: no request of the session of the multi can be applied after what it reads. nullptr if there
-    /// is none.
+    /// The session to read the outcome with: the one of the multi while it is alive, then a new one. nullptr if there is none.
     zkutil::ZooKeeperPtr getSessionAfterCommit() const;
 
     zkutil::ZooKeeperPtr zookeeper;
@@ -109,6 +120,8 @@ private:
     /// and the rollback must delete them without the `checkNotExists(committed/{id})` fence (a foreign committed marker of the
     /// same id would otherwise keep them alive forever).
     std::atomic<bool> commit_definitely_failed{false};
+    /// Set when the outcome of the commit is unknown: `in_progress/{id}` is not ours any more, so the id is not reserved for this creation.
+    bool is_marker_gone = false;
 
     std::mutex written_mutex;
     std::vector<SnapshotWrittenLock> written;

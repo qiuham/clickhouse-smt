@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 
 namespace fs = std::filesystem;
@@ -204,7 +205,12 @@ bool isListOfDirectory(const String & path, const Strings & names, const std::un
     auto directory = nodes.find(path);
     if (directory == nodes.end() || !directory->second->data->empty() || !std::cmp_equal(directory->second->stat.numChildren, names.size()))
         return false;
-    return std::ranges::all_of(names, [&](const String & name) { return nodes.contains(path + "/" + name); });
+    /// A repeated name, or one with '/' (a node deeper in the directory), would take the place of a child that is missing.
+    std::unordered_set<std::string_view> unique_names;
+    return std::ranges::all_of(names, [&](const String & name)
+    {
+        return !name.empty() && !name.contains('/') && unique_names.insert(name).second && nodes.contains(path + "/" + name);
+    });
 }
 
 }

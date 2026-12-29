@@ -165,4 +165,25 @@ TEST(KeeperMetadataCacheHint, CountsAreCheckedAgainstTheInput)
     EXPECT_ANY_THROW(Cache::deserializeDescription(Cache::serializeDescription(makeHint(1).nodes, {}) + "tail", nodes, children));
 }
 
+TEST(KeeperMetadataCacheHint, WrongListOfADirectoryIsNotTaken)
+{
+    /// The directory has `a` and `sub`, and `sub` has `b`. The number of the names is right each time.
+    auto make_hint = [](const Strings & names)
+    {
+        Hint hint;
+        hint.nodes = {
+            {PART, makeNode(20, "", 2)}, {PART + "/a", makeNode(20, "x")}, {PART + "/sub", makeNode(20, "", 1)}, {PART + "/sub/b", makeNode(20, "x")}};
+        hint.children = {{PART, names}};
+        return hint;
+    };
+    for (const auto & [names, is_right] : std::vector<std::pair<Strings, bool>>{
+             {{"a", "sub"}, true}, {{"a", "a"}, false}, {{"a", "sub/b"}, false}, {{"a", ""}, false}, {{"a"}, false}})
+    {
+        Cache cache;
+        enable(cache);
+        EXPECT_TRUE(install(cache, 20, make_hint(names)));
+        EXPECT_EQ(cache.getChildren(PART).has_value(), is_right);
+    }
+}
+
 #endif

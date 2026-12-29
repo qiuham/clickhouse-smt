@@ -15,6 +15,7 @@
 #include <IO/SharedThreadPools.h>
 #include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
+#include <Interpreters/Cluster.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/DDLGuard.h>
 #include <Interpreters/DatabaseCatalog.h>
@@ -694,6 +695,18 @@ BlockIO SharedDatabaseCatalog::createDatabase(const ASTCreateQuery & query, cons
     return finishQuery(committed->second, {committed->first}, context, flags);
 }
 
+/// Of the table that the view `view_uuid` refreshes, if both are SharedMergeTree.
+static ReplicaGroupSettings getGroupSettingsOfRefreshTarget(const UUID & view_uuid, const CatalogRecord & refresh_table)
+{
+    const auto snapshot = getPublishedSharedCatalogSnapshot();
+    const auto * view = snapshot->tryGet(view_uuid);
+    const auto * storage = view ? typeid_cast<const StorageMaterializedView *>(view->storage.get()) : nullptr;
+    if (!storage || !isSharedMergeTreeEngine(refresh_table.engine))
+        return {};
+    const auto * target = snapshot->tryGetTable(refresh_table.parent_uuid, storage->getTargetTableId().table_name);
+    return target && isSharedMergeTreeEngine(target->object->record.engine) ? target->object->record.group_settings : ReplicaGroupSettings{};
+}
+
 void SharedDatabaseCatalog::beginObject(
     const ContextPtr & context, const ASTPtr & create_query, TemporaryLockForUUIDDirectory && uuid_lock)
 {
@@ -730,6 +743,12 @@ void SharedDatabaseCatalog::beginObject(
     record.engine = getTableEngineName(create);
     record.create_query = getObjectDefinitionFromCreateQuery(create_query);
     record.create_time = static_cast<UInt64>(std::time(nullptr));
+    if (record.inner_role == CatalogInnerRole::RefreshTmp)
+    {
+        /// The refresh writes into it as into the target: the definition may be readonly, but not for the group of this server.
+        record.group_settings = getGroupSettingsOfRefreshTarget(*ddl->refreshed_view, record);
+        checkReplicaGroupSettingsOfRefreshedTable(record, context);
+    }
 
     auto reservation = std::make_shared<TemporaryLockForUUIDDirectory>(std::move(uuid_lock));
     auto intention = connection->store->beginObject(create.uuid, std::move(record), pending->database);

@@ -103,4 +103,31 @@ TEST(SharedMergeTreeViewApplied, PartitionThatIsGone)
     EXPECT_FALSE(Updater::isViewApplied(view.getStats(), applied, 21, {{"all", 21}}));   /// The listing is older than the change.
 }
 
+/// An empty patch partition was removed from Keeper, and the round ends before its original partition was read again: the patch must not leave the
+/// view, or the old parts of the original partition would lose their updates.
+TEST(SharedMergeTreeViewApplied, PatchPartitionThatIsGoneStaysUndecided)
+{
+    VirtualParts view;
+    view.applyListing({"all", PATCH}, /*round=*/ 1, /*view_zxid=*/ 10);
+    ASSERT_TRUE(view.apply("all", makePartition(1, 10)));
+    ASSERT_TRUE(view.apply(PATCH, makePartition(5, 10)));
+    const auto patch_state = view.get(PATCH);
+
+    for (UInt64 round = 2; round < 4; ++round)
+    {
+        EXPECT_EQ(view.applyListing({"all"}, round, 20), Strings{PATCH});
+        EXPECT_TRUE(view.get().incomplete.contains(PATCH));
+        EXPECT_TRUE(view.get(PATCH).has_value());
+        EXPECT_FALSE(view.isSame(PATCH, &*patch_state));   /// A plan that was made before is not switched.
+        EXPECT_FALSE(view.isSame(PATCH, nullptr));
+        view.markVerified("all", round);   /// Does not decide about the patch.
+        EXPECT_TRUE(view.get().incomplete.contains(PATCH));
+    }
+
+    ASSERT_TRUE(view.apply("all", makePartition(1, 20)));
+    view.removeConfirmedAbsent(PATCH);
+    EXPECT_TRUE(view.get().incomplete.empty());
+    EXPECT_TRUE(view.isSame(PATCH, nullptr));
+}
+
 #endif

@@ -268,7 +268,8 @@ void MergeTreeDataPartWriterCompact::write(const Block & block, const IColumnPer
     /// if it's unknown (in case of insert data or horizontal merge,
     /// but not in case of vertical merge)
     /// Unlike `Block::bytes`, getBlockSizeForGranularity includes the states of `AggregateFunction` columns, which can be big.
-    size_t block_bytes = getBlockSizeForGranularity(result_block);
+    /// It serializes these states, so it is not called if nothing needs the size.
+    size_t block_bytes = compute_granularity || settings.compact_parts_max_bytes_to_buffer ? getBlockSizeForGranularity(result_block) : 0;
     if (compute_granularity)
     {
         size_t index_granularity_for_block = computeIndexGranularity(result_block.rows(), block_bytes);

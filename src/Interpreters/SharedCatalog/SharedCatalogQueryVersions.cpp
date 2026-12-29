@@ -68,7 +68,8 @@ CatalogWaitTime getEarliest(const CatalogWaitTime & left, const CatalogWaitTime 
 /// Whether the same request can have another answer.
 bool isTemporaryError(Coordination::Error error)
 {
-    return Coordination::isHardwareError(error) && error != Coordination::Error::ZNOAUTH;
+    /// ZMARSHALLINGERROR: the request is too big, or the answer is not one to it.
+    return Coordination::isHardwareError(error) && error != Coordination::Error::ZNOAUTH && error != Coordination::Error::ZMARSHALLINGERROR;
 }
 
 /// Returns whether the node exists.

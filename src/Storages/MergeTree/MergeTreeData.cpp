@@ -8767,6 +8767,7 @@ Pipe MergeTreeData::alterPartition(
                 case PartitionCommand::DROP_PARTITION:
                 case PartitionCommand::DROP_DETACHED_PARTITION:
                 case PartitionCommand::FETCH_PARTITION:
+                case PartitionCommand::FORGET_PARTITION:
                 case PartitionCommand::REPLACE_PARTITION:
                     throw Exception(ErrorCodes::TABLE_IS_PERMANENTLY_READ_ONLY, "Table is in readonly mode");
                 default:

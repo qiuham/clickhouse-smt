@@ -8,9 +8,11 @@
 #include <base/types.h>
 
 #include <atomic>
+#include <chrono>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <vector>
 
 
@@ -56,6 +58,30 @@ bool brokenPartsWithinThresholds(
     size_t isolated_count, UInt64 isolated_bytes, bool isolated_has_unknown_bytes,
     const std::vector<std::optional<UInt64>> & candidate_bytes, UInt64 max_parts, UInt64 max_bytes);
 
+/// When the suspected parts whose check was not decided are checked again: a check reads the whole part from the object storage. By the instance
+/// of the part: another part with the same name does not wait. Not thread-safe. Exposed for the gtest.
+class PostponedPartChecks
+{
+public:
+    using Clock = std::chrono::steady_clock;
+
+    bool isPostponed(const String & part_name, int64_t record_czxid, Clock::time_point now) const;
+    /// For `min_ms` the first time, then each time twice as long, up to `max_ms`.
+    void postpone(const String & part_name, int64_t record_czxid, UInt64 min_ms, UInt64 max_ms, Clock::time_point now);
+    void forget(const String & part_name, int64_t record_czxid);
+    /// Removes what is not among the suspects. Not before its time: the failed loads are forgotten with a session and found again by the next one.
+    void removeOver(const std::map<String, LoadFailure> & suspects, Clock::time_point now);
+    size_t size() const { return checks.size(); }
+
+private:
+    struct Check
+    {
+        UInt64 backoff_ms = 0;
+        Clock::time_point next_attempt;
+    };
+    std::map<std::pair<String, int64_t>, Check> checks;
+};
+
 /** The part check thread of SharedMergeTree (design phase 2 block 4): looks at the suspected parts of this replica (a load that failed,
   * or a read, merge or CHECK TABLE that failed on a loaded part), re-reads their shared objects with every content cache disabled and
   * detaches a part only after a full read proves its bytes differ from the recorded checksums.
@@ -92,10 +118,11 @@ private:
     /// All the suspected parts of this replica: the failed loads and the loaded parts.
     std::map<String, LoadFailure> getSuspects() const;
     /// The part is not suspected any more, as this record instance.
-    void forgetSuspect(const String & part_name, int64_t record_czxid) const;
+    void forgetSuspect(const String & part_name, int64_t record_czxid);
     void forgetSuspectedLoadedPart(const String & part_name, int64_t record_czxid) const;
-    /// The check of a loaded part said nothing: it is repeated later and later.
-    void postponeSuspect(const String & part_name, int64_t record_czxid) const;
+    /// The check of the part said nothing: it is repeated later and later.
+    void postponeSuspect(const String & part_name, int64_t record_czxid);
+    bool isPostponed(const String & part_name, int64_t record_czxid) const;
 
     StorageSharedMergeTree & storage;
     const String log_name;
@@ -107,6 +134,9 @@ private:
     /// Apart from the load failures of the updater, which are dropped as soon as no plan wants to load the part.
     mutable std::mutex suspected_loaded_parts_mutex;
     mutable std::map<String, LoadFailure> suspected_loaded_parts TSA_GUARDED_BY(suspected_loaded_parts_mutex);
+    /// Of all the suspects, the failed loads too.
+    mutable std::mutex postponed_checks_mutex;
+    PostponedPartChecks postponed_checks TSA_GUARDED_BY(postponed_checks_mutex);
 };
 
 }

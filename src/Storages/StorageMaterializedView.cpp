@@ -740,8 +740,8 @@ StorageMaterializedView::prepareRefresh(bool append, ContextMutablePtr refresh_c
         auto new_table_name = ".tmp" + generateInnerTableName(getStorageID());
 
 #if CLICKHOUSE_CLOUD
-        /// The new table has the settings of the definition. The ones of the replica groups are taken from the target at the moment when it is
-        /// replaced (makeCatalogRefreshExchangeTargets), so nothing else would say that the target is readonly for the group of this server.
+        /// The new table has the definition of the target and its settings of the replica groups (SharedDatabaseCatalog::beginObject; they are taken
+        /// again when it replaces the target). So if the target is readonly for the group of this server, the refresh could not write.
         if (const auto target = DatabaseCatalog::instance().tryGetTable(inner_table_id, refresh_context))
         {
             const auto group_settings = target->getLocalGroupSettings();

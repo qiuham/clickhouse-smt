@@ -979,7 +979,7 @@ namespace
 {
 /// Whether an inline `disk(...)` definition written as `SETTINGS disk = disk(...)` names a remote (object-storage) backend.
 /// It only reads the `type` argument (and, for `object_storage`, `object_storage_type`; for `cache`/`encrypted`, the wrapped
-/// disk), so it does not create or register a disk. [Inferred] The official helper was stripped together with
+/// disk), so it does not create or register a disk. [inferred] The official helper was stripped together with
 /// `convertTableEngineForCloud`; the type sets mirror the registered disk types (RegisterDiskObjectStorage.cpp, DiskLocal.cpp)
 /// and object storage types (ObjectStorageFactory.cpp). A type it does not know is refused: guessing "local" would silently
 /// turn an explicit remote-disk table into Shared and drop its disk, guessing "remote" would keep a local engine in Cloud.
@@ -1597,7 +1597,7 @@ InterpreterCreateQuery::TableProperties InterpreterCreateQuery::getTableProperti
     /// `getTablePropertiesAndNormalizeCreateQuery` runs once per query, and the `properties` it returns are reused by
     /// `doCreateTable` / `doCreateOrReplaceTable`, so a CLONE AS / RESTORE-built CREATE or a replace query is not rewritten
     /// again. A replayed definition (ATTACH, SECONDARY_CREATE, ...) and a temporary table keep their stored engine.
-    /// [Inferred] Only user DDLs are rewritten (`cloud_mode_engine`: "rewrite DDLs"): an internal query (a system log table,
+    /// [inferred] Only user DDLs are rewritten (`cloud_mode_engine`: "rewrite DDLs"): an internal query (a system log table,
     /// SystemLog::prepareTable) and a table of the `system` database keep their engine.
     if (mode == LoadingStrictnessLevel::CREATE && !create.attach && !create.isTemporary() && !internal
         && getContext()->resolveDatabase(create.getDatabase()) != DatabaseCatalog::SYSTEM_DATABASE

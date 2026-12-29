@@ -149,4 +149,44 @@ TEST(SharedMergeTreeBrokenParts, LostConfirmWindowIsShort)
     EXPECT_EQ(600ULL, LOST_CONFIRM_WINDOW_SECONDS);
 }
 
+TEST(SharedMergeTreeBrokenParts, PostponedChecks)
+{
+    using Clock = PostponedPartChecks::Clock;
+    using std::chrono::milliseconds;
+    const auto start = Clock::now();
+    PostponedPartChecks checks;
+    EXPECT_FALSE(checks.isPostponed("all_0_0_0", 10, start));
+
+    checks.postpone("all_0_0_0", 10, /*min_ms=*/ 100, /*max_ms=*/ 300, start);
+    EXPECT_TRUE(checks.isPostponed("all_0_0_0", 10, start + milliseconds(99)));
+    EXPECT_FALSE(checks.isPostponed("all_0_0_0", 10, start + milliseconds(100)));
+    /// Another instance of the part, and another part.
+    EXPECT_FALSE(checks.isPostponed("all_0_0_0", 11, start));
+    EXPECT_FALSE(checks.isPostponed("all_1_1_0", 10, start));
+
+    checks.postpone("all_0_0_0", 10, 100, 300, start);
+    EXPECT_TRUE(checks.isPostponed("all_0_0_0", 10, start + milliseconds(199)));
+    EXPECT_FALSE(checks.isPostponed("all_0_0_0", 10, start + milliseconds(200)));
+    checks.postpone("all_0_0_0", 10, 100, 300, start);
+    EXPECT_TRUE(checks.isPostponed("all_0_0_0", 10, start + milliseconds(299)));
+    EXPECT_FALSE(checks.isPostponed("all_0_0_0", 10, start + milliseconds(300)));
+
+    /// The failures were cleared with the session, and the next one finds them again: the delay stays.
+    checks.removeOver({}, start + milliseconds(299));
+    EXPECT_EQ(checks.size(), 1u);
+    LoadFailure failure;
+    failure.record_czxid = 10;
+    checks.removeOver({{"all_0_0_0", failure}}, start + milliseconds(300));
+    EXPECT_EQ(checks.size(), 1u);
+    failure.record_czxid = 11;
+    checks.removeOver({{"all_0_0_0", failure}}, start + milliseconds(300));
+    EXPECT_EQ(checks.size(), 0u);
+
+    checks.postpone("all_0_0_0", 10, 100, 300, start);
+    checks.forget("all_0_0_0", 11);
+    EXPECT_TRUE(checks.isPostponed("all_0_0_0", 10, start));
+    checks.forget("all_0_0_0", 10);
+    EXPECT_FALSE(checks.isPostponed("all_0_0_0", 10, start));
+}
+
 #endif

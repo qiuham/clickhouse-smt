@@ -49,6 +49,10 @@ bool alignCatalogTable(
 std::optional<CatalogRecord> alterReplicaGroupSettings(
     const CatalogRecord & record, const String & group, const ASTAlterQuery & alter, const ContextPtr & context);
 
+/// The table that a refresh has made gets the settings of the replica groups from the table it replaces, but its definition may be older than they
+/// are. Throws ABORTED if a group could not work with both: another attempt of the refresh takes the new definition.
+void checkReplicaGroupSettingsOfRefreshedTable(const CatalogRecord & record, const ContextPtr & context);
+
 /// The comment in the definition of a table or a database.
 String getCatalogComment(const CatalogRecord & record);
 

@@ -43,6 +43,7 @@ namespace Setting
 
 namespace ErrorCodes
 {
+    extern const int ABORTED;
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
     extern const int QUERY_IS_PROHIBITED;
@@ -277,6 +278,22 @@ std::optional<CatalogRecord> alterReplicaGroupSettings(
     else
         result.group_settings[group] = new_settings;
     return result;
+}
+
+void checkReplicaGroupSettingsOfRefreshedTable(const CatalogRecord & record, const ContextPtr & context)
+{
+    if (!isSharedMergeTreeEngine(record.engine) || record.group_settings.empty())
+        return;
+    try
+    {
+        const auto definition = parseDefinition(record, record.create_query);
+        StorageSharedMergeTree::checkCatalogTableSettings(getSettings(definition->as<const ASTCreateQuery &>()), record.group_settings, context);
+    }
+    catch (const Exception & e)
+    {
+        throw Exception(ErrorCodes::ABORTED,
+            "The settings of the target table `{}` were changed during the refresh, the new table cannot replace it: {}", record.name, e.message());
+    }
 }
 
 String getCatalogComment(const CatalogRecord & record)

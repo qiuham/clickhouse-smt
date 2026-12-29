@@ -330,7 +330,7 @@ private:
     /// stages, bounded per part and in total by merge_max_bytes_to_prewarm_cache /
     /// merge_total_max_bytes_to_prewarm_cache, in cooperative time slices. Best-effort for IO errors; only
     /// task cancellation aborts the merge. The stage is left out if there is nothing to prewarm (hasPartsToPrewarm).
-    /// [Inferred] The Cloud implementation is not public; the stage follows the setting descriptions and the
+    /// [inferred] The Cloud implementation is not public; the stage follows the setting descriptions and the
     /// MergePrewarmStage* events.
     struct PrewarmStage : public IStage
     {

@@ -70,12 +70,15 @@ namespace DB
 namespace FailPoints
 {
     extern const char smt_snapshot_mount_pause_part_load[];
+    extern const char smt_virtual_parts_update_pause_after_absent_check[];
+    extern const char smt_virtual_parts_update_fail_after_absent_check[];
 }
 
 namespace ErrorCodes
 {
     extern const int UNFINISHED;
     extern const int ABORTED;
+    extern const int FAULT_INJECTED;
     extern const int DIRECTORY_DOESNT_EXIST;
     extern const int FILE_DOESNT_EXIST;
     extern const int NO_FILE_IN_DATA_PART;
@@ -783,6 +786,9 @@ bool SharedMergeTreePartsUpdater::updateVirtualParts(bool force_direct, zkutil::
     Strings absent = virtual_parts.applyListing(partitions, round, notification_stat.mzxid);
 
     bool complete = true;
+    /// The patch partitions that are gone. They stay incomplete (applyListing), so nothing of their groups is switched, until their
+    /// original partitions are confirmed below; also over the rounds, if this one ends with an exception.
+    Strings absent_patch_partitions;
     /// Known partitions not in the listing: forgotten only if their node is not there now (a removal does not change the
     /// pzxid of `parts` in Keeper, so the listing alone cannot be ordered against a newer instance of the partition).
     {
@@ -794,6 +800,11 @@ bool SharedMergeTreePartsUpdater::updateVirtualParts(bool force_direct, zkutil::
         {
             if (stats[i].error == Coordination::Error::ZNONODE)
             {
+                if (isPatchPartitionId(absent[i]))
+                {
+                    absent_patch_partitions.push_back(absent[i]);
+                    continue;
+                }
                 /// Its drop ranges go with it: the patches they covered are not known to be gone until their partitions are looked at.
                 for (const auto & partition_id : partitions)
                     if (isPatchPartitionId(partition_id) && getOriginalPartitionIdOfPatch(partition_id) == absent[i])
@@ -805,6 +816,14 @@ bool SharedMergeTreePartsUpdater::updateVirtualParts(bool force_direct, zkutil::
             else
                 throw zkutil::KeeperException::fromPath(stats[i].error, paths[i]);
         }
+    }
+    if (!absent_patch_partitions.empty())
+    {
+        FailPointInjection::pauseFailPoint(FailPoints::smt_virtual_parts_update_pause_after_absent_check);
+        fiu_do_on(FailPoints::smt_virtual_parts_update_fail_after_absent_check,
+        {
+            throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure after the absent partitions were checked");
+        });
     }
 
     Strings changed;
@@ -1012,6 +1031,23 @@ bool SharedMergeTreePartsUpdater::updateVirtualParts(bool force_direct, zkutil::
             apply_partition(changed[i], std::move(*partition));
         }
         begin = end;
+    }
+
+    /// The same invariant for a patch partition that is gone as a whole (ReduceBlockingPartsTask removes the empty ones): it leaves the
+    /// view only when its original partition is known not older than the check that did not find it.
+    if (!absent_patch_partitions.empty())
+    {
+        std::set<String> original_ids;
+        for (const auto & partition_id : absent_patch_partitions)
+            original_ids.insert(getOriginalPartitionIdOfPatch(partition_id));
+        const auto unconfirmed = confirm_original_partitions(original_ids);
+        for (const auto & partition_id : absent_patch_partitions)
+        {
+            if (unconfirmed.contains(getOriginalPartitionIdOfPatch(partition_id)))
+                complete = false;   /// Still incomplete, the next round decides.
+            else
+                virtual_parts.removeConfirmedAbsent(partition_id);
+        }
     }
 
     if (complete)

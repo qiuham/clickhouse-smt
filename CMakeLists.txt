@@ -37,6 +37,12 @@ else()
     set(RECONFIGURE_MESSAGE_LEVEL WARNING)
 endif()
 
+# Its logs are under CLICKHOUSE_CLOUD, and their users only under ENABLE_DISTRIBUTED_CACHE.
+if (ENABLE_CLICKHOUSE_DISTRIBUTED_CACHE AND NOT CLICKHOUSE_CLOUD)
+    message (${RECONFIGURE_MESSAGE_LEVEL} "ENABLE_CLICKHOUSE_DISTRIBUTED_CACHE needs CLICKHOUSE_CLOUD")
+    set (ENABLE_CLICKHOUSE_DISTRIBUTED_CACHE OFF)
+endif()
+
 include (cmake/arch.cmake)
 include (cmake/target.cmake)
 include (cmake/tools.cmake)

@@ -196,10 +196,10 @@ std::optional<Int64> readObjectStorageClock(const Poco::URI & uri)
 
 using DirectoryInstance = KeeperBlobReferenceWalker::DirectoryInstance;
 
-/// The disk must be as it was walked: any difference means that some server still works with it. `own_batches`: batches were added to the
-/// dead queue by this program, so its children differ.
+/// The disk must be as it was walked: any difference means that some server still works with it. `own_batches`: the number of batches that this
+/// program has added to the dead queue. In Keeper `cversion` grows by one with every child that is created or removed.
 void checkDirectoriesUnchanged(
-    zkutil::ZooKeeper & zookeeper, const std::map<String, DirectoryInstance> & directories, const String & dead_path, bool own_batches)
+    zkutil::ZooKeeper & zookeeper, const std::map<String, DirectoryInstance> & directories, const String & dead_path, size_t own_batches)
 {
     /// A follower can be behind.
     zookeeper.sync(dead_path);
@@ -220,8 +220,12 @@ void checkDirectoriesUnchanged(
             const auto & expected = directories.at(batch[i]);
             const auto & stat = responses[i].stat;
             bool same = responses[i].error == Coordination::Error::ZOK && stat.czxid == expected.czxid && stat.version == expected.version;
-            if (same && !(own_batches && batch[i] == dead_path))
-                same = stat.cversion == expected.cversion && stat.pzxid == expected.pzxid && stat.numChildren == expected.numChildren;
+            if (same)
+            {
+                const auto added = static_cast<Int32>(batch[i] == dead_path ? own_batches : 0);
+                same = stat.cversion == expected.cversion + added && stat.numChildren == expected.numChildren + added
+                    && (added || stat.pzxid == expected.pzxid);
+            }
             if (!same)
                 throw Exception(ErrorCodes::ABORTED,
                     "Keeper node '{}' changed since it was walked: a server still uses the disk. Stop all of them and run the inventory again", batch[i]);
@@ -232,7 +236,7 @@ void checkDirectoriesUnchanged(
 /// The same check in the multi that adds a batch, for the directories every publish goes through: the service ones and those near the
 /// root (the tables, whose children are the parts). As many as fit into `max_bytes`; the others are checked before and after.
 Coordination::Requests makeDirectoryChecks(
-    const std::map<String, DirectoryInstance> & directories, const String & root, const String & dead_path, bool own_batches, size_t max_bytes)
+    const std::map<String, DirectoryInstance> & directories, const String & root, const String & dead_path, size_t own_batches, size_t max_bytes)
 {
     static constexpr size_t MAX_CHECKS = 1000;
     static constexpr size_t CHECK_OVERHEAD = 128;
@@ -252,9 +256,9 @@ Coordination::Requests makeDirectoryChecks(
         if (checks.size() >= MAX_CHECKS || (max_bytes && bytes > max_bytes))
             break;
         const auto & instance = directories.at(path);
-        const bool check_children = !(own_batches && path == dead_path);
+        const auto added = static_cast<Int32>(path == dead_path ? own_batches : 0);
         checks.push_back(KeeperBlobManager::makeCheckStat(
-            path, instance.version, instance.czxid, /*ephemeral_owner=*/ -1, check_children ? instance.cversion : -1));
+            path, instance.version, instance.czxid, /*ephemeral_owner=*/ -1, instance.cversion + added));
     }
     return checks;
 }
@@ -307,7 +311,7 @@ size_t enqueueOrphans(
     const UInt64 byte_budget = max_request_size ? std::max<UInt64>(1, max_request_size / 2) : 0;
     const UInt64 overhead = dead_path.size() + 128;
 
-    checkDirectoriesUnchanged(zookeeper, walk.directories, dead_path, /*own_batches=*/ false);
+    checkDirectoriesUnchanged(zookeeper, walk.directories, dead_path, /*own_batches=*/ 0);
 
     Strings created;
     try
@@ -339,7 +343,7 @@ size_t enqueueOrphans(
             }
 
             Coordination::Requests requests = makeDirectoryChecks(
-                walk.directories, keeper_path, dead_path, /*own_batches=*/ !created.empty(), /*max_bytes=*/ max_request_size / 4);
+                walk.directories, keeper_path, dead_path, /*own_batches=*/ created.size(), /*max_bytes=*/ max_request_size / 4);
             const size_t first_enqueue = requests.size();
             blob_manager.addEnqueueRequests(chunk, requests);
             const auto responses = zookeeper.multi(requests);
@@ -347,7 +351,7 @@ size_t enqueueOrphans(
                 created.push_back(dynamic_cast<const Coordination::CreateResponse &>(*responses[i]).path_created);
             position += chunk.size();
         }
-        checkDirectoriesUnchanged(zookeeper, walk.directories, dead_path, /*own_batches=*/ !created.empty());
+        checkDirectoriesUnchanged(zookeeper, walk.directories, dead_path, /*own_batches=*/ created.size());
     }
     catch (...)
     {

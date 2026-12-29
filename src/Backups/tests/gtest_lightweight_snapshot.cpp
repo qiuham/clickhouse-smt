@@ -14,6 +14,7 @@
 #include <Backups/BackupSettings.h>
 #include <Backups/DDLAdjustingForBackupVisitor.h>
 #include <Backups/SnapshotCommon.h>
+#include <Backups/SnapshotCreationGuard.h>
 #include <Backups/SnapshotMountCleanup.h>
 #include <Common/CurrentMetrics.h>
 #include <Common/Scheduler/MemoryReservation.h>
@@ -1423,6 +1424,25 @@ TEST(LightweightSnapshot, ResumableOwnerLosesSession)
     EXPECT_FALSE(owner.isLocallyOwned());
     EXPECT_EQ(getErrorCode([&] { owner.checkLocallyOwned(); }), ErrorCodes::ABORTED);
     EXPECT_NE(getErrorCode([&] { owner.checkOwner(); }), 0);
+}
+
+TEST(LightweightSnapshot, CommitProof)
+{
+    using Proof = SnapshotCommitProof;
+    auto get = [](bool is_new_session, bool is_marker_ours, bool is_commit_point_ours)
+    {
+        return getSnapshotCommitProof(is_new_session, is_marker_ours, is_commit_point_ours);
+    };
+    for (bool is_new_session : {false, true})
+    {
+        EXPECT_EQ(get(is_new_session, false, true), Proof::Committed);
+        /// Unlocked since then, or the session is over; the marker and the commit point can be of another creation with the same id.
+        EXPECT_EQ(get(is_new_session, false, false), Proof::Unknown);
+    }
+    /// The session that sent the multi reads after it.
+    EXPECT_EQ(get(false, true, false), Proof::NotApplied);
+    /// Another session: the multi can be applied after this read.
+    EXPECT_EQ(get(true, true, false), Proof::OldSessionIsAlive);
 }
 
 #endif
