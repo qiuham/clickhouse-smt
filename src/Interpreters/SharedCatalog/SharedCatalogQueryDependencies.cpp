@@ -242,10 +242,16 @@ private:
         if (const auto * constant = argument->as<ConstantNode>())
         {
             if (const auto value = constant->getValue(); value.getType() == Field::Types::String)
-                addName(value.safeGet<String>(), context->getCurrentDatabase());
+            {
+                if (!addName(value.safeGet<String>(), context->getCurrentDatabase()))
+                    addUnknownName();
+            }
         }
         else if (const auto * identifier = argument->as<IdentifierNode>())
-            addName(identifier->getIdentifier().getFullName(), context->getCurrentDatabase());
+        {
+            if (!addName(identifier->getIdentifier().getFullName(), context->getCurrentDatabase()))
+                addUnknownName();
+        }
         else
             addUnknownName();
     }
