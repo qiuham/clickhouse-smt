@@ -232,7 +232,11 @@ SnapshotCommitOutcome SnapshotCreationGuard::proveCommitOutcome(const String & c
             auto nodes = session->tryGet(paths);
             for (size_t i = 0; i < paths.size(); ++i)
                 if (nodes[i].error != Coordination::Error::ZOK && nodes[i].error != Coordination::Error::ZNONODE)
+                {
+                    if (!zookeeper->expired())
+                        rollback_forbidden.store(true, std::memory_order_release);
                     return SnapshotCommitOutcome::Unknown;
+                }
             if (session->expired())
                 return SnapshotCommitOutcome::Unknown;
 
