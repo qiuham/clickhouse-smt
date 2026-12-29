@@ -422,11 +422,11 @@ TEST(BackupImplResume, OpenDestination)
         auto writer = std::make_shared<FaultyBackupWriter>();
         EXPECT_EQ(ResumableAttempt{}.open(writer, uuid), 0);
         EXPECT_TRUE(writer->fileExists(".lock"));
-        ResumableAttempt next{.continuing = true, .files_done = 5};
+        ResumableAttempt next{.continuing = true, .files_done = 5, .lock_left = std::nullopt};
         EXPECT_EQ(next.open(writer, uuid), 0);
         EXPECT_FALSE(next.published);
 
-        ResumableAttempt foreign{.continuing = true, .files_done = 5};
+        ResumableAttempt foreign{.continuing = true, .files_done = 5, .lock_left = std::nullopt};
         EXPECT_EQ(foreign.open(writer, other_uuid), ErrorCodes::BACKUP_ALREADY_EXISTS);
         EXPECT_EQ(foreign.lock_left, true);
         EXPECT_TRUE(writer->fileExists(".lock"));
@@ -434,7 +434,7 @@ TEST(BackupImplResume, OpenDestination)
     {
         /// The lock file has disappeared after some files were done.
         auto writer = std::make_shared<FaultyBackupWriter>();
-        ResumableAttempt attempt{.continuing = true, .files_done = 5};
+        ResumableAttempt attempt{.continuing = true, .files_done = 5, .lock_left = std::nullopt};
         EXPECT_EQ(attempt.open(writer, uuid), ErrorCodes::FAILED_TO_SYNC_BACKUP_OR_RESTORE);
         EXPECT_EQ(attempt.lock_left, true);
     }
@@ -442,7 +442,7 @@ TEST(BackupImplResume, OpenDestination)
         /// The metadata is published. The lock file isn't needed.
         auto writer = std::make_shared<FaultyBackupWriter>();
         writeFileWithContents(*writer, ".backup", makeMetadata(uuid));
-        ResumableAttempt attempt{.continuing = true, .files_done = 5};
+        ResumableAttempt attempt{.continuing = true, .files_done = 5, .lock_left = std::nullopt};
         EXPECT_EQ(attempt.open(writer, uuid), 0);
         EXPECT_TRUE(attempt.published);
         EXPECT_FALSE(writer->fileExists(".lock"));
@@ -487,7 +487,7 @@ TEST(BackupImplResume, OpenDestination)
         for (const auto & metadata : bad_metadata)
         {
             writeFileWithContents(*writer, ".backup", metadata);
-            ResumableAttempt bad{.continuing = true, .files_done = 5};
+            ResumableAttempt bad{.continuing = true, .files_done = 5, .lock_left = std::nullopt};
             EXPECT_EQ(bad.open(writer, uuid), ErrorCodes::BACKUP_ALREADY_EXISTS) << metadata;
             EXPECT_FALSE(bad.published);
         }
@@ -499,7 +499,7 @@ TEST(BackupImplResume, OpenDestination)
         String large = full;
         large.insert(large.find("</contents>"), files);
         writeFileWithContents(*writer, ".backup", large);
-        ResumableAttempt with_large_metadata{.continuing = true, .files_done = 5};
+        ResumableAttempt with_large_metadata{.continuing = true, .files_done = 5, .lock_left = std::nullopt};
         EXPECT_EQ(with_large_metadata.open(writer, uuid), 0);
         EXPECT_TRUE(with_large_metadata.published);
     }
@@ -562,7 +562,7 @@ TEST(BackupImplResume, LockFileIsNotCreated)
     {
         /// The ownership is lost before the destination is changed.
         auto writer = std::make_shared<FaultyBackupWriter>();
-        ResumableAttempt attempt{.successful_owner_checks = 0};
+        ResumableAttempt attempt{.successful_owner_checks = 0, .lock_left = std::nullopt};
         EXPECT_EQ(attempt.open(writer, uuid), ErrorCodes::ABORTED);
         EXPECT_FALSE(writer->fileExists(".lock"));
         EXPECT_EQ(attempt.lock_left, true);
@@ -582,7 +582,7 @@ TEST(BackupImplResume, LockFileIsNotCreated)
         /// No right to write, or so it says: the error may come from a check made after the write. So the progress stays.
         auto writer = std::make_shared<FaultyBackupWriter>();
         writer->on_write_file_if_not_exists = [] { throw S3Exception("Access Denied", Aws::S3::S3Errors::ACCESS_DENIED); };
-        ResumableAttempt attempt{.continuing = continuing};
+        ResumableAttempt attempt{.continuing = continuing, .lock_left = std::nullopt};
         EXPECT_EQ(attempt.open(writer, uuid), ErrorCodes::S3_ERROR);
         EXPECT_FALSE(writer->fileExists(".lock"));
         EXPECT_EQ(attempt.lock_left, true);
@@ -646,7 +646,7 @@ TEST(BackupImplResume, AnswerToLockFileIsLost)
     writer->num_stale_file_exists = 0;
     writer->on_write_file_if_not_exists = nullptr;
     EXPECT_TRUE(writer->fileExists(".lock"));
-    ResumableAttempt next{.continuing = true};
+    ResumableAttempt next{.continuing = true, .lock_left = std::nullopt};
     EXPECT_EQ(next.open(writer, uuid), 0);
 }
 
@@ -707,7 +707,7 @@ TEST(BackupImplResume, MetadataAppearsWhileLockFileIsCreated)
             auto writer = std::make_shared<FaultyBackupWriter>();
             writer->on_write_file_if_not_exists = [&] { writeFileWithContents(*writer, ".backup", makeMetadata(uuid)); };
             /// The first check is before the lock file is created.
-            ResumableAttempt attempt{.successful_owner_checks = owned ? 2u : 1u, .continuing = continuing};
+            ResumableAttempt attempt{.successful_owner_checks = owned ? 2u : 1u, .continuing = continuing, .lock_left = std::nullopt};
             EXPECT_EQ(attempt.open(writer, uuid), ErrorCodes::BACKUP_ALREADY_EXISTS);
             const bool must_be_removed = owned && !continuing;
             EXPECT_EQ(writer->fileExists(".lock"), !must_be_removed);
@@ -725,7 +725,7 @@ TEST(BackupImplResume, CleanupAfterFailedOpen)
         {
             auto writer = std::make_shared<FaultyBackupWriter>();
             /// The ownership is lost after the lock file is created: the first check is before that.
-            ResumableAttempt attempt{.successful_owner_checks = owned ? 2u : 1u, .continuing = continuing};
+            ResumableAttempt attempt{.successful_owner_checks = owned ? 2u : 1u, .continuing = continuing, .lock_left = std::nullopt};
             FailPointInjection::enableFailPoint("backup_from_snapshot_fail_after_lock_file_creation");
             EXPECT_EQ(attempt.open(writer, UUIDHelpers::generateV4()), ErrorCodes::FAULT_INJECTED);
 
