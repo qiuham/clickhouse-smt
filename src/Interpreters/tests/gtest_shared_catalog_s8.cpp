@@ -1,11 +1,15 @@
+#include "config.h"
+
+#if CLICKHOUSE_CLOUD
+
 #include <gtest/gtest.h>
 
 #include <Interpreters/Context.h>
 #include <Interpreters/DatabaseCatalog.h>
-#include <Interpreters/SharedCatalogAlter.h>
-#include <Interpreters/SharedCatalogDDL.h>
-#include <Interpreters/SharedCatalogLocalSlots.h>
-#include <Interpreters/SharedCatalogReplicaGroupSettings.h>
+#include <Interpreters/SharedCatalog/SharedCatalogAlter.h>
+#include <Interpreters/SharedCatalog/SharedCatalogDDL.h>
+#include <Interpreters/SharedCatalog/SharedCatalogLocalSlots.h>
+#include <Interpreters/SharedCatalog/SharedCatalogReplicaGroupSettings.h>
 #include <IO/WriteHelpers.h>
 #include <Parsers/ASTAlterQuery.h>
 #include <Parsers/ASTToJSON.h>
@@ -313,6 +317,18 @@ TEST(SharedCatalogS8, RefreshableMaterializedViewGroupSettings)
     EXPECT_TRUE(plain_mv.findProblem());
 }
 
+/// What an ALTER of the view checks: by the settings of a refresh, not by the ones of a table.
+TEST(SharedCatalogS8, RefreshSettingsWithTheDefinition)
+{
+    ReplicaGroupSettings groups;
+    groups["g1"].emplace_back("allow_refresh", Field(false));
+    SettingsChanges definition;
+    definition.emplace_back("refresh_retries", Field(Int64(5)));
+    EXPECT_NO_THROW(checkRefreshSettingsInReplicaGroups(definition, groups));
+    groups["g2"].emplace_back("max_parts_in_total", Field(UInt64(5)));
+    EXPECT_ANY_THROW(checkRefreshSettingsInReplicaGroups(definition, groups));
+}
+
 TEST(SharedCatalogS8, AlterThatChangesNothing)
 {
     tryRegisterFunctions();
@@ -425,3 +441,5 @@ TEST(SharedCatalogS8, SlotOfABrokenAndOfANewTable)
     slots.setAligned(table_uuid);
     EXPECT_TRUE(slots.tryGet(table_uuid)->isAligned());
 }
+
+#endif

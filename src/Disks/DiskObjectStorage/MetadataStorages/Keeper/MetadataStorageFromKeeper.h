@@ -84,7 +84,7 @@ public:
     bool supportsEmptyFilesWithoutBlobs() const override { return true; }
     bool supportsInlineData() const override { return true; }
     /// `shared_merge_tree_blobs_list_inline_file_max_bytes` of the registered table the path is in, if the table writes
-    /// `blobs.list` parts; 0 otherwise. [推断] The official way to pass the table's threshold to the writer is not public.
+    /// `blobs.list` parts; 0 otherwise. [Inferred] The official way to pass the table's threshold to the writer is not public.
     size_t getInlineFileMaxBytes(const std::string & path) const override;
 
     /// What a SharedMergeTree table asks for its new parts (read when a part directory is created, so a changed setting
@@ -167,8 +167,9 @@ public:
     void updateCache(const std::vector<std::string> & paths, bool recursive, bool enforce_fresh,
         std::string * serialized_cache_update_description) override;
     void updateCacheFromSerializedDescription(const std::string & serialized_cache_update_description) override;
-    /// Applies a serialized metadata hint with the monotonic guards of the cache; returns whether the root node is now cached.
-    bool applyCacheHintAndCheck(const std::string & serialized_cache_update_description, const std::string & path);
+    /// Installs a serialized metadata hint of the directory `path`, if it is the instance `directory_czxid` and nothing here speaks
+    /// against it (MetadataStorageFromKeeperCache::installSubtreeFromHint). Returns whether this very hint was installed.
+    bool applyCacheHint(const std::string & serialized_cache_update_description, const std::string & path, int64_t directory_czxid);
     /// Pure in-memory check of a cached file's size from its real DiskObjectStorageMetadata record (no Keeper read; a
     /// hardlink whose link record is not cached returns false). Used by the peer fetch endpoint before reading any content.
     bool getCachedFileSize(const std::string & path, size_t & size) const;
@@ -188,9 +189,8 @@ public:
     };
     /// The transient content of a file received from a peer on this thread, if any (G13 Packed read path).
     const String * getScopedFileContentOverride(const String & path) const { return findFileOverride(path); }
-    /// Exports the cached subtree of `path` without going to Keeper (a metadata hint or a peer fetch of a part).
-    bool exportCacheSubtree(const std::string & path, std::string & serialized_cache_update_description) const;
-    bool hasCachedNode(const std::string & path) const;
+    /// Exports the cached subtree of the directory `path` without going to Keeper (a metadata hint), if it is the instance `directory_czxid`.
+    bool exportCacheSubtree(const std::string & path, int64_t directory_czxid, std::string & serialized_cache_update_description) const;
     void invalidateCache(const std::string & path) override;
     void invalidateCacheSubtree(const std::string & path);
     void blockCacheHints();
@@ -200,6 +200,10 @@ public:
 
 private:
     friend class MetadataStorageFromKeeperTransaction;
+
+    /// If the cache refuses all hints: finds out from which zxid on they can be accepted again. Never throws: without it they are only
+    /// refused for longer.
+    void tryUnblockCacheHints(const zkutil::ZooKeeperPtr & zookeeper);
 
     /// The main session of the server (Context::getZooKeeper() or the auxiliary one): it is re-initialized with initSession()
     /// on every new session, which is what `check_session_valid` of the commit multi relies on.

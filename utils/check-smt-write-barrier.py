@@ -64,6 +64,7 @@ ALLOWED = {
     ("SharedMergeTree/SharedMergeTreeTableRemoval.cpp", "removeLeftoversOfDroppedTable", "EphemeralNodeGuard::tryCreateNode"): (1, DROP),
     ("StorageSharedMergeTree.cpp", "establishSnapshotPartLock", "tryMulti"): (2, NOT_UNDER_TABLE + ": the snapshot locks"),
     ("StorageSharedMergeTree.cpp", "establishSnapshotPartLock", "tryCreate"): (1, NOT_UNDER_TABLE + ": the snapshot locks"),
+    ("StorageSharedMergeTree.cpp", "StorageSharedMergeTree::backupData", "tryCreate"): (1, NOT_UNDER_TABLE + ": the snapshot table root"),
     ("StorageSharedMergeTree.cpp", "StorageSharedMergeTree::clearReplicaFlagsAdvertisement", "multi"): (1, REMOVES_ONLY),
     ("StorageSharedMergeTree.cpp", "StorageSharedMergeTree::createTableAndReplicaIfNotExist", "createAncestors"):
         (1, NOT_UNDER_TABLE + ": the parents of the root"),

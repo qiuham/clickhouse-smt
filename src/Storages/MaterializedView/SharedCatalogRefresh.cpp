@@ -1,3 +1,7 @@
+#include "config.h"
+
+#if CLICKHOUSE_CLOUD
+
 #include <Storages/MaterializedView/SharedCatalogRefresh.h>
 
 #include <Common/Exception.h>
@@ -136,3 +140,5 @@ bool removeRefreshCoordination(const RefreshCoordinationRemoval & removal)
 }
 
 }
+
+#endif

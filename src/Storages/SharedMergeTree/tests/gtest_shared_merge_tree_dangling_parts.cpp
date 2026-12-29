@@ -1,4 +1,4 @@
-#include <config.h>
+#include "config.h"
 
 #if CLICKHOUSE_CLOUD
 
@@ -33,6 +33,21 @@ TEST(SharedMergeTreeDanglingParts, CountsOnlyContinuousMissingFailures)
     const auto metrics = SharedMergeTreePartsUpdater::computeDanglingPartsMetrics(failures, MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING);
     EXPECT_EQ(metrics.parts, 4u);
     EXPECT_EQ(metrics.partitions, 3u); /// two parsed partitions plus the fallback empty partition for bad-part-name
+}
+
+TEST(SharedMergeTreeDanglingParts, PatchPartitionIsNotAPartitionOfItsOwn)
+{
+    LoadFailure missing;
+    missing.kind = LoadFailure::Kind::Missing;
+    missing.missing_since.emplace();
+    std::map<String, LoadFailure> failures;
+    failures.emplace("20250101_1_1_0", missing);
+    failures.emplace("patch-0123456789abcdef0123456789abcdef-20250101_1_1_0_5", missing);
+    failures.emplace("patch-fedcba9876543210fedcba9876543210-20250101_1_1_0_7", missing);
+
+    const auto metrics = SharedMergeTreePartsUpdater::computeDanglingPartsMetrics(failures, MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING);
+    EXPECT_EQ(metrics.parts, 3u);
+    EXPECT_EQ(metrics.partitions, 1u);
 }
 
 TEST(SharedMergeTreeDanglingParts, EmptyOrHealthyIsZero)

@@ -115,13 +115,10 @@ public:
     int64_t getDeadBlobsQueueEstimate(zkutil::ZooKeeper & zookeeper) const;
 
     /// A CheckStat request that compares only the given fields (the others are -1, see checkNodeStat in KeeperStorageImpl.cpp).
-    static Coordination::RequestPtr makeCheckStat(const String & path, int32_t version, int64_t czxid, int64_t ephemeral_owner = -1);
+    static Coordination::RequestPtr makeCheckStat(
+        const String & path, int32_t version, int64_t czxid, int64_t ephemeral_owner = -1, int32_t cversion = -1);
 
     static constexpr size_t MAX_OBJECTS_IN_BATCH = 1000;
-    /// Paths per multi-read: the server setting `keeper_multiread_batch_size` (0: no batches), and not more than half of the
-    /// request size limit of this client (`max_request_size`), with `path_bytes` per path. At least 1.
-    static size_t multiReadBatch(const zkutil::ZooKeeper & zookeeper, size_t total, size_t path_bytes);
-
     /// The object keys of a dead-queue batch node (the inverse of serializeBatch). Throws UNKNOWN_FORMAT on a foreign version.
     /// Narrow read-only helper: exposed for the read-only orphan inventory (KeeperBlobReferenceWalker), which must not
     /// re-implement the batch format.
@@ -137,6 +134,8 @@ private:
         /// Our lock; czxid -1 if its creation is not confirmed yet.
         Coordination::Stat lock_stat{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
         StoredObjects objects;
+        /// The multi that finishes the batch was sent already, and it did not help.
+        bool is_commit_tried = false;
     };
 
     /// Finishes every lease: rewrites or removes its batch (dropping `removed`) and removes our lock in one multi.

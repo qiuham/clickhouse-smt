@@ -9,6 +9,7 @@
 #include <Common/Logger.h>
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -42,8 +43,13 @@ public:
     /// Creates `/clickhouse/snapshot`, `in_progress` and `committed` lazily, runs the lock-free `max_held_snapshots`
     /// precheck (optional fast fail), then creates the `in_progress/{id}` marker. Throws when the same id is in
     /// progress (ZNODEEXISTS) or the quick precheck already sees the limit reached.
+    ///
+    /// `get_current_session_`: the current session of the server, a new one if the one of the guard is lost. Used only to find out
+    /// whether the commit happened. A new session of the server must end the old one, as ZooKeeper::initSession() does: a multi sent with
+    /// `check_session_valid` is not applied after it. Without the function a lost session makes the outcome unknown.
     SnapshotCreationGuard(
-        zkutil::ZooKeeperPtr zookeeper_, const String & snapshot_id_, UInt64 max_held_snapshots_, QueryStatusPtr process_list_element_ = {});
+        zkutil::ZooKeeperPtr zookeeper_, const String & snapshot_id_, UInt64 max_held_snapshots_, QueryStatusPtr process_list_element_ = {},
+        std::function<zkutil::ZooKeeperPtr()> get_current_session_ = {});
 
     ~SnapshotCreationGuard();
 
@@ -84,11 +90,15 @@ private:
     /// Re-reads the commit point after an uncertain multi to prove whether this very multi committed (design 4.1 stage 5, the
     /// lost-reply oracle). Only disarms when the proof is positive.
     SnapshotCommitOutcome proveCommitOutcome(const String & commit_record);
+    /// The session to read the outcome with: no request of the session of the multi can be applied after what it reads. nullptr if there
+    /// is none.
+    zkutil::ZooKeeperPtr getSessionAfterCommit() const;
 
     zkutil::ZooKeeperPtr zookeeper;
     String snapshot_id;
     UInt64 max_held_snapshots = 0;
     QueryStatusPtr process_list_element;
+    std::function<zkutil::ZooKeeperPtr()> get_current_session;
 
     std::atomic<bool> armed{true};
     /// Both known by their instances (czxid), not only by the session: other operations of this server use the same session. The instance of

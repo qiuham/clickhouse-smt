@@ -1,11 +1,11 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeTableRemoval.h>
 
-#include <Storages/SharedMergeTree/KeeperMultiRead.h>
+#include <Common/ZooKeeper/KeeperMultiRead.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeInstance.h>
 #include <Backups/SnapshotMountCleanup.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/Keeper/MetadataStorageFromKeeper.h>
-#include <Disks/DiskObjectStorage/MetadataStorages/getKeeperMetadataStorage.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/Keeper/getKeeperMetadataStorage.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
 #include <Common/Stopwatch.h>

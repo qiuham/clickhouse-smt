@@ -18,6 +18,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <tuple>
 
 
@@ -100,7 +101,7 @@ inline void updateLoadFailureKind(LoadFailure & failure, LoadFailure::Kind kind)
   *    `shared_merge_tree_initial_parts_update_backoff_ms` .. `shared_merge_tree_max_parts_update_backoff_ms`.
   *    SYSTEM STOP VIRTUAL PARTS UPDATE stops this stage (ActionLocks::VirtualPartsUpdate).
   * 2. Catch up locally (scheduleDataProcessingJob in the design): load the new parts (their checksums, index and columns,
-  *    not the data), then switch every original partition at once under the parts lock: add the new parts, make the
+  *    not the data), then switch every original partition with its patches at once under the parts lock: add the new parts, make the
   *    parts that are no longer in the virtual parts Outdated (kept in memory for `old_parts_lifetime`, never removed from
   *    the shared disk by this replica). A part loaded from an older state of its partition is not added. A part that cannot be
   *    loaded is tried again with its own backoff (the same two settings), it does not hold up the others.
@@ -152,7 +153,7 @@ public:
         const std::function<void()> & check_interrupted, bool startup = false, const std::set<String> * filter = nullptr);
     /// updateUntil the whole view is applied (SYSTEM SYNC REPLICA, the activation of the replica, ...).
     /// `startup`: the first load of the parts (the setting `..._from_replicas_on_startup` is for it).
-    void updateFromKeeper(bool startup = false);
+    void updateFromKeeper(bool startup = false, const std::function<void()> & check_interrupted = {});
     /// updateUntil the partitions are applied as of `targets` (see areApplied): a command that changed only them.
     void updateUntilApplied(int64_t view_zxid, const std::map<String, int64_t> & targets);
     /// Whether this replica shows the partitions as of the targets, with the patches over them. A target is the mzxid of the node
@@ -172,8 +173,8 @@ public:
     /// Throws if the query is killed or its time is over, whatever `timeout_overflow_mode` is: an update that is not finished has
     /// no partial result ('break').
     static void checkQuery(QueryStatus & query);
-    /// Only the first stage (SYSTEM SYNC REPLICA ... PULL).
-    void pullVirtualParts();
+    /// Only the first stage (SYSTEM SYNC REPLICA ... PULL), with the same retries and interruptions as updateFromKeeper.
+    void pullVirtualParts(const std::function<void()> & check_interrupted = {});
     /// A direct Keeper refresh of the first stage, ignoring the leader cache (design 5.5 merge predicate, 5.10 bypass list).
     /// Returns whether the view is complete.
     bool pullVirtualPartsDirect();
@@ -270,7 +271,6 @@ private:
             String name;
             String value;   /// The record.
             int64_t record_czxid = 0;
-            SharedMergeTreeFetchStrategy fetch_strategy = SharedMergeTreeFetchStrategy::Rendezvous;
         };
         struct Partition
         {
@@ -285,19 +285,26 @@ private:
             size_t blocking_parts_removed = 0;
             /// The local parts of another instance of the partition: replaced by the parts of `state`, which can have their names.
             MergeTreeData::DataPartsVector to_replace;
+
+            const String & getGroupId() const { return boundary_partition_id.empty() ? partition_id : boundary_partition_id; }
         };
         VirtualParts::Snapshot snapshot;
+        /// The partitions of a group (an original partition and its patch partitions) are next to each other. All of a group are
+        /// here, or none of them.
         std::vector<Partition> partitions;
         bool complete = true;
         /// Plans are numbered in the order of their snapshots: a bigger id has a snapshot that is not older.
         UInt64 id = 0;
+
+        /// The group that begins at `begin`.
+        std::span<const Partition> getGroup(size_t begin) const;
     };
     CatchUpPlan makePlan() const;
     /// `zookeeper`: the session of the table this attempt began with.
     UpdateResult tryUpdate(const zkutil::ZooKeeperPtr & zookeeper, const std::function<void()> & check_interrupted, bool startup,
         const std::set<String> * filter);
     UpdateResult catchUpLocally(
-        CatchUpPlan & plan, const zkutil::ZooKeeperPtr & zookeeper, const std::function<void()> & check_interrupted, bool startup,
+        const CatchUpPlan & plan, const zkutil::ZooKeeperPtr & zookeeper, const std::function<void()> & check_interrupted, bool startup,
         const std::set<String> * filter);
     /// The delays between the attempts to update the parts are settings of the table.
     SyncPolicy getForcedPolicy() const;
@@ -305,9 +312,13 @@ private:
     std::function<void()> makeCheckInterrupted() const;
     /// The table stops or its session is lost: a load that fails now says nothing about the part.
     bool isStopping() const;
-    /// Postponed: the partition changed since the plan was made, another plan decides it.
+    /// Postponed: a partition of the group changed since the plan was made, another plan decides it.
     enum class SwitchResult : uint8_t { Switched, NothingToDo, Postponed };
-    SwitchResult switchPartition(const CatchUpPlan::Partition & partition, MergeTreeData::MutableDataPartsVector & to_add);
+    /// An original partition and its patch partitions are one readable state, so they are switched together, when the new parts of all
+    /// of them are loaded. A patch that Keeper does not have any more is still needed here as long as this replica reads the base part
+    /// from before its materialization: if the patches were switched on their own, an applied update would disappear until the new base
+    /// part is loaded.
+    SwitchResult switchPartitions(std::span<const CatchUpPlan::Partition> group, MergeTreeData::MutableDataPartsVector & to_add);
     /// Returns whether the whole view of the plan is applied now.
     bool finishCatchUp(const CatchUpPlan & plan, bool complete);
     MergeTreeData::MutableDataPartPtr loadPart(
@@ -330,12 +341,36 @@ private:
     /// Registers the part for the plan (its entry is marked as wanted by plan `plan_id`); takes the load if `take` and nobody has it.
     /// `respect_backoff`: a part whose last load failed is not taken before its delay is over.
     Acquired acquire(const CatchUpPlan::PartToLoad & part, UInt64 plan_id, bool take, bool respect_backoff);
-    /// G12: assigns a fetch strategy to every part of the plan that the filter lets through and times the three selection
-    /// paths (Full on startup, Coordinated for coordinated merge/mutation results, Rendezvous for the rest). The parts counter
-    /// is incremented only when a part is actually selected for fetching (Owner acquired and scheduled/loaded), not for the
-    /// plan's already loaded / busy / stale / postponed parts (agy #3).
-    void selectPartsForFetch(CatchUpPlan & plan, bool startup, const std::set<String> * filter);
-    void recordSelectedPart(SharedMergeTreeFetchStrategy strategy);
+    /// G12: chooses the fetch strategy of the parts one catch-up loads (Full on startup, Coordinated for the results of merges and
+    /// mutations, Rendezvous for the rest). Asked only about a part whose load is taken here, not about the loaded, busy, stale or
+    /// postponed parts of the plan. The time goes to the strategy that was chosen; the part is counted when its load really begins.
+    /// The events are written once, at the end of the catch-up.
+    class FetchSelection
+    {
+    public:
+        FetchSelection(bool startup_, bool coordinated_merges_activated_)
+            : startup(startup_), coordinated_merges_activated(coordinated_merges_activated_) {}
+        ~FetchSelection();
+        FetchSelection(const FetchSelection &) = delete;
+        FetchSelection & operator=(const FetchSelection &) = delete;
+
+        SharedMergeTreeFetchStrategy select(const String & record);
+        void notePart(SharedMergeTreeFetchStrategy strategy) { ++get(strategy).parts; }
+
+    private:
+        struct Selected
+        {
+            UInt64 nanoseconds = 0;
+            size_t parts = 0;
+        };
+        Selected & get(SharedMergeTreeFetchStrategy strategy);
+
+        const bool startup;
+        const bool coordinated_merges_activated;
+        Selected full;
+        Selected rendezvous;
+        Selected coordinated;
+    };
     /// After the switch of a partition: its loaded parts are not kept any more (the working set has them).
     void forgetLoaded(const std::vector<CatchUpPlan::PartToLoad> & parts);
     void clearLoaded();

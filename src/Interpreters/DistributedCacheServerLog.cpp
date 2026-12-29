@@ -1,3 +1,7 @@
+#include "config.h"
+
+#if CLICKHOUSE_CLOUD
+
 #include <Interpreters/DistributedCacheServerLog.h>
 
 #include <Common/Exception.h>
@@ -22,3 +26,5 @@ void DistributedCacheServerLogElement::appendToBlock(MutableColumns &) const
 }
 
 }
+
+#endif

@@ -49,7 +49,7 @@
 
 #if CLICKHOUSE_CLOUD
 #include <Backups/BackupsHelper.h>
-#include <Interpreters/SharedCatalogEngines.h>
+#include <Interpreters/SharedCatalog/SharedCatalogEngines.h>
 #include <Interpreters/SharedDatabaseCatalog.h>
 #include <TableFunctions/TableFunctionFactory.h>
 #endif

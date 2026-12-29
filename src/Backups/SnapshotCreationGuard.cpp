@@ -9,6 +9,7 @@
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Interpreters/ProcessList.h>
 #include <Storages/StorageSharedMergeTree.h>
+#include <base/sleep.h>
 
 namespace DB
 {
@@ -30,11 +31,13 @@ String snapshotCommittedRoot()
 }
 
 SnapshotCreationGuard::SnapshotCreationGuard(
-    zkutil::ZooKeeperPtr zookeeper_, const String & snapshot_id_, UInt64 max_held_snapshots_, QueryStatusPtr process_list_element_)
+    zkutil::ZooKeeperPtr zookeeper_, const String & snapshot_id_, UInt64 max_held_snapshots_, QueryStatusPtr process_list_element_,
+    std::function<zkutil::ZooKeeperPtr()> get_current_session_)
     : zookeeper(std::move(zookeeper_))
     , snapshot_id(snapshot_id_)
     , max_held_snapshots(max_held_snapshots_)
     , process_list_element(std::move(process_list_element_))
+    , get_current_session(std::move(get_current_session_))
     , log(getLogger("SnapshotCreationGuard"))
 {
     lazyInitialize();
@@ -169,40 +172,77 @@ SnapshotCommitOutcome SnapshotCreationGuard::commit(const String & info)
     return SnapshotCommitOutcome::DefinitelyFailed;
 }
 
+zkutil::ZooKeeperPtr SnapshotCreationGuard::getSessionAfterCommit() const
+{
+    /// The session that sent the multi, if it is alive: it handles requests in order, so its reads are after the multi, applied or not.
+    if (!zookeeper->expired())
+        return zookeeper;
+    if (!get_current_session)
+        return nullptr;
+
+    constexpr size_t max_attempts = 10;
+    constexpr UInt64 retry_delay_ms = 500;
+    for (size_t attempt = 1; attempt <= max_attempts; ++attempt)
+    {
+        try
+        {
+            /// A lost connection is the usual reason to be here, and Keeper may need a moment.
+            if (attempt > 1)
+                sleepForMilliseconds(retry_delay_ms);
+            auto session = get_current_session();
+            if (session && !session->expired() && session->getClientID() != in_progress->getOwner())
+                return session;
+        }
+        catch (...)
+        {
+            tryLogCurrentException(log, "Cannot get a new Keeper session to read the outcome of the commit of snapshot " + snapshot_id);
+        }
+    }
+    return nullptr;
+}
+
 SnapshotCommitOutcome SnapshotCreationGuard::proveCommitOutcome(const String & commit_record)
 {
     const String committed_path = snapshotCommittedRoot() + "/" + snapshot_id;
     try
     {
-        /// Only in the session that sent the multi: it handles requests in order, so these reads are after the multi, applied or not.
-        if (zookeeper->expired())
+        const auto session = getSessionAfterCommit();
+        if (!session)
             return SnapshotCommitOutcome::Unknown;
+        const bool is_new_session = session != zookeeper;
         const Strings paths{committed_path, in_progress->getPath()};
-        auto nodes = zookeeper->tryGet(paths);
+        auto nodes = session->tryGet(paths);
         for (size_t i = 0; i < paths.size(); ++i)
             if (nodes[i].error != Coordination::Error::ZOK && nodes[i].error != Coordination::Error::ZNONODE)
                 return SnapshotCommitOutcome::Unknown;
-        if (zookeeper->expired())
+        if (session->expired())
             return SnapshotCommitOutcome::Unknown;
+        /// The rollback removes the part locks, which are not ephemeral. The ephemeral nodes are of the old session, their guards know it.
+        zookeeper = session;
 
         const auto & committed = nodes[0];
         const auto & marker = nodes[1];
-        /// The instance of `in_progress/{id}` identifies this creation: its czxid is unique, and the multi removes exactly it.
-        /// It is still there: the multi did not apply. The rollback may delete this guard's orphaned locks without the committed fence.
-        if (marker.error == Coordination::Error::ZOK && marker.stat.czxid == in_progress->getCzxid()
-            && marker.stat.ephemeralOwner == in_progress->getOwner())
-        {
-            commit_definitely_failed.store(true, std::memory_order_release);
-            return SnapshotCommitOutcome::DefinitelyFailed;
-        }
-        /// It is gone, and the commit point names this very creation. One of another creation has another czxid in its record, even with
-        /// the same id and info (committed after ours was unlocked, or after our marker was lost).
+        /// The commit point names this very creation. One of another creation has another czxid in its record, even with the same id and
+        /// info (committed after ours was unlocked, or after our marker was lost).
         if (committed.error == Coordination::Error::ZOK && committed.data == commit_record)
         {
             in_progress->detach();
             commit_mutex->detach();
             disarm();
             return SnapshotCommitOutcome::Committed;
+        }
+        /// The instance of `in_progress/{id}` identifies this creation: its czxid is unique, and the multi removes exactly it.
+        /// It is still there: the multi did not apply. The rollback may delete this guard's orphaned locks without the committed fence.
+        const bool is_marker_there = marker.error == Coordination::Error::ZOK && marker.stat.czxid == in_progress->getCzxid()
+            && marker.stat.ephemeralOwner == in_progress->getOwner();
+        /// With a new session the marker may be gone just because the old session is over. But that session can not commit any more, so if
+        /// there is no commit point now, there will be none. (If it was committed and unlocked in between, the snapshot does not exist
+        /// either: whoever unlocked it wanted it to be so.)
+        const bool is_never_committed = is_new_session && committed.error == Coordination::Error::ZNONODE;
+        if (is_marker_there || is_never_committed)
+        {
+            commit_definitely_failed.store(true, std::memory_order_release);
+            return SnapshotCommitOutcome::DefinitelyFailed;
         }
         /// The commit point is not there (it may have been committed and unlocked already) or is of another creation. Nothing is proven.
         return SnapshotCommitOutcome::Unknown;

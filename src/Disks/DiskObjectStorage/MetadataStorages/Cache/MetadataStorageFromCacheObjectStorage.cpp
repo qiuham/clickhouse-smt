@@ -49,10 +49,12 @@ bool MetadataStorageFromCacheObjectStorage::supportsInlineData() const
     return underlying->supportsInlineData();
 }
 
+#if CLICKHOUSE_CLOUD
 size_t MetadataStorageFromCacheObjectStorage::getInlineFileMaxBytes(const std::string & path) const
 {
     return underlying->getInlineFileMaxBytes(path);
 }
+#endif
 
 bool MetadataStorageFromCacheObjectStorage::appliesOperationsEagerly() const
 {

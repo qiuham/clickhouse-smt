@@ -1,5 +1,6 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeReplicaSet.h>
 
+#include <Common/ZooKeeper/KeeperMultiRead.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Interpreters/Context.h>
@@ -220,7 +221,7 @@ SharedMergeTreeReplicaSet::SnapshotPtr SharedMergeTreeReplicaSet::read(
         active_paths.push_back(replicas_path / name / "is_active");
         host_paths.push_back(replicas_path / name / "host");
     }
-    auto hosts = zookeeper->tryGet(host_paths);
+    auto hosts = tryGetInBatches(zookeeper, host_paths);
     size_t requests = 1 + host_paths.size() + active_paths.size();
     /// The `is_active` checks are all issued at once (asynchronously), then collected: one round trip, not one per replica.
     std::vector<std::future<Coordination::ExistsResponse>> active_futures;

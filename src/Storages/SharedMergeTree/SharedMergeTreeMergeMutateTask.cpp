@@ -33,6 +33,7 @@ namespace DB
 namespace FailPoints
 {
     extern const char smt_merge_task_sleep_in_prepare[];
+    extern const char smt_mutate_task_pause_in_prepare[];
     extern const char smt_commit_merge_mutate_zk_fail_before_op[];
     extern const char smt_commit_merge_mutate_zk_fail_after_op[];
     extern const char smt_commit_merge_change_version_before_op[];
@@ -201,6 +202,9 @@ void SharedMergeTreeMergeMutateTask::prepare()
 
     /// As rmt_merge_task_sleep_in_prepare in MergeFromLogEntryTask.
     fiu_do_on(FailPoints::smt_merge_task_sleep_in_prepare, { sleepForMilliseconds(3000); });
+    /// As rmt_mutate_task_pause_in_prepare in MutateFromLogEntryTask.
+    if (intention.isMutation())
+        FailPointInjection::pauseFailPoint(FailPoints::smt_mutate_task_pause_in_prepare);
 
     /// `table_readonly` may have been set since the merge was taken from the queue. Not checked at the commit: a running merge
     /// is finished, as in StorageMergeTree.
@@ -405,12 +409,16 @@ void SharedMergeTreeMergeMutateTask::commit()
     record.metadata_version = part->getMetadataVersion();
     record.merged_by = intention.id;
     record.attempt = attempt;
+    record.merged_on = storage.replica_name;
     record.generation = part_generation;
 
     /// G05: persist the exact sources of a pure merge for `prefer_warmed_unmerged_parts_seconds` (only when the
     /// merged part and all sources are indistinguishable for a read; any doubt leaves the fields empty and the
     /// result never falls back to its sources).
+    /// Only for the ordinary engine: the merge of the others is meant to change what a read without FINAL shows (replaced, collapsed or
+    /// summed rows), so the sources would bring back rows that are gone from the merged part.
     bool prefer_sources_eligible = !is_mutation
+        && storage.merging_params.mode == MergeTreeData::MergingParams::Ordinary
         && intention.merge_type == static_cast<UInt8>(MergeType::Regular)
         && !intention.final && !intention.cleanup && !intention.deduplicate
         && !metadata_snapshot->hasAnyTTL()

@@ -1,7 +1,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreePartCheckThread.h>
 
 #include <Storages/StorageSharedMergeTree.h>
-#include <Storages/SharedMergeTree/KeeperMultiRead.h>
+#include <Common/ZooKeeper/KeeperMultiRead.h>
 #include <Storages/SharedMergeTree/MergeMutateIntention.h>
 #include <Storages/SharedMergeTree/ReduceBlockingPartsTask.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
@@ -31,6 +31,7 @@
 #include <Common/thread_local_rng.h>
 
 #include <algorithm>
+#include <chrono>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -72,6 +73,11 @@ constexpr size_t BROKEN_DETACH_BATCH_MAX = 16;
 constexpr size_t MAX_DETACH_ATTEMPTS = 3;
 /// The confirmation summary kept in the record.
 constexpr size_t MAX_REASON_LENGTH = 512;
+/// More suspected loaded parts are not noted: it is not about single parts then.
+constexpr size_t MAX_SUSPECTED_LOADED_PARTS = 1000;
+/// The check of a loaded part that was not decided (its files cannot be read now, for example) is repeated after these delays.
+constexpr UInt64 MIN_SUSPECT_POSTPONE_MS = 60 * 1000;
+constexpr UInt64 MAX_SUSPECT_POSTPONE_MS = 3600 * 1000;
 
 /// The snapshot lock of a part (official: /clickhouse/snapshot/{table_uuid}/{part_name}, as SharedMergeTreePartsRemover).
 String snapshotLockPath(const StorageSharedMergeTree & storage, const String & part_name)
@@ -94,6 +100,7 @@ std::optional<UInt64> bytesFromString(const String & value)
 struct Confirmation
 {
     bool confirmed = false;
+    bool healthy = false;   /// Every file was read and is as recorded. Neither: nothing is known.
     Int32 metadata_version = 0;
     std::optional<UInt64> bytes_on_disk;
     String reason;
@@ -401,6 +408,7 @@ Confirmation confirmPartCorrupt(
         }
     }
     /// Every file read completely and matched: the object reads consistently now, there is nothing to detach.
+    result.healthy = true;
     return result;
 }
 
@@ -533,6 +541,88 @@ void SharedMergeTreePartCheckThread::trigger()
     task->schedule();
 }
 
+void SharedMergeTreePartCheckThread::noteSuspectedPart(const String & part_name, int64_t record_czxid) const
+{
+    std::lock_guard lock(suspected_loaded_parts_mutex);
+    auto it = suspected_loaded_parts.find(part_name);
+    if (it == suspected_loaded_parts.end())
+    {
+        if (suspected_loaded_parts.size() >= MAX_SUSPECTED_LOADED_PARTS)
+            return;
+        it = suspected_loaded_parts.emplace(part_name, LoadFailure{}).first;
+    }
+    auto & suspect = it->second;
+    if (suspect.record_czxid > record_czxid)
+        return;
+    if (suspect.record_czxid < record_czxid)
+    {
+        suspect = LoadFailure{};
+        suspect.record_czxid = record_czxid;
+        suspect.kind = LoadFailure::Kind::SuspectedCorrupt;
+        LOG_WARNING(log, "Part {} could not be read, it will be checked", part_name);
+    }
+    ++suspect.attempts;
+}
+
+std::map<String, LoadFailure> SharedMergeTreePartCheckThread::getSuspectedLoadedParts() const
+{
+    std::lock_guard lock(suspected_loaded_parts_mutex);
+    return suspected_loaded_parts;
+}
+
+std::map<String, LoadFailure> SharedMergeTreePartCheckThread::getSuspects() const
+{
+    auto suspects = storage.parts_updater.snapshotLoadFailures();
+    std::erase_if(suspects, [](const auto & entry) { return entry.second.kind != LoadFailure::Kind::SuspectedCorrupt; });
+    for (auto & [name, suspect] : getSuspectedLoadedParts())
+        if (auto it = suspects.find(name); it == suspects.end() || it->second.record_czxid < suspect.record_czxid)
+            suspects[name] = suspect;
+    return suspects;
+}
+
+void SharedMergeTreePartCheckThread::forgetSuspect(const String & part_name, int64_t record_czxid) const
+{
+    storage.parts_updater.clearLoadFailure(part_name, record_czxid);
+    forgetSuspectedLoadedPart(part_name, record_czxid);
+}
+
+void SharedMergeTreePartCheckThread::forgetSuspectedLoadedPart(const String & part_name, int64_t record_czxid) const
+{
+    std::lock_guard lock(suspected_loaded_parts_mutex);
+    if (auto it = suspected_loaded_parts.find(part_name); it != suspected_loaded_parts.end() && it->second.record_czxid == record_czxid)
+        suspected_loaded_parts.erase(it);
+}
+
+void SharedMergeTreePartCheckThread::postponeSuspect(const String & part_name, int64_t record_czxid) const
+{
+    std::lock_guard lock(suspected_loaded_parts_mutex);
+    auto it = suspected_loaded_parts.find(part_name);
+    if (it == suspected_loaded_parts.end() || it->second.record_czxid != record_czxid)
+        return;
+    auto & suspect = it->second;
+    suspect.backoff_ms = suspect.backoff_ms ? std::min(suspect.backoff_ms * 2, MAX_SUSPECT_POSTPONE_MS) : MIN_SUSPECT_POSTPONE_MS;
+    suspect.next_attempt = std::chrono::steady_clock::now() + std::chrono::milliseconds(suspect.backoff_ms);
+}
+
+void SharedMergeTreePartCheckThread::checkDuringActivation()
+{
+    try
+    {
+        const auto suspects = getSuspects();
+        if (suspects.empty())
+            return;
+        LOG_ERROR(log, "{} parts of table {} (e.g. {}) are damaged or can not be read, the replica does not become active because of them. "
+            "They are isolated if a full read of them proves it and they are within the limits of the settings "
+            "shared_merge_tree_max_suspicious_broken_parts and shared_merge_tree_max_suspicious_broken_parts_bytes (0: never)",
+            suspects.size(), storage.getStorageID().getNameForLogs(), suspects.begin()->first);
+        runImpl(/*activation=*/ true);
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, "Failed to check the broken parts that keep the replica from becoming active");
+    }
+}
+
 void SharedMergeTreePartCheckThread::run()
 {
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreePartCheckThread::run");
@@ -557,14 +647,15 @@ void SharedMergeTreePartCheckThread::run()
     task->scheduleAfter(delay_ms);
 }
 
-void SharedMergeTreePartCheckThread::runImpl()
+void SharedMergeTreePartCheckThread::runImpl(bool activation)
 {
     /// The check is off by default and by either threshold being 0: return before any Keeper or disk I/O (design phase 2
     /// block 4). The M7 backoff and warning still run.
-    if (storage.is_readonly || storage.shutdown_called)
+    if ((storage.is_readonly && !activation) || storage.shutdown_called)
         return;
-    /// A broken part belongs to the source table and is repaired there. This table has nothing to detach it to.
-    if (storage.isSnapshotMount())
+    /// `table_readonly`: nothing of the table is changed. Also a table that mounts a snapshot: a broken part belongs to the source table
+    /// and is repaired there. This table has nothing to detach it to.
+    if (storage.isReadonlyBySetting())
         return;
     const auto settings = storage.getSettings();
     const UInt64 max_parts = (*settings)[MergeTreeSetting::shared_merge_tree_max_suspicious_broken_parts];
@@ -572,35 +663,77 @@ void SharedMergeTreePartCheckThread::runImpl()
     if (!(max_parts > 0 && max_bytes > 0))
         return;
 
+    if (getSuspects().empty())
+        return;
+
     auto zookeeper = storage.getZooKeeper();
-    if (SharedMergeTreeReplicaSet::getRendezvousRank(
-            storage.zookeeper_path, storage.getActiveReplicas(zookeeper), storage.replica_name) != 0)
-        return;   /// Only the rank-0 replica detaches; the others only report.
+    /// The replicas take turns: a part is of the replica of rank N after N periods. If all of them suspect it, the first one isolates it
+    /// before the turn of the next one; the multi decides if two of them do it at once.
+    UInt64 turn_seconds = 0;
+    if (!activation)
+    {
+        const auto rank = SharedMergeTreeReplicaSet::getRendezvousRank(
+            storage.zookeeper_path, storage.getActiveReplicas(zookeeper), storage.replica_name);
+        if (!rank)
+            return;
+        const UInt64 period = (*settings)[MergeTreeSetting::cleanup_delay_period];
+        const UInt64 random_add = (*settings)[MergeTreeSetting::cleanup_delay_period_random_add];
+        turn_seconds = *rank * std::max<UInt64>(1, period + random_add);
+    }
 
     const fs::path table_path = storage.zookeeper_path;
 
     /// Screen + confirm: only a SuspectedCorrupt failure whose full re-read proved a real integrity failure is a candidate.
     std::vector<Candidate> confirmed;
-    auto is_cancelled = [&] { return storage.shutdown_called.load() || stopped.load(); };
-    for (const auto & [name, failure] : storage.parts_updater.snapshotLoadFailures())
+    /// The task is not started during the activation, only the shutdown of the table ends that check.
+    auto is_cancelled = [&]
+    {
+        return storage.shutdown_called.load() || storage.shutdown_prepared_called.load() || (!activation && stopped.load());
+    };
+    /// Missing and Other are never detached, they are not among the suspects.
+    for (const auto & [name, failure] : getSuspects())
     {
         if (is_cancelled())
             return;
-        if (failure.kind != LoadFailure::Kind::SuspectedCorrupt)
-            continue;   /// Missing is never detached; Other is never detached.
+        if (failure.since_first.elapsedSeconds() < static_cast<double>(turn_seconds))
+            continue;
         const auto part_info = MergeTreePartInfo::fromPartName(name, storage.format_version);
         if (part_info.isPatch())
             continue;   /// A patch part itself is not detached (it is a source of a lightweight update).
-        Coordination::Stat record_stat;
         String record;
-        if (!recordStillCurrent(storage, zookeeper, part_info.getPartitionId(), name, failure.record_czxid, record_stat, record))
+        Confirmation confirmation;
+        /// A part whose files can not even be opened must not keep the others from being checked.
+        try
         {
-            storage.parts_updater.clearLoadFailure(name, failure.record_czxid);
+            Coordination::Stat record_stat;
+            if (!recordStillCurrent(storage, zookeeper, part_info.getPartitionId(), name, failure.record_czxid, record_stat, record))
+            {
+                forgetSuspect(name, failure.record_czxid);
+                continue;
+            }
+            if (const auto loaded = getSuspectedLoadedParts(); loaded.contains(name)
+                && loaded.at(name).next_attempt > std::chrono::steady_clock::now())
+                continue;
+            confirmation = confirmPartCorrupt(storage, name, record, is_cancelled);
+        }
+        catch (...)
+        {
+            if (zookeeper->expired())
+                throw;   /// Nothing can be checked now.
+            tryLogCurrentException(log, "Cannot check part " + name + ", it stays suspected");
+            postponeSuspect(name, failure.record_czxid);
             continue;
         }
-        auto confirmation = confirmPartCorrupt(storage, name, record, is_cancelled);
+        if (is_cancelled())
+            return;
+        /// A load that fails although the files are as recorded is still a failed load, the updater keeps it.
+        if (confirmation.healthy)
+            forgetSuspectedLoadedPart(name, failure.record_czxid);
         if (!confirmation.confirmed)
-            continue;   /// Keep suspected; the M7 retries keep running.
+        {
+            postponeSuspect(name, failure.record_czxid);
+            continue;   /// Keep suspected; the M7 retries of a load keep running.
+        }
         confirmed.push_back({
             .name = name,
             .partition_id = part_info.getPartitionId(),
@@ -633,7 +766,7 @@ void SharedMergeTreePartCheckThread::runImpl()
         /// The M7 retries increment `attempts` meanwhile, so a bigger number is still the same failure.
         std::vector<Candidate> batch;
         {
-            const auto failures = storage.parts_updater.snapshotLoadFailures();
+            const auto failures = getSuspects();
             for (const auto & c : confirmed)
             {
                 const auto it = failures.find(c.name);
@@ -818,8 +951,8 @@ void SharedMergeTreePartCheckThread::runImpl()
             ops.emplace_back(zkutil::makeSetRequest(table_path / "parts" / partition_id, "", -1));
         ops.emplace_back(zkutil::makeSetRequest(table_path / "virtual_parts", "", -1));
 
-        /// A stop() while the confirm ran must not commit an isolation: check right before the send.
-        if (is_cancelled())
+        /// A stop() while the confirm ran must not commit an isolation: check right before the send. The setting may be changed too.
+        if (is_cancelled() || storage.isReadonlyBySetting())
             return;
 
         Coordination::Responses responses;
@@ -845,7 +978,7 @@ void SharedMergeTreePartCheckThread::runImpl()
             LOG_WARNING(log, "Detached {} broken parts of table {} (moved to broken_parts): {}",
                 detached.size(), storage.getStorageID().getNameForLogs(), names);
             for (const auto & c : detached)
-                storage.parts_updater.clearLoadFailure(c.name, c.record_czxid);
+                forgetSuspect(c.name, c.record_czxid);
             return;
         }
         if (Coordination::isUserError(code) && !responses.empty())
@@ -856,7 +989,7 @@ void SharedMergeTreePartCheckThread::runImpl()
         {
             ProfileEvents::increment(ProfileEvents::SharedMergeTreeBrokenPartsDetached, detached.size());
             for (const auto & c : detached)
-                storage.parts_updater.clearLoadFailure(c.name, c.record_czxid);
+                forgetSuspect(c.name, c.record_czxid);
             return;
         }
         if (outcome == DetachOutcome::Unknown)

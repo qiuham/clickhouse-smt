@@ -36,6 +36,8 @@ public:
         std::optional<String> data;
         Coordination::Stat stat;
     };
+    using Nodes = std::vector<std::pair<String, Node>>;
+    using Children = std::vector<std::pair<String, Strings>>;
 
     void configure(bool enabled_, UInt64 cleanup_interval_seconds_, bool full_directory_lists_);
 
@@ -48,11 +50,18 @@ public:
     bool putNodeFromHint(const String & path, Node node, UInt64 read_generation);
     /// A children list from a metadata hint, with the same guards as putNodeFromHint.
     bool putChildrenFromHint(const String & path, Strings children, UInt64 read_generation);
-    /// Blocks every hint until the next fresh Keeper load (a lost session: stale hints must not revive files).
+    /// The hint of a whole part directory: `list` and `lists` are the subtree of `path` as another server has it. Installed at once or
+    /// not at all, in place of what is here. `root_czxid` is the instance of the directory the caller proved to be the current one: the
+    /// root is exactly this instance and nothing in the subtree is older. Refused as well if something under the path was invalidated
+    /// here, or if this server knows a newer state of a node. Returns whether the subtree is readable from the cache now.
+    bool installSubtreeFromHint(const String & path, int64_t root_czxid, const Nodes & list, const Children & lists);
+    /// The paths whose invalidation is not remembered any more (a lost session, too many of them) can not be told from the others, so
+    /// all hints are refused, until it is known which states are surely newer than those invalidations: unblockHints() with a zxid
+    /// taken after them. From then on only the instances created after that zxid are accepted.
     void blockHints();
-    void unblockHints();
-    /// Whether the cache holds the node at `path` (for a hint or peer fetch: the part is now readable from the cache).
-    bool hasNode(const String & path) const;
+    /// Not empty if the hints are blocked. Passed to unblockHints(): it does nothing if they were blocked again meanwhile.
+    std::optional<UInt64> getHintsBlock() const;
+    void unblockHints(UInt64 block, int64_t zxid);
     std::optional<Strings> getChildren(const String & path);
     void putChildren(const String & path, Strings children, UInt64 read_generation);
 
@@ -72,17 +81,16 @@ public:
     /// Removes expired entries; called by the background task of the disk.
     void removeExpired();
 
-    using Nodes = std::vector<std::pair<String, Node>>;
-    using Children = std::vector<std::pair<String, Strings>>;
     static String serialize(const Nodes & nodes);
     static Nodes deserialize(const String & data);
     /// Version 2 of the serialized update: nodes and directory listings (the official metadata hint payload).
     static String serializeDescription(const Nodes & nodes, const Children & children);
     static void deserializeDescription(const String & data, Nodes & nodes, Children & children);
-    /// Exports the cached subtree under `path` (no Keeper): the root must be cached. Returns whether anything was exported.
-    bool exportSubtree(const String & path, Nodes & out_nodes, Children & out_children) const;
+    /// Exports the cached subtree under `path` (no Keeper): the root must be cached, and be the instance `root_czxid`. Nodes and lists
+    /// that can be of another instance of the directory are left out. Returns whether anything was exported.
+    bool exportSubtree(const String & path, int64_t root_czxid, Nodes & out_nodes, Children & out_children) const;
 
-    /// Bounds of the cache: above them it is dropped as a whole (推断: the official limits are not known).
+    /// Bounds of the cache: above them it is dropped as a whole (inferred: the official limits are not known).
     static constexpr size_t MAX_NODES = 1'000'000;
     static constexpr size_t MAX_LISTS = 100'000;
 
@@ -97,12 +105,17 @@ private:
     bool isFresh(UInt64 inserted_at_seconds) const TSA_REQUIRES(mutex);
     void clear() TSA_REQUIRES(mutex);
 
+    void blockHintsLocked() TSA_REQUIRES(mutex);
     void noteInvalidated(const String & path) TSA_REQUIRES(mutex);
     bool isHintBlocked(const String & path) const TSA_REQUIRES(mutex);
 
     mutable std::mutex mutex;
     bool enabled TSA_GUARDED_BY(mutex) = false;
     bool hints_blocked TSA_GUARDED_BY(mutex) = false;
+    /// The number of times they were blocked.
+    UInt64 hints_block TSA_GUARDED_BY(mutex) = 0;
+    /// A node of a hint must be created after it (see unblockHints).
+    int64_t hints_min_zxid TSA_GUARDED_BY(mutex) = 0;
     /// Paths (subtrees) invalidated since their last fresh Keeper load: a hint must not bring back what was deleted or replaced.
     std::set<String> invalidated_paths TSA_GUARDED_BY(mutex);
     UInt64 cleanup_interval_seconds TSA_GUARDED_BY(mutex) = 60;

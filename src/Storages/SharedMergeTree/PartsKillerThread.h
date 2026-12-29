@@ -22,7 +22,7 @@ class StorageSharedMergeTree;
   * `parts_kill_delay_period`, `parts_kill_delay_period_random_add`, `parts_killer_pool_size`, `snapshot_cleaner_period`,
   * `snapshot_cleaner_pool_size`), and so is their shape (ProfileEvents.cpp: the parts killer "main thread", the parts "scheduled
   * by the killer", their removal "executed from multiple threads"): the main thread (a task of the schedule pool) reads the
-  * records of a table whose run is due, and every part goes to the pool. Where they live is not official ([推断]): Context owns
+  * records of a table whose run is due, and every part goes to the pool. Where they live is not official ([inferred]): Context owns
   * them as it owns its server-wide schedule pools (Context::getPartsKillerThread, getSnapshotCleanerThread).
   *
   * A table registers at startup and unregisters at shutdown; unregistering waits until the round of the table (its reading

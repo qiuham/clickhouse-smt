@@ -41,7 +41,9 @@ public:
     std::optional<int8_t> getConnectedNodeIdx() const override { return 0; }
     String getConnectedHostPort() const override { return "TestKeeper:0000"; }
     int64_t getConnectionXid() const override { return 0; }
-    int64_t getSessionID() const override { return 0; }
+    /// The owner of the ephemeral nodes, as in the real Keeper: not zero, there is only one session.
+    static constexpr int64_t SESSION_ID = 1;
+    int64_t getSessionID() const override { return SESSION_ID; }
     int64_t getLastZXIDSeen() const override { return 0; }
     bool isFeatureEnabled(DB::KeeperFeatureFlag flag) const override { return keeper_feature_flags.isEnabled(flag); }
     const DB::KeeperFeatureFlags * getKeeperFeatureFlags() const override { return &keeper_feature_flags; }

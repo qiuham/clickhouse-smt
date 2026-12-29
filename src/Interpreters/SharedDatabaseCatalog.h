@@ -4,9 +4,9 @@
 #include <Core/UUID.h>
 #include <Interpreters/Context_fwd.h>
 #include <Interpreters/QueryFlags.h>
-#include <Interpreters/SharedCatalogDDL.h>
-#include <Interpreters/SharedCatalogGroups.h>
-#include <Interpreters/SharedCatalogState.h>
+#include <Interpreters/SharedCatalog/SharedCatalogDDL.h>
+#include <Interpreters/SharedCatalog/SharedCatalogGroups.h>
+#include <Interpreters/SharedCatalog/SharedCatalogState.h>
 #include <Parsers/IAST_fwd.h>
 #include <Storages/IStorage_fwd.h>
 #include <Common/Logger_fwd.h>
@@ -36,6 +36,7 @@ struct BlockIO;
 class IDatabase;
 using DatabasePtr = std::shared_ptr<IDatabase>;
 class ASTCreateQuery;
+class ASTRenameQuery;
 class Cluster;
 using ClusterPtr = std::shared_ptr<Cluster>;
 struct ReplicasInfo;
@@ -46,6 +47,8 @@ class CatalogStateFetcher;
 class SharedCatalogApplier;
 class SharedCatalogCleaner;
 class SharedCatalogCluster;
+struct CatalogWaitResult;
+enum class CatalogWaitMode : UInt8;
 
 /** Shared Catalog: the databases and tables of `Shared` databases are kept in Keeper, and every server of the catalog has all of them
   * (ClickHouse Cloud, docs web/05, web/06; our design is G23). The interface is the one used by the `CLICKHOUSE_CLOUD` blocks.
@@ -105,6 +108,9 @@ public:
     /// Removes ON CLUSTER from a query that the catalog has to execute; returns false if the query has nothing to do with it. Throws if the
     /// query is only partly about the catalog, or names another cluster.
     static bool tryRemoveOnCluster(const ASTPtr & query, const ContextPtr & context);
+    /// Of a query about a table of the catalog that has ON CLUSTER: whether every server has to do it by itself. `can_wait`: if the table is not
+    /// here, wait for everything that is committed.
+    bool isExecutedByEveryServer(const ContextPtr & context, const ASTPtr & query, bool can_wait) const;
     /// Whether CREATE DATABASE must be executed by the catalog.
     static bool shouldCreateDatabase(const ContextPtr & context, const ASTCreateQuery & query);
 
@@ -132,12 +138,10 @@ public:
     ClusterPtr getCluster(const String & cluster_name) const;
     ReplicasInfo tryGetReplicasInfo(const ClusterPtr & cluster) const;
 
-    /// U8 query-side Catalog version wait: waits for the given replicas to reach required_version using the connection's
-    /// replica version cache and limited async Keeper batch reads. Returns the replicas still behind. Throws on query
-    /// cancellation/time limit. Does nothing when the query state is missing.
-    std::vector<String> waitForReplicas(const ContextPtr & context, const Strings & replica_names, Int32 required_version,
-        UInt64 timeout_ms, const std::map<String, Int32> * initial_versions = nullptr,
-        std::map<String, bool> * active_out = nullptr, bool skip_inactive = false) const;
+    /// Waits until the servers of a cluster of the catalog have what the query needs (SharedCatalogQueryVersions.h). Returns at once if it needs
+    /// nothing of the catalog. Throws if the query is cancelled or has no time any more, and if Keeper refuses to answer.
+    CatalogWaitResult waitForReplicas(
+        const ContextPtr & context, const Cluster & catalog_cluster, UInt64 timeout_ms, CatalogWaitMode mode) const;
     std::pair<ClusterPtr, ReplicasInfo> getClusterWithReplicasInfo(const String & cluster_name) const;
 
     bool isTableInLocalDropOrDetachQueue(const UUID & table_uuid) const;
@@ -172,11 +176,6 @@ public:
         ContextMutablePtr context,
         std::shared_ptr<IRestoreCoordination> restore_coordination,
         UInt64 timeout_ms);
-
-    /// All replica groups' runtime settings overrides of the table (used by a refreshable materialized view's temporary target).
-    ReplicaGroupSettings getReplicaGroupSettingsForAllGroups(const UUID & table_uuid, const ContextPtr & context) const;
-    /// Replaces the runtime settings overrides of all replica groups of the table (used by a refreshable materialized view's temporary target).
-    void setReplicaGroupSettingsForAllGroups(const StoragePtr & table, const ReplicaGroupSettings & groups, const ContextPtr & context) const;
 
 private:
     explicit SharedDatabaseCatalog(const ContextMutablePtr & global_context_);
@@ -243,7 +242,9 @@ private:
     /// The table that the query replaces, Nil if there is none, after the checks of its DROP (as InterpreterCreateQuery::doCreateOrReplaceTable).
     UUID checkReplacedTable(const StorageID & table_id, const ContextPtr & context) const;
     /// DROP of a table while it has the temporary name: nothing is checked any more. Does nothing if there is no such table.
-    void dropTableOfReplace(const UUID & uuid, const String & temporary_name, const ASTPtr & query, const ContextPtr & context) const;
+    /// `delay_seconds`: how long it is kept, unless the settings of the query say that it must be removed at once.
+    void dropTableOfReplace(
+        const UUID & uuid, const String & temporary_name, const ASTPtr & query, const ContextPtr & context, UInt64 delay_seconds) const;
     /// Both change only the records. This server closes its objects as every other one, and the shared data is removed by the cleaner.
     BlockIO dropOrDetachTable(const ASTPtr & query, const ContextPtr & context, QueryFlags flags);
     BlockIO dropDatabase(const ASTPtr & query, const ContextPtr & context, QueryFlags flags);
@@ -252,7 +253,11 @@ private:
     /// SYNC: waits until this server has nothing of the objects that the commit `version` has taken away.
     void waitForRelease(Int32 version, const std::vector<UUID> & uuids, const ContextPtr & context) const;
     /// How long UNDROP is possible.
-    UInt64 getDropDelaySeconds(bool sync) const;
+    static UInt64 getDropDelaySeconds(bool sync, const ContextPtr & context);
+    /// The same for what no user has dropped: the table that a refresh has replaced, and what a failed CREATE OR REPLACE has left. UNDROP does
+    /// not bring them back, so they are kept only as long as a dropped table of an Atomic database: a view that is refreshed every minute
+    /// would have hundreds of copies of its data otherwise.
+    UInt64 getTemporaryTableDropDelaySeconds() const;
     /// SYNC of DROP: waits until nothing of the object is left in the catalog, at most `distributed_ddl_task_timeout`: 0 means not to wait for
     /// the removal in the background either, a negative value to wait without a limit.
     void waitForRemoval(const RecordIdentity & object, const ContextPtr & context) const;
@@ -264,6 +269,9 @@ private:
     BlockIO alterDatabaseComment(const ASTPtr & query, const ContextPtr & context, QueryFlags flags);
 
     BlockIO rename(const ASTPtr & query, const ContextPtr & context, QueryFlags flags);
+    /// Before the first element is committed. Throws NOT_IMPLEMENTED if one of them is about a database that is not in the catalog, or whose
+    /// tables are not.
+    static void checkRenameIsWithinCatalog(const ASTRenameQuery & query, const String & current_database);
     struct RenamedTables;
     /// One element of the query. Returns the version of the commit, nullopt if there was nothing to do.
     std::optional<Int32> renameTable(const ASTPtr & query, const ContextPtr & context, const RenamedTables & names, std::vector<UUID> & uuids);

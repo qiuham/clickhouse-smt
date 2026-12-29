@@ -1,3 +1,7 @@
+#include "config.h"
+
+#if CLICKHOUSE_CLOUD
+
 #include <gtest/gtest.h>
 
 #include <Core/ServerUUID.h>
@@ -6,15 +10,15 @@
 #include <Databases/registerDatabases.h>
 #include <IO/WriteHelpers.h>
 #include <Interpreters/DatabaseCatalog.h>
-#include <Interpreters/SharedCatalogAlter.h>
-#include <Interpreters/SharedCatalogApplier.h>
-#include <Interpreters/SharedCatalogCluster.h>
-#include <Interpreters/SharedCatalogDDL.h>
-#include <Interpreters/SharedCatalogEngines.h>
-#include <Interpreters/SharedCatalogLocalSlots.h>
-#include <Interpreters/SharedCatalogPublished.h>
-#include <Interpreters/SharedCatalogStartup.h>
-#include <Interpreters/SharedCatalogStateFetcher.h>
+#include <Interpreters/SharedCatalog/SharedCatalogAlter.h>
+#include <Interpreters/SharedCatalog/SharedCatalogApplier.h>
+#include <Interpreters/SharedCatalog/SharedCatalogCluster.h>
+#include <Interpreters/SharedCatalog/SharedCatalogDDL.h>
+#include <Interpreters/SharedCatalog/SharedCatalogEngines.h>
+#include <Interpreters/SharedCatalog/SharedCatalogLocalSlots.h>
+#include <Interpreters/SharedCatalog/SharedCatalogPublished.h>
+#include <Interpreters/SharedCatalog/SharedCatalogStartup.h>
+#include <Interpreters/SharedCatalog/SharedCatalogStateFetcher.h>
 #include <Interpreters/SharedDatabaseCatalog.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTExpressionList.h>
@@ -27,7 +31,7 @@
 #include <Storages/MemorySettings.h>
 #include <Storages/StorageMemory.h>
 #include <Storages/registerStorages.h>
-#include <Storages/SharedMergeTree/SharedCatalogTable.h>
+#include <Interpreters/SharedCatalog/SharedCatalogTable.h>
 #include <Storages/TableZnodeInfo.h>
 #include <Common/Exception.h>
 #include <Common/Macros.h>
@@ -1087,25 +1091,8 @@ protected:
         return object;
     }
 
-    /// TestKeeper gives ephemeral nodes the owner 1 while its session id is 0, so its lock checks never pass.
-    void stripLock(CatalogPlan::Target & target)
-    {
-        if (!target.lock)
-            return;
-        target.lock->detach();
-        zookeeper->tryRemove(target.lock->getPath());
-        target.lock.reset();
-    }
-
-    void stripLocks(CatalogPlan & plan)
-    {
-        for (auto & target : plan.targets)
-            stripLock(target);
-    }
-
     Int32 commit(CatalogPlan::Target target)
     {
-        stripLock(target);
         CatalogPlan plan;
         plan.targets.push_back(std::move(target));
         plan.history_seq = fetcher->getSnapshot().target->versions.last_seq;
@@ -1245,7 +1232,6 @@ TEST_F(SharedCatalogApplierTest, BlockedPublicationHoldsNothing)
         const auto intention = connection->store->beginObject(table->identity.uuid, table->record, *database);
         plan.targets.push_back(makeCatalogPromotion(intention.object, intention.lock, {}));
     }
-    stripLocks(plan);
     const auto version = connection->store->commit(std::move(plan)).version;
     fetcher->wake();
     sleepForMilliseconds(300);
@@ -1309,8 +1295,6 @@ TEST_F(SharedCatalogApplierTest, FailedCreationUnlocksTheUUID)
 
 TEST_F(SharedCatalogApplierTest, NothingIsToldBeforeEverythingIsLoaded)
 {
-    if (!std::getenv("SMT_TESTKEEPER_LOCK_TESTS"))
-        GTEST_SKIP() << "TestKeeper gives ephemeral nodes the owner 1 while its session id is 0, so the active check of writeProgress cannot pass";
     const auto zookeeper = connection->session->get();
     const auto path = connection->session->getPaths().replica("r1");
     /// The first version is written by the thread, not while the server is still loading.
@@ -1452,8 +1436,6 @@ TEST_F(SharedCatalogApplierTest, MemorySettingsAreCheckedBeforeTheCommit)
 /// The answer to the multi that has created the root was lost, and the query still has the record as it was before it.
 TEST_F(SharedCatalogApplierTest, FailureAfterAnUnknownRoot)
 {
-    if (!std::getenv("SMT_TESTKEEPER_LOCK_TESTS"))
-        GTEST_SKIP() << "TestKeeper gives ephemeral nodes the owner 1 while its session id is 0, so the lock check of createOwnedRoot cannot pass";
     const UUID uuid = makeUUID(8, 51);
     const auto table = makeTable(uuid, "unknown_root", database_uuid, "x UInt8", "SharedMergeTree");
     const auto zookeeper = connection->session->get();
@@ -1503,7 +1485,6 @@ TEST_F(SharedCatalogApplierTest, ViewWithInnerTableFromAnotherServer)
     CatalogPlan plan;
     plan.targets.push_back(makeCatalogPromotion(view_intention.object, view_intention.lock, {inner_uuid}));
     plan.targets.push_back(makeCatalogPromotion(inner_intention.object, inner_intention.lock, {}));
-    stripLocks(plan);
     const auto version = connection->store->commit(std::move(plan)).version;
     fetcher->wake();
     applier->waitForVersion(version, view_uuid, context);
@@ -1517,3 +1498,5 @@ TEST_F(SharedCatalogApplierTest, ViewWithInnerTableFromAnotherServer)
     ASSERT_EQ(views.size(), 1u);
     EXPECT_EQ(views.front().table_name, "view");
 }
+
+#endif

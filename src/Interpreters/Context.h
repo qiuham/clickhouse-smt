@@ -74,7 +74,7 @@ struct ContextSharedPart;
 struct SnapshotMountProvenance;
 struct SharedCatalogDDL;
 class SharedCatalogQueryNames;
-struct SharedCatalogQueryWaitState;
+class SharedCatalogQueryWaitState;
 class StatelessWorkersProvider;
 class SharedMergeTreeServerThread;
 class SnapshotDeadLockReclaimer;
@@ -768,7 +768,7 @@ protected:
     std::shared_ptr<const SharedCatalogDDL> shared_catalog_ddl;
     /// Of a SELECT, see SharedCatalogQueryNames. The copies of the context share it.
     std::shared_ptr<SharedCatalogQueryNames> shared_catalog_query_names;
-    /// Of a query with shared_catalog_wait_for_replicas: collected Catalog dependency version and target sets. Copies share it.
+    /// Of a query with `shared_catalog_wait_for_replicas`. The copies of the context share it.
     std::shared_ptr<SharedCatalogQueryWaitState> shared_catalog_query_wait;
 #endif
     std::optional<UUID> parent_table_uuid; /// See comment on setParentTable().
@@ -1277,8 +1277,10 @@ public:
     void keepSharedCatalogNames();
     void setSharedCatalogQueryNames(std::shared_ptr<SharedCatalogQueryNames> names) { shared_catalog_query_names = std::move(names); }
     const std::shared_ptr<SharedCatalogQueryNames> & getSharedCatalogQueryNames() const { return shared_catalog_query_names; }
-    void setSharedCatalogQueryWaitState(std::shared_ptr<SharedCatalogQueryWaitState> state) { shared_catalog_query_wait = std::move(state); }
-    const std::shared_ptr<SharedCatalogQueryWaitState> & getSharedCatalogQueryWaitState() const { return shared_catalog_query_wait; }
+    void setSharedCatalogQueryWaitState(std::shared_ptr<SharedCatalogQueryWaitState> state);
+    /// Sets it if there is none yet. Returns the one that is there now: several threads of a query may do it.
+    std::shared_ptr<SharedCatalogQueryWaitState> keepSharedCatalogQueryWaitState(std::shared_ptr<SharedCatalogQueryWaitState> state);
+    std::shared_ptr<SharedCatalogQueryWaitState> getSharedCatalogQueryWaitState() const;
     std::shared_ptr<StatelessWorkersProvider> getStatelessWorkersProvider() const;
     /// The server-wide threads of SharedMergeTree (PartsKillerThread, SnapshotCleanerThread): created when the first table asks
     /// for them, stopped and destroyed by the shutdown of the server (as the schedule pools).
@@ -1355,7 +1357,7 @@ public:
     IUserDefinedSQLObjectsStorage & getUserDefinedSQLObjectsStorage();
     void loadOrReloadUserDefinedExecutableFunctions(const Poco::Util::AbstractConfiguration & config);
 
-    /// Load driver definitions from configuration files matching `{user_defined_executable_function_drivers_config}` patterns.
+    /// Load driver definitions from configuration files matching `<user_defined_executable_function_drivers_config>` patterns.
     void loadUserDefinedExecutableFunctionDrivers(const Poco::Util::AbstractConfiguration & config) const;
 
     std::shared_ptr<IWorkloadEntityStorage> getWorkloadEntityStoragePtr() const;
@@ -1999,7 +2001,7 @@ public:
     /// Whether S3 access originating from user SQL must be denied the server's own ambient credentials
     /// (environment, IMDS/IRSA, ECS, instance profile, SSO, AWS config files, role_arn-based STS, and the
     /// GCP OAuth metadata service). Explicitly supplied credentials (in the query, or static keys in a
-    /// named collection or the server `{s3}` config) are unaffected.
+    /// named collection or the server `<s3>` config) are unaffected.
     /// True only in clickhouse-server with the `s3_allow_server_credentials_in_user_queries` setting
     /// disabled (the default). Always false in clickhouse-local, where the user is the operator.
     bool shouldRestrictUserQueryS3Credentials() const;

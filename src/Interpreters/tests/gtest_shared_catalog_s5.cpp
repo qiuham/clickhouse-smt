@@ -1,3 +1,7 @@
+#include "config.h"
+
+#if CLICKHOUSE_CLOUD
+
 #include <gtest/gtest.h>
 
 #include <Core/ServerUUID.h>
@@ -5,12 +9,12 @@
 #include <IO/WriteHelpers.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/DatabaseCatalog.h>
-#include <Interpreters/SharedCatalogDDL.h>
-#include <Interpreters/SharedCatalogGroups.h>
-#include <Interpreters/SharedCatalogLocalSlots.h>
-#include <Interpreters/SharedCatalogRemoval.h>
-#include <Interpreters/SharedCatalogState.h>
-#include <Interpreters/SharedCatalogStore.h>
+#include <Interpreters/SharedCatalog/SharedCatalogDDL.h>
+#include <Interpreters/SharedCatalog/SharedCatalogGroups.h>
+#include <Interpreters/SharedCatalog/SharedCatalogLocalSlots.h>
+#include <Interpreters/SharedCatalog/SharedCatalogRemoval.h>
+#include <Interpreters/SharedCatalog/SharedCatalogState.h>
+#include <Interpreters/SharedCatalog/SharedCatalogStore.h>
 #include <Storages/ColumnsDescription.h>
 #include <Storages/ConstraintsDescription.h>
 #include <Storages/MaterializedView/SharedCatalogRefresh.h>
@@ -209,6 +213,28 @@ TEST(SharedCatalogS5, RefreshReplacesTheInnerTable)
     EXPECT_TRUE(canRemoveCatalogObject(state, inner_uuid, NOW + 480));
     /// The view is dropped with its new inner table.
     EXPECT_EQ(makeCatalogDropTargets(state, view_uuid, 10, NOW).size(), 2u);
+}
+
+/// The settings of the groups may be changed while the new table is being filled.
+TEST(SharedCatalogS5, RefreshKeepsTheGroupSettingsOfTheTarget)
+{
+    tryRegisterFunctions();
+    auto state = makeState("a.t");
+    auto target = makeTable("t");
+    target.engine = "SharedMergeTree";
+    target.group_settings["g1"].emplace_back("table_readonly", Field(true));
+    auto refresh_table = makeRefreshTable();
+    refresh_table.engine = "SharedMergeTree";
+    refresh_table.group_settings["g2"].emplace_back("table_readonly", Field(true));
+    setObject(state, table_uuid, target);
+    setObject(state, refresh_uuid, refresh_table);
+    const auto targets = makeCatalogRefreshExchangeTargets(state, view_uuid, refresh_uuid, "t");
+    EXPECT_EQ(serializeReplicaGroupSettings(getAfter(targets, refresh_uuid).group_settings), serializeReplicaGroupSettings(target.group_settings));
+
+    /// RESET is not undone either.
+    target.group_settings.clear();
+    setObject(state, table_uuid, target);
+    EXPECT_TRUE(getAfter(makeCatalogRefreshExchangeTargets(state, view_uuid, refresh_uuid, "t"), refresh_uuid).group_settings.empty());
 }
 
 TEST(SharedCatalogS5, RefreshReplacesATableOfTheUser)
@@ -497,3 +523,5 @@ TEST(SharedCatalogS5, EveryStorageIsAnnouncedOnce)
     want(makeTable("renamed"));
     EXPECT_TRUE(slots.takeNewStorages().empty());
 }
+
+#endif

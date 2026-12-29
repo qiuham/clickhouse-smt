@@ -30,7 +30,7 @@
 #include <filesystem>
 
 #if CLICKHOUSE_CLOUD
-#include <Interpreters/SharedCatalogEngines.h>
+#include <Interpreters/SharedCatalog/SharedCatalogEngines.h>
 #include <Interpreters/SharedDatabaseCatalog.h>
 #include <Parsers/ASTFunction.h>
 #include <Storages/StorageProxy.h>

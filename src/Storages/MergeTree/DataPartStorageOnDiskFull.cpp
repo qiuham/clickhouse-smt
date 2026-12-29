@@ -4,7 +4,7 @@
 #include <Disks/SingleDiskVolume.h>
 #if CLICKHOUSE_CLOUD
 #include <Disks/DiskObjectStorage/MetadataStorages/Keeper/MetadataStorageFromKeeper.h>
-#include <Disks/DiskObjectStorage/MetadataStorages/getKeeperMetadataStorage.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/Keeper/getKeeperMetadataStorage.h>
 #endif
 #include <IO/PackedFilesReader.h>
 #include <IO/ReadBufferFromFileBase.h>

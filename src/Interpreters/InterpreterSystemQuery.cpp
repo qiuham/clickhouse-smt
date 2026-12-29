@@ -593,7 +593,7 @@ BlockIO InterpreterSystemQuery::execute()
             if (auto * cache = CompiledExpressionCacheFactory::instance().tryGetCache())
                 cache->clear();
             /// Drop the static CHJIT slots so persistent LLVM state (`TargetMachine`, `Subtarget`) is reclaimed too.
-            /// Each in-flight compile and each cache holder retains its own `shared_ptr{CHJIT}`, so
+            /// Each in-flight compile and each cache holder retains its own `shared_ptr<CHJIT>`, so
             /// concurrent operations are not affected: the actual CHJIT survives until every user
             /// has released its handle. After the cache->clear() above, the only remaining
             /// references are from any concurrent in-flight compile (which will produce a holder
@@ -2284,7 +2284,8 @@ bool InterpreterSystemQuery::trySyncReplica(StoragePtr table, SyncReplicaMode sy
     }
 #if CLICKHOUSE_CLOUD
     else if (auto * storage_shared = castStorage<StorageSharedMergeTree>(table, DeferredTable::Load).get())
-        storage_shared->syncReplica(sync_replica_mode, src_replicas);
+        storage_shared->syncReplica(sync_replica_mode, src_replicas,
+            static_cast<UInt64>(context_->getSettingsRef()[Setting::receive_timeout].totalMilliseconds()));
 #endif
     else
         return false;

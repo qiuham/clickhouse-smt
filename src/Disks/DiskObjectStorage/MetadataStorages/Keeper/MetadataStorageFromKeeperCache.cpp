@@ -7,7 +7,10 @@
 #include <Common/ProfileEvents.h>
 #include <Common/ZooKeeper/ZooKeeperIO.h>
 
+#include <algorithm>
 #include <filesystem>
+#include <string_view>
+#include <utility>
 
 namespace fs = std::filesystem;
 
@@ -30,6 +33,8 @@ namespace
 {
 constexpr UInt32 DESCRIPTION_FORMAT_VERSION = 1;
 constexpr UInt32 DESCRIPTION_FORMAT_VERSION_WITH_CHILDREN = 2;
+/// A vector for more items than this grows with what is really read.
+constexpr size_t MAX_RESERVE = 1024;
 }
 
 void MetadataStorageFromKeeperCache::configure(bool enabled_, UInt64 cleanup_interval_seconds_, bool full_directory_lists_)
@@ -39,27 +44,46 @@ void MetadataStorageFromKeeperCache::configure(bool enabled_, UInt64 cleanup_int
     cleanup_interval_seconds = cleanup_interval_seconds_;
     full_directory_lists = full_directory_lists_;
     clear();
-    hints_blocked = false;
 }
 
 void MetadataStorageFromKeeperCache::clear()
 {
     nodes.clear();
     children.clear();
+    /// The proofs of what was deleted or replaced go too.
+    if (!invalidated_paths.empty())
+        blockHintsLocked();
     invalidated_paths.clear();
     cached_objects.set(0);
     ++current_generation;
 }
 
+void MetadataStorageFromKeeperCache::blockHintsLocked()
+{
+    hints_blocked = true;
+    ++hints_block;
+}
+
 void MetadataStorageFromKeeperCache::blockHints()
 {
     std::lock_guard lock(mutex);
-    hints_blocked = true;
+    blockHintsLocked();
 }
 
-void MetadataStorageFromKeeperCache::unblockHints()
+std::optional<UInt64> MetadataStorageFromKeeperCache::getHintsBlock() const
 {
     std::lock_guard lock(mutex);
+    if (!enabled || !hints_blocked)
+        return {};
+    return hints_block;
+}
+
+void MetadataStorageFromKeeperCache::unblockHints(UInt64 block, int64_t zxid)
+{
+    std::lock_guard lock(mutex);
+    if (!hints_blocked || hints_block != block || zxid <= 0)
+        return;
+    hints_min_zxid = std::max(hints_min_zxid, zxid);
     hints_blocked = false;
 }
 
@@ -71,7 +95,7 @@ void MetadataStorageFromKeeperCache::noteInvalidated(const String & path)
         /// next fresh Keeper load instead.
         ProfileEvents::increment(ProfileEvents::MetadataFromKeeperCacheTooManyInvalidated);
         invalidated_paths.clear();
-        hints_blocked = true;
+        blockHintsLocked();
         return;
     }
     invalidated_paths.insert(path);
@@ -92,15 +116,6 @@ bool MetadataStorageFromKeeperCache::isHintBlocked(const String & path) const
         pos = path.rfind('/', pos - 1);
     }
     return invalidated_paths.contains("/");
-}
-
-bool MetadataStorageFromKeeperCache::hasNode(const String & path) const
-{
-    std::lock_guard lock(mutex);
-    if (!enabled)
-        return false;
-    auto it = nodes.find(path);
-    return it != nodes.end() && it->second.value.data.has_value();
 }
 
 UInt64 MetadataStorageFromKeeperCache::generation() const
@@ -152,7 +167,7 @@ bool MetadataStorageFromKeeperCache::putNodeFromHint(const String & path, Node n
     if (nodes.size() >= MAX_NODES)
         return false;
     /// A negative cache entry is never a proof that a file is gone; a hint may not create one (nor overwrite anything).
-    if (!node.data.has_value())
+    if (!node.data.has_value() || node.stat.czxid <= hints_min_zxid)
         return false;
     auto it = nodes.find(path);
     if (it != nodes.end())
@@ -176,6 +191,91 @@ bool MetadataStorageFromKeeperCache::putNodeFromHint(const String & path, Node n
     }
     nodes[path] = {std::move(node), static_cast<UInt64>(clock.elapsedSeconds())};
     cached_objects.set(nodes.size());
+    return true;
+}
+
+namespace
+{
+
+/// A list has no stat of its own: it belongs to this state of the directory only if the directory has as many children, and each of the
+/// names is there as a node of the directory.
+bool isListOfDirectory(const String & path, const Strings & names, const std::unordered_map<std::string_view, const MetadataStorageFromKeeperCache::Node *> & nodes)
+{
+    auto directory = nodes.find(path);
+    if (directory == nodes.end() || !directory->second->data->empty() || !std::cmp_equal(directory->second->stat.numChildren, names.size()))
+        return false;
+    return std::ranges::all_of(names, [&](const String & name) { return nodes.contains(path + "/" + name); });
+}
+
+}
+
+bool MetadataStorageFromKeeperCache::installSubtreeFromHint(
+    const String & path, int64_t root_czxid, const Nodes & list, const Children & lists)
+{
+    const String prefix = path + "/";
+    auto is_inside = [&](const String & node_path) { return node_path == path || node_path.starts_with(prefix); };
+
+    std::unordered_map<std::string_view, const Node *> hint;
+    for (const auto & [node_path, node] : list)
+    {
+        /// A negative entry is never a proof that a file is gone.
+        if (!is_inside(node_path) || !node.data.has_value() || node.stat.czxid < root_czxid || !hint.emplace(node_path, &node).second)
+            return false;
+    }
+    const auto root = hint.find(path);
+    if (root_czxid <= 0 || root == hint.end() || root->second->stat.czxid != root_czxid || !root->second->data->empty())
+        return false;
+
+    std::lock_guard lock(mutex);
+    if (!enabled || isHintBlocked(path) || root_czxid <= hints_min_zxid || nodes.size() + list.size() > MAX_NODES
+        || children.size() + lists.size() > MAX_LISTS)
+        return false;
+    /// Also what was invalidated below the path (a file of the part that was changed here).
+    if (auto it = invalidated_paths.lower_bound(prefix); it != invalidated_paths.end() && it->starts_with(prefix))
+        return false;
+
+    Strings to_erase;
+    for (const auto & [node_path, entry] : nodes)
+    {
+        if (!is_inside(node_path))
+            continue;
+        const auto & known = entry.value;
+        const auto it = hint.find(node_path);
+        if (!known.data.has_value())
+        {
+            /// This server saw that there is no such node; the next read of Keeper decides.
+            if (it != hint.end())
+                return false;
+            to_erase.push_back(node_path);
+            continue;
+        }
+        if (known.stat.czxid < root_czxid)
+        {
+            to_erase.push_back(node_path);   /// Of an older instance of the directory.
+            continue;
+        }
+        if (it == hint.end())
+            continue;
+        const auto & stat = it->second->stat;
+        if (stat.czxid < known.stat.czxid
+            || (stat.czxid == known.stat.czxid && (stat.version < known.stat.version || stat.mzxid < known.stat.mzxid
+                || stat.cversion < known.stat.cversion || stat.pzxid < known.stat.pzxid)))
+            return false;
+    }
+
+    for (const auto & node_path : to_erase)
+        nodes.erase(node_path);
+    std::erase_if(children, [&](const auto & entry) { return is_inside(entry.first); });
+    const auto now = static_cast<UInt64>(clock.elapsedSeconds());
+    for (const auto & [node_path, node] : list)
+        nodes[node_path] = {node, now};
+    if (full_directory_lists)
+        for (const auto & [directory, names] : lists)
+            if (is_inside(directory) && isListOfDirectory(directory, names, hint))
+                children[directory] = {names, now};
+    cached_objects.set(nodes.size());
+    /// A slow read that began before must not put an older instance over it.
+    ++current_generation;
     return true;
 }
 
@@ -218,7 +318,8 @@ bool MetadataStorageFromKeeperCache::putChildrenFromHint(const String & path, St
     if (children.contains(path))
         return false;
     auto dir = nodes.find(path);
-    if (dir == nodes.end() || !dir->second.value.data.has_value() || !dir->second.value.data->empty())
+    if (dir == nodes.end() || !dir->second.value.data.has_value() || !dir->second.value.data->empty()
+        || dir->second.value.stat.czxid <= hints_min_zxid)
         return false;
     children[path] = {std::move(list), static_cast<UInt64>(clock.elapsedSeconds())};
     return true;
@@ -269,8 +370,8 @@ void MetadataStorageFromKeeperCache::drop()
 {
     std::lock_guard lock(mutex);
     clear();
-    /// Entries of the previous session must not come back through a hint until a fresh Keeper load.
-    hints_blocked = true;
+    /// Entries of the previous session must not come back through a hint.
+    blockHintsLocked();
 }
 
 void MetadataStorageFromKeeperCache::refresh(UInt64 not_sooner_than_milliseconds)
@@ -291,7 +392,7 @@ void MetadataStorageFromKeeperCache::removeExpired()
     std::erase_if(children, [&](const auto & entry) { return expired(entry.second.inserted_at_seconds); });
 }
 
-bool MetadataStorageFromKeeperCache::exportSubtree(const String & path, Nodes & out_nodes, Children & out_children) const
+bool MetadataStorageFromKeeperCache::exportSubtree(const String & path, int64_t root_czxid, Nodes & out_nodes, Children & out_children) const
 {
     /// Hard-linked files refer to a link record outside the subtree (a cache miss there makes the receiver read Keeper
     /// once); the exported nodes are only real cached Keeper node values, never synthesized records.
@@ -299,24 +400,28 @@ bool MetadataStorageFromKeeperCache::exportSubtree(const String & path, Nodes & 
     if (!enabled)
         return false;
     auto root_it = nodes.find(path);
-    if (root_it == nodes.end() || !root_it->second.value.data.has_value())
+    if (root_it == nodes.end() || !root_it->second.value.data.has_value() || !isFresh(root_it->second.inserted_at_seconds)
+        || root_it->second.value.stat.czxid != root_czxid)
         return false;
     const String prefix = path + "/";
     out_nodes.clear();
     out_children.clear();
+    std::unordered_map<std::string_view, const Node *> exported;
     for (const auto & [node_path, entry] : nodes)
     {
         if (node_path != path && !node_path.starts_with(prefix))
             continue;
-        if (!isFresh(entry.inserted_at_seconds))
+        /// The entries expire one by one: next to a root that was read again there can be nodes of the instance before it.
+        if (!isFresh(entry.inserted_at_seconds) || !entry.value.data.has_value() || entry.value.stat.czxid < root_czxid)
             continue;
         out_nodes.emplace_back(node_path, entry.value);
+        exported.emplace(node_path, &entry.value);
     }
     for (const auto & [dir_path, entry] : children)
     {
         if (dir_path != path && !dir_path.starts_with(prefix))
             continue;
-        if (!isFresh(entry.inserted_at_seconds))
+        if (!isFresh(entry.inserted_at_seconds) || !isListOfDirectory(dir_path, entry.value, exported))
             continue;
         out_children.emplace_back(dir_path, entry.value);
     }
@@ -343,54 +448,9 @@ String MetadataStorageFromKeeperCache::serialize(const Nodes & list)
 
 MetadataStorageFromKeeperCache::Nodes MetadataStorageFromKeeperCache::deserialize(const String & data)
 {
-    ReadBufferFromString in(data);
-    UInt32 version = 0;
-    readIntBinary(version, in);
-    if (version != DESCRIPTION_FORMAT_VERSION && version != DESCRIPTION_FORMAT_VERSION_WITH_CHILDREN)
-        throw Exception(ErrorCodes::UNKNOWN_FORMAT, "Unknown version {} of a Keeper metadata cache update", version);
-
-    size_t count = 0;
-    readVarUInt(count, in);
-    if (count > MAX_NODES)
-        throw Exception(ErrorCodes::UNKNOWN_FORMAT, "Too many nodes in a Keeper metadata cache update: {}", count);
     Nodes list;
-    list.reserve(count);
-    for (size_t i = 0; i < count; ++i)
-    {
-        String path;
-        readStringBinary(path, in);
-        bool exists = false;
-        readBinary(exists, in);
-        Node node;
-        if (exists)
-        {
-            node.data.emplace();
-            readStringBinary(*node.data, in);
-            Coordination::read(node.stat, in);
-        }
-        list.emplace_back(std::move(path), std::move(node));
-    }
-    if (version == DESCRIPTION_FORMAT_VERSION_WITH_CHILDREN)
-    {
-        size_t children_count = 0;
-        readVarUInt(children_count, in);
-        if (children_count > MAX_LISTS)
-            throw Exception(ErrorCodes::UNKNOWN_FORMAT, "Too many directory lists in a Keeper metadata cache update: {}", children_count);
-        for (size_t i = 0; i < children_count; ++i)
-        {
-            String path;
-            readStringBinary(path, in);
-            size_t names_count = 0;
-            readVarUInt(names_count, in);
-            if (names_count > MAX_NODES)
-                throw Exception(ErrorCodes::UNKNOWN_FORMAT, "Too many names in a Keeper metadata cache directory list: {}", names_count);
-            for (size_t j = 0; j < names_count; ++j)
-            {
-                String name;
-                readStringBinary(name, in);
-            }
-        }
-    }
+    Children lists;
+    deserializeDescription(data, list, lists);
     return list;
 }
 
@@ -428,49 +488,57 @@ void MetadataStorageFromKeeperCache::deserializeDescription(const String & data,
     if (version != DESCRIPTION_FORMAT_VERSION && version != DESCRIPTION_FORMAT_VERSION_WITH_CHILDREN)
         throw Exception(ErrorCodes::UNKNOWN_FORMAT, "Unknown version {} of a Keeper metadata cache update", version);
 
-    size_t count = 0;
-    readVarUInt(count, in);
+    /// The numbers come from another server: nothing is allocated for more items than the input can hold.
+    auto read_count = [&in](size_t min_item_size)
+    {
+        size_t count = 0;
+        readVarUInt(count, in);
+        if (count > in.available() / min_item_size)
+            throw Exception(ErrorCodes::UNKNOWN_FORMAT, "A Keeper metadata cache update of {} items has only {} bytes left", count, in.available());
+        return count;
+    };
+    const size_t count = read_count(/*min_item_size=*/ 2);
     if (count > MAX_NODES)
         throw Exception(ErrorCodes::UNKNOWN_FORMAT, "Too many nodes in a Keeper metadata cache update: {}", count);
     nodes_out.clear();
     children_out.clear();
-    nodes_out.reserve(count);
+    nodes_out.reserve(std::min(count, MAX_RESERVE));
     for (size_t i = 0; i < count; ++i)
     {
         String path;
-        readStringBinary(path, in);
+        readStringBinary(path, in, data.size());
         bool exists = false;
         readBinary(exists, in);
         Node node;
         if (exists)
         {
             node.data.emplace();
-            readStringBinary(*node.data, in);
+            readStringBinary(*node.data, in, data.size());
             Coordination::read(node.stat, in);
         }
         nodes_out.emplace_back(std::move(path), std::move(node));
     }
     if (version == DESCRIPTION_FORMAT_VERSION_WITH_CHILDREN && !in.eof())
     {
-        size_t children_count = 0;
-        readVarUInt(children_count, in);
+        const size_t children_count = read_count(/*min_item_size=*/ 2);
         if (children_count > MAX_LISTS)
             throw Exception(ErrorCodes::UNKNOWN_FORMAT, "Too many directory lists in a Keeper metadata cache update: {}", children_count);
-        children_out.reserve(children_count);
+        children_out.reserve(std::min(children_count, MAX_RESERVE));
         for (size_t i = 0; i < children_count; ++i)
         {
             String path;
-            readStringBinary(path, in);
-            size_t names_count = 0;
-            readVarUInt(names_count, in);
+            readStringBinary(path, in, data.size());
+            const size_t names_count = read_count(/*min_item_size=*/ 1);
             if (names_count > MAX_NODES)
                 throw Exception(ErrorCodes::UNKNOWN_FORMAT, "Too many names in a Keeper metadata cache directory list: {}", names_count);
-            Strings names(names_count);
-            for (auto & name : names)
-                readStringBinary(name, in);
+            Strings names;
+            names.reserve(std::min(names_count, MAX_RESERVE));
+            for (size_t j = 0; j < names_count; ++j)
+                readStringBinary(names.emplace_back(), in, data.size());
             children_out.emplace_back(std::move(path), std::move(names));
         }
     }
+    assertEOF(in);
 }
 
 }

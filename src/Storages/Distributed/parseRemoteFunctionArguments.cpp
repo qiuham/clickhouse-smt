@@ -18,9 +18,8 @@
 #include <Core/Defines.h>
 #include <Core/Settings.h>
 #if CLICKHOUSE_CLOUD
-#include <Interpreters/DatabaseCatalog.h>
-#include <Interpreters/SharedCatalogPublished.h>
-#include <Interpreters/SharedCatalogQueryVersions.h>
+#include <Interpreters/SharedCatalog/SharedCatalogQueryDependencies.h>
+#include <Interpreters/SharedCatalog/SharedCatalogQueryVersions.h>
 #include <Interpreters/SharedDatabaseCatalog.h>
 #endif
 
@@ -30,7 +29,6 @@ namespace DB
 namespace Setting
 {
     extern const SettingsUInt64 table_function_remote_max_addresses;
-    extern const SettingsBool shared_catalog_wait_for_replicas;
 }
 
 namespace ErrorCodes
@@ -400,35 +398,13 @@ ParsedRemoteFunctionArguments parseRemoteFunctionArguments(
     result.remote_table_id.table_name = table;
 
 #if CLICKHOUSE_CLOUD
-    if (name == "clusterAllReplicas" && !cluster_name.empty() && !remote_table_function_ptr
-        && context->getSettingsRef()[Setting::shared_catalog_wait_for_replicas] && SharedDatabaseCatalog::initialized())
-    {
-        if (const auto state = context->getSharedCatalogQueryWaitState())
-        {
-            const auto catalog_cluster = SharedDatabaseCatalog::instance().getCluster(cluster_name);
-            const auto base_cluster = context->getCluster(cluster_name);
-            if (catalog_cluster && base_cluster == catalog_cluster)
-            {
-                bool target_in_catalog = false;
-                const auto snapshot = DatabaseCatalog::instance().getSharedCatalogSnapshot();
-                if (snapshot && snapshot->names)
-                {
-                    if (const auto db_it = snapshot->names->databases.find(result.remote_table_id.database_name);
-                        db_it != snapshot->names->databases.end())
-                    {
-                        if (const auto tables_it = snapshot->names->tables.find(db_it->second);
-                            tables_it != snapshot->names->tables.end() && tables_it->second.contains(result.remote_table_id.table_name))
-                            target_in_catalog = true;
-                    }
-                }
-                if (target_in_catalog && cluster && cluster != base_cluster)
-                {
-                    state->setRequiredVersion(snapshot->versions.version);
-                    state->addClusterAllReplicasCluster(cluster);
-                }
-            }
-        }
-    }
+    /// Only over the cluster of the catalog itself, not over a configured one with the same name.
+    if (const auto state = context->getSharedCatalogQueryWaitState();
+        state && name == "clusterAllReplicas" && SharedDatabaseCatalog::initialized()
+        && SharedDatabaseCatalog::instance().getCluster(cluster_name) == context->getCluster(cluster_name)
+        && (remote_table_function_ptr ? requireCatalogObjectsOfQuery(context, remote_table_function_ptr)
+                                      : requireCatalogTable(context, result.remote_table_id)))
+        state->addClusterAllReplicasCluster(cluster);
 #endif
 
     for (size_t i = 0; i < args.size(); ++i)

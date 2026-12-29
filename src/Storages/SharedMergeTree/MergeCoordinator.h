@@ -40,14 +40,14 @@ inline bool refusalStillInEffect(
   * among the replicas (the workers); a worker asks for its merges and claims them in Keeper as way A does. An assignment is
   * not a right to write: the claim in Keeper decides (a late assignment of an old coordinator fails there).
   *
-  * Election [推断] (as the old leader election of RMT, LeaderElection.h): an ephemeral sequential node
+  * Election [inferred] (as the old leader election of RMT, LeaderElection.h): an ephemeral sequential node
   * `{table}/merge_coordinator/leader-` per replica whose tasks are activated, valued with the replica name; the smallest is
   * the coordinator. The term of a coordinator is the czxid of its node.
   *
   * The coordinator keeps its state in memory only (a new coordinator starts from Keeper): merges prepared (selected, not
   * assigned), merges assigned to a worker (sent or not yet), and what the workers reported. Official: the settings
   * `shared_merge_tree_merge_coordinator_*`, the events `CoordinatedMergesMergeCoordinator*` and the metrics
-  * `CoordinatedMergesCoordinator*`; the rest is [推断] (design step 6 report).
+  * `CoordinatedMergesCoordinator*`; the rest is [inferred] (design step 6 report).
   */
 class MergeCoordinator
 {

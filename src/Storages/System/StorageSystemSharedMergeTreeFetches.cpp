@@ -1,3 +1,7 @@
+#include "config.h"
+
+#if CLICKHOUSE_CLOUD
+
 #include <Storages/System/StorageSystemSharedMergeTreeFetches.h>
 
 #include <Storages/System/forEachSharedMergeTree.h>
@@ -46,3 +50,5 @@ void StorageSystemSharedMergeTreeFetches::fillData(MutableColumns & res_columns,
 }
 
 }
+
+#endif

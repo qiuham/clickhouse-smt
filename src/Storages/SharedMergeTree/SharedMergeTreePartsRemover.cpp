@@ -3,12 +3,12 @@
 #include <Storages/StorageSharedMergeTree.h>
 #include <Storages/SharedMergeTree/OutdatedPartsQuorumThread.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeTableRemoval.h>
-#include <Storages/SharedMergeTree/KeeperMultiRead.h>
+#include <Common/ZooKeeper/KeeperMultiRead.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Disks/DiskCommitTransactionOptions.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/Keeper/MetadataStorageFromKeeper.h>
-#include <Disks/DiskObjectStorage/MetadataStorages/getKeeperMetadataStorage.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/Keeper/getKeeperMetadataStorage.h>
 #include <Interpreters/Context.h>
 #include <Core/ServerSettings.h>
 #include <Common/CurrentMetrics.h>
@@ -216,12 +216,32 @@ SharedMergeTreeServerThread::PartJobs SharedMergeTreePartsRemover::collect(Kind 
     auto zookeeper = storage.getZooKeeper();
     const String parent = fs::path(storage.zookeeper_path) / (kind == Kind::Condemned ? "condemned_parts" : "snapshot_parts");
 
-    if (kind == Kind::Condemned)
+    /// At most `shared_merge_tree_max_replicas_for_parts_deletion` replicas of the table: the rendezvous hash of the table
+    /// and the replica name (upstream text of `snapshot_cleaner_max_replicas`; the table is its Keeper path, the same on
+    /// every replica), over the active replicas read now. The snapshot cleaner has no such setting of its own here, it uses this one.
+    const size_t max_replicas = (*storage.getSettings())[MergeTreeSetting::shared_merge_tree_max_replicas_for_parts_deletion];
+    if (kind == Kind::Snapshot)
     {
-        /// At most `shared_merge_tree_max_replicas_for_parts_deletion` replicas of the table: the rendezvous hash of the table
-        /// and the replica name (upstream text of `snapshot_cleaner_max_replicas`; the table is its Keeper path, the same on
-        /// every replica), over the active replicas read now.
-        const size_t max_replicas = (*storage.getSettings())[MergeTreeSetting::shared_merge_tree_max_replicas_for_parts_deletion];
+        Coordination::Stat parent_stat;
+        if (!zookeeper->exists(parent, &parent_stat) || parent_stat.numChildren == 0)
+            return jobs;
+        /// Only among the replicas whose server runs the cleaner (`snapshot_cleaner_period` can be 0 on some): they say so by a flag. This
+        /// one does run it, whether its flag is there yet or not.
+        const Strings active = storage.getActiveReplicas(zookeeper);
+        Strings flags;
+        for (const auto & replica : active)
+            flags.push_back(fs::path(storage.zookeeper_path) / "replicas" / replica / "flags" / REPLICA_FLAG_SNAPSHOT_CLEANER);
+        const auto stats = existsInBatches(zookeeper, flags);
+        Strings cleaners;
+        for (size_t i = 0; i < active.size(); ++i)
+            if (stats[i].error == Coordination::Error::ZOK || active[i] == storage.replica_name)
+                cleaners.push_back(active[i]);
+        const auto rank = SharedMergeTreeReplicaSet::getRendezvousRank(storage.zookeeper_path, cleaners, storage.replica_name);
+        if (!rank || *rank >= max_replicas)
+            return jobs;
+    }
+    else
+    {
         Strings active = storage.getActiveReplicas(zookeeper);
         const auto rank = SharedMergeTreeReplicaSet::getRendezvousRank(storage.zookeeper_path, active, storage.replica_name);
         if (!rank || *rank >= max_replicas)
@@ -269,7 +289,19 @@ SharedMergeTreeServerThread::PartJobs SharedMergeTreePartsRemover::collect(Kind 
         storage.condemned_leftovers.markTried(tried, round);
     }
     else
+    {
+        /// A big snapshot that is unlocked leaves many records at once, and those still locked stay for long. So a batch of the same size
+        /// as above, each time from where the previous one ended. (Keeper has no paged listing: the names are listed all.)
         names = zookeeper->getChildren(parent);
+        const size_t limit = std::max<size_t>(1, server_settings[ServerSetting::parts_killer_max_condemned_parts_per_batch]);
+        if (names.size() > limit)
+        {
+            std::sort(names.begin(), names.end());
+            std::rotate(names.begin(), std::ranges::upper_bound(names, storage.snapshot_parts_cursor), names.end());
+            names.resize(limit);
+            storage.snapshot_parts_cursor = names.back();
+        }
+    }
     std::sort(names.begin(), names.end());
 
     Strings paths;

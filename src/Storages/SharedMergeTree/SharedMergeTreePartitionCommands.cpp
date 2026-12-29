@@ -2,7 +2,7 @@
 
 #include <Storages/SharedMergeTree/CommittedStatement.h>
 #include <Storages/SharedMergeTree/DatabaseDDLOperations.h>
-#include <Storages/SharedMergeTree/KeeperMultiRead.h>
+#include <Common/ZooKeeper/KeeperMultiRead.h>
 #include <Storages/SharedMergeTree/OutdatedPartsQuorumThread.h>
 #include <Storages/SharedMergeTree/ReduceBlockingPartsTask.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
@@ -75,6 +75,7 @@ namespace FailPoints
     extern const char smt_commit_write_zk_fail_before_op[];
     extern const char smt_commit_write_zk_fail_after_op[];
     extern const char smt_clone_partition_pause_before_commit[];
+    extern const char smt_restore_attach_retry[];
     extern const char smt_write_barrier_pause_before_send[];
 }
 
@@ -1009,17 +1010,29 @@ std::optional<PartitionCommandResultInfo> StorageSharedMergeTree::attachSharedPa
             throw;
         }
 
+        /// As every publish of a part (SharedMergeTreeAlterHistory): no part of a structure version whose ALTER entries may be gone. The
+        /// node is read before the entries and checked in the multi: a truncation that begins meanwhile makes this attempt start again.
+        const String history_path = fs::path(zookeeper_path) / "alter_history";
+        Coordination::Stat history_stat;
+        const auto history = SharedMergeTreeAlterHistory::parse(zookeeper->get(history_path, &history_stat));
+        if (attach_metadata_version < history.closed)
+            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+                "Cannot execute {}: the part in {} has the structure version {}, and the ALTERs up to the version {} that dropped, renamed or "
+                "changed something in the table are not kept any more, so it is not known how to read the part. Attach it to a table with the "
+                "structure it was detached from, and insert its data into this one from there",
+                what, source_dir, attach_metadata_version, history.closed);
+
         PartRecord record;
         record.metadata_version = attach_metadata_version;
+        record.generation = makePartGeneration();
         const String record_path = fs::path(zookeeper_path) / "parts" / partition_id / target.name;
         OutcomeCheck check{.versioned = {alter_version}, .locks = {target.lock_ref}, .instances = {}, .proof_records = {record_path}};
         Coordination::Requests ops;
         ops.emplace_back(setVersioned(alter_version));
         ops.emplace_back(checkStructureVersion(*this, metadata_snapshot));
+        ops.emplace_back(makeCheckStatRequest(history_path, history_stat.version, history_stat.czxid));
         /// An older part needs the ALTER entries above its version for its conversions: each one that exists now is checked
-        /// (instance and version) in the same multi, so the ALTER truncation (a versioned Remove) and this publish exclude each
-        /// other; one changed meanwhile (truncated or killed) stops the ATTACH (stateless fix plan item 15). An entry that is
-        /// already gone is a known limit, as for RMT.
+        /// (instance and version) in the same multi; one changed meanwhile (killed) stops the ATTACH (stateless fix plan item 15).
         const size_t alter_entries_begin = ops.size();
         if (attach_metadata_version < metadata_snapshot->getMetadataVersion())
         {
@@ -1027,7 +1040,7 @@ std::optional<PartitionCommandResultInfo> StorageSharedMergeTree::attachSharedPa
             Strings entry_paths;
             for (const auto & name : zookeeper->getChildren(mutations_path))
                 entry_paths.push_back(mutations_path / name);
-            auto entries = zookeeper->tryGet(entry_paths);
+            const auto entries = tryGetInBatches(zookeeper, entry_paths);
             for (size_t i = 0; i < entry_paths.size(); ++i)
             {
                 if (entries[i].error == Coordination::Error::ZNONODE)
@@ -1046,6 +1059,19 @@ std::optional<PartitionCommandResultInfo> StorageSharedMergeTree::attachSharedPa
         ops.emplace_back(zkutil::makeCreateRequest(record_path, record.toString(writesKeeperPartsExtraData()), zkutil::CreateMode::Persistent));
         removeLock(ops, target.lock_ref);
         notify(ops, *this, partition_id);
+
+        /// As replicated_merge_tree_restore_attach_retry in ReplicatedMergeTreeSink: the first attempt to attach a restored part (it has no
+        /// query context) is not applied, and the part is attached by the next one.
+        bool is_attempt_lost = false;
+        if (!query_context)
+        {
+            fiu_do_on(FailPoints::smt_restore_attach_retry, { is_attempt_lost = true; });
+        }
+        if (is_attempt_lost)
+        {
+            countRetry();
+            continue;
+        }
 
         std::optional<size_t> failed_op;
         auto code = commitCommand(*this, what, transaction, ops, check, [&]{ target.lock->assumeUnlocked(); }, &failed_op);
@@ -1460,6 +1486,8 @@ void StorageSharedMergeTree::dropPart(const String & part_name, bool detach, Con
 void StorageSharedMergeTree::forgetPartition(const ASTPtr & partition, ContextPtr query_context)
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::forgetPartition");
+    /// Also `table_readonly`: MergeTreeData::alterPartition() does not name this command among those it refuses for such a table.
+    assertNotReadonly();
     assertWritable(*this);
     const String partition_id = getPartitionIDFromQuery(partition, query_context);
     const fs::path table_path = zookeeper_path;
@@ -1863,6 +1891,7 @@ bool StorageSharedMergeTree::replacePartitionFromById(
             PartRecord record;
             record.metadata_version = same_table
                 ? PartRecord::parse(source_part.record).metadata_version : structures.target->getMetadataVersion();
+            record.generation = makePartGeneration();
             const String record_path = fs::path(zookeeper_path) / "parts" / partition_id / target.name;
             check.addInstance(fs::path(zookeeper_path) / "block_numbers" / partition_id, target.partition_czxid, ops);
             ops.emplace_back(zkutil::makeCreateRequest(record_path, record.toString(writesKeeperPartsExtraData()), zkutil::CreateMode::Persistent));
@@ -1927,6 +1956,10 @@ void StorageSharedMergeTree::movePartitionToTable(const StoragePtr & dest_table,
     auto dest = castStorage<StorageSharedMergeTree>(dest_table, DeferredTable::Load);
     if (!dest)
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The destination table of MOVE PARTITION is not a SharedMergeTree table");
+    /// Two replicas of one table on this server: its parts are in both already. (The multi would set the same version twice and never pass.)
+    if (dest->zookeeper_path == zookeeper_path && dest->table_czxid == table_czxid)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Cannot move a partition of {} to {}: they are replicas of the same table {}",
+            getStorageID().getNameForLogs(), dest->getStorageID().getNameForLogs(), zookeeper_path);
     assertHardlinkCloningAllowed(*this, "MOVE PARTITION");
     assertHardlinkCloningAllowed(*dest, "MOVE PARTITION");
 
@@ -2020,6 +2053,7 @@ void StorageSharedMergeTree::movePartitionToTable(const StoragePtr & dest_table,
                 MergeTreePartInfo::fromPartName(target.name, dest->format_version));
             PartRecord record;
             record.metadata_version = structures.target->getMetadataVersion();
+            record.generation = dest->makePartGeneration();
             const String record_path = fs::path(dest->zookeeper_path) / "parts" / partition_id / target.name;
             check.addInstance(fs::path(dest->zookeeper_path) / "block_numbers" / partition_id, target.partition_czxid, ops);
             ops.emplace_back(zkutil::makeCreateRequest(record_path, record.toString(dest->writesKeeperPartsExtraData()), zkutil::CreateMode::Persistent));

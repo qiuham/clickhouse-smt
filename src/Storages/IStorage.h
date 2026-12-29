@@ -749,8 +749,10 @@ public:
     /// NOTE: may not be equivalent to !getDataPaths().empty()
     virtual bool storesDataOnDisk() const { return false; }
 
+#if CLICKHOUSE_CLOUD
     /// The settings that the replica group of this server has for the table instead of the ones in its definition (Shared Catalog).
     virtual SettingsChanges getLocalGroupSettings() const { return {}; }
+#endif
 
     /// Returns data paths if storage supports it, empty vector otherwise.
     virtual Strings getDataPaths() const { return {}; }

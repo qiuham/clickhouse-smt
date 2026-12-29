@@ -169,17 +169,19 @@ void SharedMergeTreePartsUpdateLeader::resetState(bool release_node)
 }
 
 void SharedMergeTreePartsUpdateLeader::onLeaderViewUpdated(
+    const Generation & round_generation, int64_t round_replica_generation,
     UInt64 round_id, int64_t view_zxid, Int32 alter_partition_version,
     UInt64 listing_round, const VirtualParts::Partitions & partitions, const std::set<String> & incomplete, bool complete)
 {
     std::lock_guard lock(mutex);
-    if (!started.load() || !generation.valid())
+    if (!started.load() || !generation.valid() || generation != round_generation
+        || storage.replica_generation.load() != round_replica_generation)
         return;
     auto next = std::make_shared<Snapshot>();
     next->valid = true;
     next->complete = complete;
     next->generation = generation;
-    next->replica_generation = storage.replica_generation.load();
+    next->replica_generation = round_replica_generation;
     next->round_id = round_id;
     next->listing_round = listing_round;
     next->view_zxid = view_zxid;
@@ -462,7 +464,7 @@ void SharedMergeTreePartsUpdateLeader::run()
             resetState(/*release_node=*/ false);
     }
     /// The recheck period plus a jitter in [0, random_add] seconds, both inclusive (MergeTreeSettings.cpp:1577-1581), in
-    /// milliseconds; at least 200 ms, so that a period and a jitter of 0 are not a busy loop [推断: the minimum of
+    /// milliseconds; at least 200 ms, so that a period and a jitter of 0 are not a busy loop [inferred: the minimum of
     /// shared_merge_tree_replica_set_max_lifetime_seconds]. Saturating arithmetic: the settings are plain numbers, so the
     /// * 1000 and the + jitter may overflow.
     const UInt64 period_seconds = (*settings)[MergeTreeSetting::shared_merge_tree_leader_update_period_seconds];
@@ -486,9 +488,14 @@ bool SharedMergeTreePartsUpdateLeader::update()
 {
     auto zookeeper = storage.getZooKeeper();
     const auto settings = storage.getSettings();
-    /// 0 is 0: the full flow still runs (it removes our own old node), but no leader is created.
     const size_t per_az = (*settings)[MergeTreeSetting::shared_merge_tree_max_parts_update_leaders_per_az];
     const size_t total = (*settings)[MergeTreeSetting::shared_merge_tree_max_parts_update_leaders_in_total];
+    /// 0 is 0: no leader. Only our own node from before the setting was changed is removed, nothing is written for an election.
+    if (per_az == 0 || total == 0)
+    {
+        resetState(/*release_node=*/ true);
+        return false;
+    }
 
     const fs::path root = fs::path(storage.zookeeper_path) / "parts_update_leaders";
     const fs::path az_path = root / availability_zone;

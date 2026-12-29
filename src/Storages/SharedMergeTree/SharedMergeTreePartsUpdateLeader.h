@@ -23,7 +23,7 @@ class StorageSharedMergeTree;
 /** The parts-update leader election and the view snapshot it serves (design 5.10, step 11).
   *
   * The official settings give the limits and the recheck period (30 + random 0..10 s); the node layout
-  * `parts_update_leaders/<az>/leader-NNNNNN` and the protocol below are [推断].
+  * `parts_update_leaders/<az>/leader-NNNNNN` and the protocol below are [inferred].
   *
   * A leader node is ephemeral and its value carries the replica name, the `is_active` generation of the replica and the
   * protocol version. Only a replica that sees a free slot creates a node; the deterministic global order (AZ name, then
@@ -97,8 +97,10 @@ public:
     const String & getAvailabilityZone() const { return availability_zone; }
 
     /// Called by the parts updater after a direct Keeper round of this leader. Marks the leader serving once a complete view
-    /// was read.
-    void onLeaderViewUpdated(UInt64 round_id, int64_t view_zxid, Int32 alter_partition_version,
+    /// was read. `round_generation`, `round_replica_generation`: of this replica when the round began; the view of a round that began
+    /// under another leadership is dropped.
+    void onLeaderViewUpdated(const Generation & round_generation, int64_t round_replica_generation,
+        UInt64 round_id, int64_t view_zxid, Int32 alter_partition_version,
         UInt64 listing_round, const VirtualParts::Partitions & partitions, const std::set<String> & incomplete, bool complete);
 
     /// The snapshot to answer a request with the required lower bound: if the required zxid is ahead of this leader's view,

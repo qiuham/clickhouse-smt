@@ -15,6 +15,7 @@
 #include <Common/ProfileEvents.h>
 #include <Common/FailPoint.h>
 #include <Common/ZooKeeper/KeeperException.h>
+#include <Common/ZooKeeper/KeeperMultiRead.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Common/logger_useful.h>
 #include <Common/escapeForFileName.h>
@@ -93,6 +94,8 @@ constexpr UInt64 DEFAULT_CACHE_CLEANUP_INTERVAL_SEC = 60;
 constexpr UInt64 DEFAULT_DELETED_OBJECTS_DELAY_SEC = 60;
 constexpr UInt64 DEFAULT_CLEANUP_INTERVAL_SEC = 30;
 constexpr UInt64 DEFAULT_OLD_TRANSACTIONS_DELAY_SEC = 60;
+/// See finalizeBlobsLists().
+constexpr UInt64 BLOBS_LIST_REMOVAL_RESERVE = 64 * 1024;
 constexpr std::string_view BLOB_MANAGER_NODE = "_blob_manager";
 constexpr std::string_view PENDING_COPIES_NODE = "pending_copies";
 constexpr std::string_view TRANSACTIONS_NODE = "_transactions";
@@ -720,7 +723,7 @@ void MetadataStorageFromKeeper::cleanupOldTransactions()
         static_cast<Int64>(old_transactions_delay_sec.load()) * 1000, 2 * static_cast<Int64>(zookeeper->getSessionTimeoutMS()));
 
     size_t removed = 0;
-    const size_t read_batch = KeeperBlobManager::multiReadBatch(*zookeeper, children.size(), transactions_path.size() + 40);
+    const size_t read_batch = multiReadBatch(*zookeeper, children.size(), transactions_path.size() + 40);
     for (size_t begin = 0; begin < children.size(); begin += read_batch)
     {
         Strings paths;
@@ -870,7 +873,7 @@ void listSubtreePostOrderImpl(
         return;
     /// Read in pieces that fit into one request of this client (a wide part has thousands of files): the page size of the
     /// multi-read, also bounded by the request size limit.
-    const size_t piece = KeeperBlobManager::multiReadBatch(*zookeeper, nodes.size(), dir_node.size() + 64);
+    const size_t piece = multiReadBatch(*zookeeper, nodes.size(), dir_node.size() + 64);
     std::vector<bool> exists(nodes.size(), false);
     std::vector<bool> empty(nodes.size(), false);
     for (size_t begin = 0; begin < nodes.size(); begin += piece)
@@ -1142,7 +1145,7 @@ uint32_t MetadataStorageFromKeeper::getHardlinkCount(const std::string & path) c
     if (!resolved.view)
         return readRecord(path)->ref_count;
 
-    /// A file of a `blobs.list` part: the other parts that hold its object (refcount n - 1, no counter: 0) [推断], as
+    /// A file of a `blobs.list` part: the other parts that hold its object (refcount n - 1, no counter: 0) [inferred], as
     /// MetadataStorageFromMemory counts shares in `ref_count`.
     auto record = resolved.view->readRecord(resolved.relative, path);
     if (!record)
@@ -1256,7 +1259,7 @@ void MetadataStorageFromKeeper::updateCache(
         result.reserve(keeper_paths.size());
         if (keeper_paths.empty())
             return result;
-        const size_t read_batch = KeeperBlobManager::multiReadBatch(*zookeeper, keeper_paths.size(), std::ranges::max(keeper_paths, {}, &String::size).size() + 64);
+        const size_t read_batch = multiReadBatch(*zookeeper, keeper_paths.size(), std::ranges::max(keeper_paths, {}, &String::size).size() + 64);
         for (size_t begin = 0; begin < keeper_paths.size(); begin += read_batch)
         {
             Strings batch(keeper_paths.begin() + begin, keeper_paths.begin() + std::min(keeper_paths.size(), begin + read_batch));
@@ -1311,7 +1314,7 @@ void MetadataStorageFromKeeper::updateCache(
             level.clear();
             if (directories.empty())
                 break;
-            const size_t read_batch = KeeperBlobManager::multiReadBatch(*zookeeper, directories.size(), std::ranges::max(directories, {}, &String::size).size() + 64);
+            const size_t read_batch = multiReadBatch(*zookeeper, directories.size(), std::ranges::max(directories, {}, &String::size).size() + 64);
             for (size_t begin = 0; begin < directories.size(); begin += read_batch)
             {
                 Strings batch(directories.begin() + begin, directories.begin() + std::min(directories.size(), begin + read_batch));
@@ -1354,8 +1357,27 @@ void MetadataStorageFromKeeper::updateCache(
 
     if (serialized_cache_update_description)
         *serialized_cache_update_description = MetadataStorageFromKeeperCache::serialize(loaded);
-    /// A fresh Keeper load re-opens the cache to hints (after a lost session they were blocked).
-    cache.unblockHints();
+    tryUnblockCacheHints(zookeeper);
+}
+
+void MetadataStorageFromKeeper::tryUnblockCacheHints(const zkutil::ZooKeeperPtr & zookeeper)
+{
+    const auto block = cache.getHintsBlock();
+    if (!block)
+        return;
+    try
+    {
+        /// The load of one path says nothing about the others. But everything whose invalidation is forgotten was changed before the
+        /// block, and this answer of Keeper comes after it (the sync: also after the changes made by other sessions of this server). So
+        /// what is created with a bigger zxid was not there yet when the forgotten changes were made.
+        zookeeper->sync(root);
+        zookeeper->exists(root);
+        cache.unblockHints(*block, zookeeper->getLastZXIDSeen());
+    }
+    catch (...)
+    {
+        logCurrentExceptionNoThrow(log, "Cannot accept the metadata cache hints again, the next update of the cache will try it");
+    }
 }
 
 void MetadataStorageFromKeeper::updateCacheFromSerializedDescription(const std::string & serialized_cache_update_description)
@@ -1391,25 +1413,32 @@ void MetadataStorageFromKeeper::updateCacheFromSerializedDescription(const std::
     }
 }
 
-bool MetadataStorageFromKeeper::applyCacheHintAndCheck(const std::string & serialized_cache_update_description, const std::string & path)
-{
-    updateCacheFromSerializedDescription(serialized_cache_update_description);
-    return cache.hasNode(keeperPath(path));
-}
-
-bool MetadataStorageFromKeeper::exportCacheSubtree(const std::string & path, std::string & serialized_cache_update_description) const
+bool MetadataStorageFromKeeper::applyCacheHint(
+    const std::string & serialized_cache_update_description, const std::string & path, int64_t directory_czxid)
 {
     MetadataStorageFromKeeperCache::Nodes nodes;
     MetadataStorageFromKeeperCache::Children children;
-    if (!cache.exportSubtree(keeperPath(path), nodes, children) || nodes.empty())
+    try
+    {
+        MetadataStorageFromKeeperCache::deserializeDescription(serialized_cache_update_description, nodes, children);
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, "Ignoring a broken metadata cache hint");
+        return false;
+    }
+    return cache.installSubtreeFromHint(keeperPath(path), directory_czxid, nodes, children);
+}
+
+bool MetadataStorageFromKeeper::exportCacheSubtree(
+    const std::string & path, int64_t directory_czxid, std::string & serialized_cache_update_description) const
+{
+    MetadataStorageFromKeeperCache::Nodes nodes;
+    MetadataStorageFromKeeperCache::Children children;
+    if (!cache.exportSubtree(keeperPath(path), directory_czxid, nodes, children))
         return false;
     serialized_cache_update_description = MetadataStorageFromKeeperCache::serializeDescription(nodes, children);
     return true;
-}
-
-bool MetadataStorageFromKeeper::hasCachedNode(const std::string & path) const
-{
-    return cache.hasNode(keeperPath(path));
 }
 
 void MetadataStorageFromKeeper::invalidateCacheSubtree(const std::string & path)
@@ -1884,7 +1913,7 @@ Strings MetadataStorageFromKeeperTransaction::stagedChildren(const String & keep
             if (String child_path = joinKeeperPath(keeper_path, child); !nodes.contains(child_path))
                 to_read.push_back(std::move(child_path));
 
-        const size_t read_batch = KeeperBlobManager::multiReadBatch(*zookeeper, to_read.size(), keeper_path.size() + 64);
+        const size_t read_batch = multiReadBatch(*zookeeper, to_read.size(), keeper_path.size() + 64);
         for (size_t begin = 0; begin < to_read.size(); begin += read_batch)
         {
             Strings batch(to_read.begin() + begin, to_read.begin() + std::min(to_read.size(), begin + read_batch));
@@ -2428,7 +2457,7 @@ void MetadataStorageFromKeeperTransaction::resolveRefcounts()
     {
         if (!zookeeper || zookeeper->expired())
             zookeeper = storage.getZooKeeper();
-        const size_t read_batch = KeeperBlobManager::multiReadBatch(*zookeeper, to_read.size(), to_read.front().size() + 16);
+        const size_t read_batch = multiReadBatch(*zookeeper, to_read.size(), to_read.front().size() + 16);
         for (size_t begin = 0; begin < to_read.size(); begin += read_batch)
         {
             Strings batch(to_read.begin() + begin, to_read.begin() + std::min(to_read.size(), begin + read_batch));
@@ -2538,12 +2567,16 @@ void MetadataStorageFromKeeperTransaction::finalizeBlobsLists()
         }
         KeeperBlobsList::checkObjectsUnique(entries, storage.compatible_key_prefix, part);
         String content = KeeperBlobsList::encode(entries);
-        /// Refused before anything is sent (design 15.2): no part of the commit is published.
-        if (max_request_size && content.size() + part.size() + 64 > max_request_size)
+        /// Refused before anything is sent (design 15.2): no part of the commit is published. A new node leaves room for its removal: a
+        /// part that does not fit into one multi is removed in batches, and each of them writes the rest of the list again, together with
+        /// its checks, the objects for the dead queue and the requests of the table. Without the room such a part could never be removed.
+        const UInt64 reserve = list.base_stat ? 64 : std::max<UInt64>(64, std::min(BLOBS_LIST_REMOVAL_RESERVE, max_request_size / 8));
+        if (max_request_size && content.size() + part.size() + reserve > max_request_size)
             throw Exception(ErrorCodes::LIMIT_EXCEEDED,
-                "The blobs.list node of part {} on disk {} has {} bytes, more than max_request_size = {} of the Keeper client. Raise "
-                "max_request_size of Keeper (client and server) or disable shared_merge_tree_use_blobs_list_for_parts",
-                part, storage.name, content.size(), max_request_size);
+                "The blobs.list node of part {} on disk {} has {} bytes, more than max_request_size = {} of the Keeper client allows ({} bytes "
+                "are kept for its removal). Raise max_request_size of Keeper (client and server) or disable "
+                "shared_merge_tree_use_blobs_list_for_parts",
+                part, storage.name, content.size(), max_request_size, reserve);
 
         auto objects = KeeperBlobsList::collectObjects(entries, storage.compatible_key_prefix);
         for (auto & [key, object] : objects)
@@ -2947,6 +2980,14 @@ void MetadataStorageFromKeeperTransaction::commit(const TransactionCommitOptions
     /// operations with a mutex, so the Keeper storage digests its own internal conflict. A commit with additional_requests
     /// (a partition command) and tryCommit() never retry: their CAS is decided by the caller of the shared tree.
     const bool retryable = std::holds_alternative<NoCommitOptions>(options);
+    /// An unknown outcome is decided below by the main session of the server, which is ordered only after its own former sessions. Whoever
+    /// sends a commit with another session decides its outcome too.
+    std::visit([&]<typename Options>(const Options & commit_options)
+    {
+        if constexpr (!std::is_same_v<Options, NoCommitOptions>)
+            if (commit_options.zookeeper)
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "A transaction on disk {} with the Keeper session of the caller must be sent by tryCommit", storage.name);
+    }, options);
     for (size_t attempt = 0;; ++attempt)
     {
         const bool with_proof = has_new_objects;

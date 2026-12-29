@@ -3,9 +3,11 @@
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
 #include <Common/Logger.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
+#include <base/defines.h>
 #include <base/types.h>
 
 #include <atomic>
+#include <mutex>
 
 
 namespace DB
@@ -66,6 +68,8 @@ private:
     void partialShutdown(bool part_of_full_shutdown = false);
     void setReadonly(bool on_shutdown = false);
     void setNotReadonly();
+    /// Counts the table in CurrentMetrics::ReadonlyReplica, or not. Once per state, under readonly_state_mutex.
+    void setReadonlyMetric(bool is_counted) TSA_REQUIRES(readonly_state_mutex);
 
     StorageSharedMergeTree & storage;
     const String log_name;
@@ -84,6 +88,10 @@ private:
     std::mutex restart_mutex;
     bool first_time = true;
     bool waiting_for_database_startup = false;
+    /// The change of `is_readonly` and of its metric is one step: a lost session is noted without restart_mutex, at any time.
+    std::mutex readonly_state_mutex;
+    /// The table is shut down for good: it is not a readonly replica any more, whoever notes a lost session later.
+    bool readonly_metric_closed TSA_GUARDED_BY(readonly_state_mutex) = false;
 };
 
 }

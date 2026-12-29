@@ -1,7 +1,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeMutations.h>
 
 #include <Storages/StorageSharedMergeTree.h>
-#include <Storages/SharedMergeTree/KeeperMultiRead.h>
+#include <Common/ZooKeeper/KeeperMultiRead.h>
 #include <Storages/MergeTree/AlterConversions.h>
 #include <Storages/MergeTree/MergeList.h>
 #include <Storages/MergeTree/PatchParts/PatchPartsUtils.h>
@@ -556,7 +556,7 @@ void SharedMergeTreeMutations::updateImpl(const zkutil::ZooKeeperPtr & zookeeper
         }
         /// A killed entry is finished here once no earlier entry is unfinished and no part mutation of it runs on this replica
         /// (the official description of `system.mutations.is_killed`, StorageSystemMutations.cpp: "is_done may stay 0 for a long
-        /// time ... blocked by another long-running mutation"). [推断] of the exact condition. A waiting query still sees it as
+        /// time ... blocked by another long-running mutation"). The exact condition is [inferred]. A waiting query still sees it as
         /// killed (waitForMutation checks is_killed first).
         bool earlier_unfinished = false;
         for (const auto & [name, status] : by_znode)

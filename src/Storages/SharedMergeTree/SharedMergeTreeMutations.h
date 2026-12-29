@@ -30,7 +30,7 @@ class StorageSharedMergeTree;
   * each entry, and the application of new structure versions in the order of ReplicatedMergeTreeAltersSequence.
   *
   * Official traces: `Mutations::applySharedData` (the name), the mutation entry of RMT, `finished_mutations_to_keep`,
-  * `replicated_max_mutations_in_one_entry`; how the official class is cut is not known [推断].
+  * `replicated_max_mutations_in_one_entry`; how the official class is cut is not known [inferred].
   *
   * A round (update()) runs in the first stage of the parts updater, also while SYSTEM STOP VIRTUAL PARTS UPDATE holds: it reads
  * `mutations` and `{table}/metadata` with a watch (a pure structure ALTER changes only `metadata` and `columns`, and the watch

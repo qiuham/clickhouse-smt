@@ -153,6 +153,14 @@ std::vector<StorageID> parseRefreshDependencies(const ASTRefreshStrategy & strat
     return deps;
 }
 
+RefreshSettings makeRefreshSettings(const SettingsChanges & definition_settings, const SettingsChanges & overrides)
+{
+    RefreshSettings settings;
+    settings.applyChanges(definition_settings);
+    settings.applyChanges(overrides);
+    return settings;
+}
+
 }
 
 RefreshTask::RefreshTask(
@@ -170,8 +178,7 @@ RefreshTask::RefreshTask(
     auto component_guard = Coordination::setCurrentComponent("RefreshTask::RefreshTask");
     if (strategy.settings != nullptr)
         definition_settings = strategy.settings->changes;
-    refresh_settings.applyChanges(definition_settings);
-    refresh_settings.applyChanges(settings_overrides);
+    refresh_settings = makeRefreshSettings(definition_settings, settings_overrides);
 
     coordination.root_znode.randomize();
     if (empty)
@@ -497,6 +504,7 @@ void RefreshTask::checkAlterIsPossible(const DB::ASTRefreshStrategy & new_strate
     RefreshSettings s;
     if (new_strategy.settings)
         s.applyChanges(new_strategy.settings->changes);
+    std::lock_guard guard(mutex);
     if (s[RefreshSetting::all_replicas] != refresh_settings[RefreshSetting::all_replicas])
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Altering setting 'all_replicas' is not supported.");
     if (new_strategy.append != refresh_append)
@@ -510,6 +518,10 @@ void RefreshTask::alterRefreshParams(const DB::ASTRefreshStrategy & new_strategy
     {
         std::lock_guard guard(mutex);
 
+        SettingsChanges new_definition_settings = new_strategy.settings != nullptr ? new_strategy.settings->changes : SettingsChanges{};
+        refresh_settings = makeRefreshSettings(new_definition_settings, settings_overrides);
+        definition_settings = std::move(new_definition_settings);
+
         refresh_schedule = RefreshSchedule(new_strategy);
         std::vector<StorageID> deps = parseRefreshDependencies(
             new_strategy, view ? view->getStorageID().database_name : String{});
@@ -519,11 +531,6 @@ void RefreshTask::alterRefreshParams(const DB::ASTRefreshStrategy & new_strategy
             set_handle.changeDependencies(deps);
 
         scheduleRefresh(guard);
-
-        definition_settings = new_strategy.settings != nullptr ? new_strategy.settings->changes : SettingsChanges{};
-        refresh_settings = {};
-        refresh_settings.applyChanges(definition_settings);
-        refresh_settings.applyChanges(settings_overrides);
 
         if (view)
             view_storage_id = view->getStorageID();
@@ -540,14 +547,11 @@ void RefreshTask::alterRefreshParams(const DB::ASTRefreshStrategy & new_strategy
 void RefreshTask::setSettingsOverrides(SettingsChanges overrides, bool apply)
 {
     std::lock_guard guard(mutex);
+    if (apply)
+        refresh_settings = makeRefreshSettings(definition_settings, overrides);
     settings_overrides = std::move(overrides);
-    if (!apply)
-        return;
-
-    refresh_settings = {};
-    refresh_settings.applyChanges(definition_settings);
-    refresh_settings.applyChanges(settings_overrides);
-    scheduleRefresh(guard);
+    if (apply)
+        scheduleRefresh(guard);
 }
 
 RefreshTask::Info RefreshTask::getInfo() const
@@ -1170,22 +1174,34 @@ void RefreshTask::doScheduling(bool is_shutdown)
 
         /// Decide when to do the next refresh.
 
-        if (scheduling.stop_requested || coordination.paused_znode_exists || view->getContext()->getRefreshSet().refreshesStopped() || coordination.read_only)
+        auto stop_if_not_allowed = [&]
         {
-            setState(RefreshState::Disabled, lock);
-            return;
-        }
+            if (scheduling.stop_requested || coordination.paused_znode_exists || view->getContext()->getRefreshSet().refreshesStopped() || coordination.read_only)
+            {
+                setState(RefreshState::Disabled, lock);
+                return true;
+            }
 
-        if (!refresh_settings[RefreshSetting::allow_refresh])
-        {
-            /// Bookkeeping above still observes a refresh running on another replica.
-            setState(RefreshState::RefreshNotAllowed, lock);
+            if (!refresh_settings[RefreshSetting::allow_refresh])
+            {
+                /// Not a request for the time when refreshes are allowed again: nobody expects one then.
+                if (std::exchange(scheduling.out_of_schedule_refresh_requested, false))
+                    LOG_INFO(getLogger(), "The requested refresh is not started: `allow_refresh` is 0 on this replica.");
+                /// Bookkeeping above still observes a refresh running on another replica.
+                setState(RefreshState::RefreshNotAllowed, lock);
+                return true;
+            }
+            return false;
+        };
+        if (stop_if_not_allowed())
             return;
-        }
 
         AllDependenciesInfo dependencies;
         bool dependencies_ok = collectDependencyStates(dependencies, lock);
         chassert(lock.owns_lock());
+        /// The mutex was released, and whoever has forbidden refreshes meanwhile was told that no new one starts.
+        if (stop_if_not_allowed())
+            return;
 
         auto start_time = currentTime();
         auto [when, waiting_for_dependencies, start_znode] = determineNextRefreshTime(start_time, dependencies, lock);
@@ -1222,7 +1238,7 @@ void RefreshTask::doScheduling(bool is_shutdown)
 
         /// The time to start next refresh is now!
 
-        /// Write to keeper.
+        /// Write to keeper. The refresh has begun with this request: what forbids refreshes from now on is about the next one.
         if (!updateCoordinationState(start_znode, /*running=*/ true, zookeeper, lock))
             return;
         chassert(lock.owns_lock());

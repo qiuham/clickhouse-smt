@@ -85,6 +85,11 @@
 #include <Storages/MergeTree/MergeTreeDataPartCompact.h>
 #include <Common/ThrottlerArray.h>
 #include <base/scope_guard.h>
+#include <algorithm>
+#include <exception>
+#include <mutex>
+#include <unordered_map>
+#include <utility>
 
 
 namespace ProfileEvents
@@ -2689,13 +2694,83 @@ bool MergeTask::VerticalMergeStage::executeVerticalMergeForAllColumns() const
 
 
 
+#if CLICKHOUSE_CLOUD
+namespace
+{
+
+/// The settings limit one merge, but all the merges of the server prewarm the same cache: together they would evict what the others have
+/// just downloaded (and all the rest). The running merges get at most this part of a cache.
+constexpr size_t MAX_PREWARMED_PART_OF_CACHE = 2;
+
+/// The bytes that the running merges have prewarmed in every cache.
+class PrewarmedBytesInCaches
+{
+public:
+    static PrewarmedBytesInCaches & instance()
+    {
+        static PrewarmedBytesInCaches res;
+        return res;
+    }
+
+    bool tryAdd(const FileCache * cache, size_t bytes, size_t limit)
+    {
+        std::lock_guard lock(mutex);
+        auto & used = bytes_by_cache[cache];
+        if (used > limit || bytes > limit - used)
+            return false;
+        used += bytes;
+        return true;
+    }
+
+    void remove(const FileCache * cache, size_t bytes)
+    {
+        std::lock_guard lock(mutex);
+        auto it = bytes_by_cache.find(cache);
+        if (it == bytes_by_cache.end())
+            return;
+        it->second -= std::min(it->second, bytes);
+        if (it->second == 0)
+            bytes_by_cache.erase(it);
+    }
+
+private:
+    std::mutex mutex;
+    std::unordered_map<const FileCache *, size_t> bytes_by_cache;
+};
+
+}
+#endif
+
 struct MergePrewarmState
 {
+    MergePrewarmState() = default;
+    MergePrewarmState(const MergePrewarmState &) = delete;
+    MergePrewarmState & operator=(const MergePrewarmState &) = delete;
+    ~MergePrewarmState()
+    {
+        reportTime();   /// The merge was cancelled between two steps of the stage.
+#if CLICKHOUSE_CLOUD
+        for (const auto & [cache, bytes] : taken_from_caches)
+            PrewarmedBytesInCaches::instance().remove(cache.get(), bytes);
+#endif
+    }
+
+    /// Once, whatever way the stage ends.
+    void reportTime() noexcept
+    {
+        if (std::exchange(is_time_reported, true))
+            return;
+        const UInt64 elapsed_ms = elapsed_execute_ns / 1000000UL;
+        ProfileEvents::increment(ProfileEvents::MergeExecuteMilliseconds, elapsed_ms);
+        ProfileEvents::increment(ProfileEvents::MergePrewarmStageExecuteMilliseconds, elapsed_ms);
+    }
+
+    bool is_time_reported = false;
     size_t next_part_index = 0;
+    /// The marks file of the next part (a Compact one) was handled, its data file is next.
+    bool marks_file_done = false;
     size_t used_bytes = 0;
     UInt64 elapsed_execute_ns = 0;
-    bool initialized = false;
-    bool disabled = false;
 #if CLICKHOUSE_CLOUD
     LoggerPtr log;
     ReadSettings read_settings;
@@ -2705,6 +2780,7 @@ struct MergePrewarmState
     FileCachePtr current_cache;
     std::vector<FileCacheRange> current_ranges;
     std::unique_ptr<ReadBufferFromFileBase> buffer;
+    std::vector<std::pair<FileCachePtr, size_t>> taken_from_caches;
 #endif
 };
 
@@ -2722,22 +2798,13 @@ void resetPrewarmCurrent(MergePrewarmState & state) noexcept
     state.current_file_size = 0;
 }
 
-template <typename GlobalCtx>
-bool shouldSkipPrewarmStage(const GlobalCtx & global_ctx)
+/// Whether the merge reads the part from files that PrewarmStage can download, if they are not too big.
+bool canPrewarmPart(const MergeTreeDataPartPtr & part)
 {
-    if (global_ctx.parent_part != nullptr)
-        return true;
-    if (!global_ctx.future_part || global_ctx.future_part->parts.empty())
-        return true;
-    if (global_ctx.future_part->merge_type == MergeType::TTLDrop)
-        return true;
-    if ((*global_ctx.data_settings)[MergeTreeSetting::merge_max_bytes_to_prewarm_cache] == 0
-        || (*global_ctx.data_settings)[MergeTreeSetting::merge_total_max_bytes_to_prewarm_cache] == 0)
-        return true;
-    auto context = global_ctx.data->getContext();
-    if (!context->getReadSettings().enable_filesystem_cache)
-        return true;
-    return false;
+    if (!part || (!isCompactPart(part) && !isPackedPartStorage(part->getDataPartStorage())))
+        return false;
+    const auto & storage = part->getDataPartStorage();
+    return storage.isStoredOnRemoteDisk() && storage.getCacheName();
 }
 
 ReadSettings buildPrewarmReadSettings(const ContextPtr & context)
@@ -2758,37 +2825,37 @@ PrewarmCandidateResult openNextPrewarmCandidate(MergePrewarmState & state, const
     if (state.next_part_index >= parts.size())
         return PrewarmCandidateResult::Done;
 
-    const size_t idx = state.next_part_index++;
-    const auto & part = parts[idx];
-    if (!part)
+    /// One file at a time. A Compact part has two that the merge reads, the marks are needed first; a Packed part has everything in one.
+    const auto & part = parts[state.next_part_index];
+    const bool packed = part && isPackedPartStorage(part->getDataPartStorage());
+    const bool is_marks_file = part && !packed && isCompactPart(part) && !state.marks_file_done;
+    state.marks_file_done = is_marks_file;
+    if (!is_marks_file)
+        ++state.next_part_index;
+
+    if (!canPrewarmPart(part))
         return PrewarmCandidateResult::Skipped;
 
     const auto & storage = part->getDataPartStorage();
-    if (!storage.isStoredOnRemoteDisk())
-        return PrewarmCandidateResult::Skipped;
-
-    const bool packed = isPackedPartStorage(storage);
-    if (!packed && !isCompactPart(part))
-        return PrewarmCandidateResult::Skipped;
-
-    const String file_name = packed
+    const String data_file_name = packed
         ? DataPartStorageOnDiskPacked::DATA_FILE_NAME
         : MergeTreeDataPartCompact::DATA_FILE_NAME_WITH_EXTENSION;
+    const String file_name = is_marks_file
+        ? MergeTreeDataPartCompact::DATA_FILE_NAME + part->getMarksFileExtension()
+        : data_file_name;
 
     const auto * base_storage = dynamic_cast<const DataPartStorageOnDiskBase *>(&storage);
     DiskPtr disk = base_storage ? base_storage->getDisk() : nullptr;
     if (!disk || !disk->supportsCache())
         return PrewarmCandidateResult::Skipped;
 
-    auto cache_name = storage.getCacheName();
+    const auto cache_name = storage.getCacheName();
     if (!cache_name)
         return PrewarmCandidateResult::Skipped;
 
-    auto all_caches = FileCacheFactory::instance().getAll();
-    auto cache_it = all_caches.find(*cache_name);
-    if (cache_it == all_caches.end() || !cache_it->second || !cache_it->second->cache || !cache_it->second->cache->isInitialized())
+    FileCachePtr cache = FileCacheFactory::instance().getByName(*cache_name)->cache;
+    if (!cache->isInitialized())
         return PrewarmCandidateResult::Skipped;
-    FileCachePtr cache = cache_it->second->cache;
 
     const String path = (std::filesystem::path(storage.getRelativePath()) / file_name).string();
     if (!disk->existsFile(path))
@@ -2800,17 +2867,25 @@ PrewarmCandidateResult openNextPrewarmCandidate(MergePrewarmState & state, const
 
     const size_t max_part = (*global_ctx.data_settings)[MergeTreeSetting::merge_max_bytes_to_prewarm_cache];
     const size_t max_total = (*global_ctx.data_settings)[MergeTreeSetting::merge_total_max_bytes_to_prewarm_cache];
-    if (file_size > max_part)
+    /// The limit is of the part: the marks of a part whose data are not prewarmed are not either.
+    if (file_size > max_part || (is_marks_file && storage.getFileSize(data_file_name) > max_part))
         return PrewarmCandidateResult::Skipped;
     if (state.used_bytes > max_total || file_size > max_total - state.used_bytes)
         return PrewarmCandidateResult::Skipped;
 
-    if (disk->getStorageObjects(path).empty())
-        return PrewarmCandidateResult::Skipped;   /// Inline: no remote objects, nothing to fill.
-
     auto ranges = getFileCacheRanges(disk, *cache, path, 0, file_size);
     if (ranges.empty())
+        return PrewarmCandidateResult::Skipped;   /// Inline: no remote objects, nothing to fill.
+
+    /// Before the download. A full cache is its normal state, so it is not about the free space: the cold data go, as with any read.
+    state.taken_from_caches.reserve(state.taken_from_caches.size() + 1);
+    if (!PrewarmedBytesInCaches::instance().tryAdd(cache.get(), file_size, cache->getMaxCacheSize() / MAX_PREWARMED_PART_OF_CACHE))
+    {
+        LOG_DEBUG(state.log, "Not prewarming {} ({} bytes): the running merges have taken their part of the filesystem cache {}",
+            path, file_size, *cache_name);
         return PrewarmCandidateResult::Skipped;
+    }
+    state.taken_from_caches.emplace_back(cache, file_size);
 
     const size_t downloaded_before = getDownloadedBytes(*cache, ranges);
     if (downloaded_before >= file_size)
@@ -2832,38 +2907,48 @@ PrewarmCandidateResult openNextPrewarmCandidate(MergePrewarmState & state, const
 }
 #endif
 
+bool MergeTask::hasPartsToPrewarm([[maybe_unused]] const GlobalRuntimeContext & global_ctx)
+{
+#if CLICKHOUSE_CLOUD
+    /// Not for a projection: its sources are inside the parts of the main merge.
+    if (global_ctx.parent_part || !global_ctx.future_part || global_ctx.future_part->merge_type == MergeType::TTLDrop)
+        return false;
+    if ((*global_ctx.data_settings)[MergeTreeSetting::merge_max_bytes_to_prewarm_cache] == 0
+        || (*global_ctx.data_settings)[MergeTreeSetting::merge_total_max_bytes_to_prewarm_cache] == 0)
+        return false;
+    return std::ranges::any_of(global_ctx.future_part->parts, canPrewarmPart)
+        && global_ctx.data->getContext()->getReadSettings().enable_filesystem_cache;
+#else
+    return false;
+#endif
+}
+
 bool MergeTask::PrewarmStage::execute()
 {
 #if CLICKHOUSE_CLOUD
     chassert(ctx && global_ctx);
     if (!ctx->state)
+    {
         ctx->state = std::make_shared<MergePrewarmState>();
+        ctx->state->log = getLogger("MergeTask::PrewarmStage");
+        ctx->state->read_settings = buildPrewarmReadSettings(global_ctx->data->getContext());
+    }
     auto & state = *ctx->state;
 
     Stopwatch watch(CLOCK_MONOTONIC_COARSE);
-    SCOPE_EXIT({ state.elapsed_execute_ns += watch.elapsedNanoseconds(); });
+    const int exceptions = std::uncaught_exceptions();
+    SCOPE_EXIT({
+        state.elapsed_execute_ns += watch.elapsedNanoseconds();
+        /// The merge is cancelled. Now, so that its part_log has it.
+        if (std::uncaught_exceptions() > exceptions)
+            state.reportTime();
+    });
 
     auto finish = [&]() -> bool
     {
         resetPrewarmCurrent(state);
         return false;
     };
-
-    if (!state.initialized)
-    {
-        state.log = getLogger("MergeTask::PrewarmStage");
-        if (shouldSkipPrewarmStage(*global_ctx))
-        {
-            state.initialized = true;
-            state.disabled = true;
-            return false;
-        }
-        state.read_settings = buildPrewarmReadSettings(global_ctx->data->getContext());
-        state.initialized = true;
-    }
-
-    if (state.disabled)
-        return false;
 
     try
     {
@@ -2936,11 +3021,11 @@ void MergeTask::PrewarmStage::cancel() noexcept
 
 MergeTask::StageRuntimeContextPtr MergeTask::PrewarmStage::getContextForNextStage()
 {
-    if (global_ctx && global_ctx->parent_part == nullptr && ctx && ctx->state)
+    if (ctx && ctx->state)
     {
-        const UInt64 elapsed_ms = ctx->state->elapsed_execute_ns / 1000000UL;
-        ProfileEvents::increment(ProfileEvents::MergeExecuteMilliseconds, elapsed_ms);
-        ProfileEvents::increment(ProfileEvents::MergePrewarmStageExecuteMilliseconds, elapsed_ms);
+        ctx->state->reportTime();
+        if (global_ctx)
+            global_ctx->prewarm_state = std::move(ctx->state);
     }
     ctx.reset();
     return std::make_shared<ExecuteAndFinalizeHorizontalPartRuntimeContext>();

@@ -142,6 +142,8 @@ add_headers_and_sources(dbms Disks/DiskObjectStorage/MetadataStorages/PlainRewri
 add_headers_and_sources(dbms Disks/DiskObjectStorage/MetadataStorages/Web)
 if (CLICKHOUSE_CLOUD)
     add_headers_and_sources(dbms Disks/DiskObjectStorage/MetadataStorages/Keeper)
+    # Used only by programs/shared-merge-tree-garbage-cleaner.
+    add_headers_and_sources(dbms Disks/DiskObjectStorage/MetadataStorages/Keeper/OrphanReclaim)
 endif()
 if (TARGET ch_contrib::sqlite)
     add_headers_and_sources(dbms Databases/SQLite)
@@ -362,6 +364,9 @@ add_object_library(clickhouse_interpreters_jit Interpreters/JIT)
 add_object_library(clickhouse_interpreters_wasm Interpreters/WebAssembly)
 add_object_library(clickhouse_interpreters_merge_tree_transaction Interpreters/MergeTreeTransaction)
 add_object_library(clickhouse_interpreters_streaming Interpreters/Streaming)
+if (CLICKHOUSE_CLOUD)
+    add_object_library(clickhouse_interpreters_shared_catalog Interpreters/SharedCatalog)
+endif()
 add_object_library(clickhouse_columns Columns)
 add_object_library(clickhouse_storages Storages)
 

@@ -97,8 +97,8 @@ public:
     void applyCatalogMetadata(const StorageInMemoryMetadata & metadata);
     /// Runtime-only refresh settings overrides of this replica group (ON LOCAL GROUP).
     void applyCatalogLocalGroupSettings(SettingsChanges overrides, bool apply);
-#endif
     SettingsChanges getLocalGroupSettings() const override;
+#endif
 
     void startup() override;
     void flushAndPrepareForShutdown() override;
@@ -163,8 +163,10 @@ private:
 
     OwnedRefreshTask refresher;
     bool refresh_coordinated = false;
+#if CLICKHOUSE_CLOUD
     mutable std::mutex local_group_settings_mutex;
     SettingsChanges local_group_settings_overrides;
+#endif
 
     bool has_inner_table = false;
 

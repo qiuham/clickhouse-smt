@@ -1,3 +1,7 @@
+#include "config.h"
+
+#if CLICKHOUSE_CLOUD
+
 #include <Storages/StorageSharedMergeTree.h>
 
 #include <utility>
@@ -8,7 +12,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreePartsRemover.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeTableRemoval.h>
-#include <Storages/SharedMergeTree/SnapshotMountReplay.h>
+#include <Backups/SnapshotMountReplay.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeColdRead.h>
 #include <Storages/MergeTree/MergeTreeDataPartBuilder.h>
 #include <Storages/MergeTree/MergeTreeDataSelectExecutor.h>
@@ -26,7 +30,7 @@
 #include <Parsers/ASTPartition.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/Keeper/MetadataStorageFromKeeper.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/Keeper/MetadataStorageFromKeeperCache.h>
-#include <Disks/DiskObjectStorage/MetadataStorages/getKeeperMetadataStorage.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/Keeper/getKeeperMetadataStorage.h>
 #include <Storages/MergeTree/Streaming/Cursors/CursorPromoter.h>
 #include <Interpreters/ClusterProxy/executeQuery.h>
 #include <Interpreters/Cluster.h>
@@ -62,6 +66,7 @@
 #include <Common/ProfileEvents.h>
 #include <Common/ElapsedTimeProfileEventIncrement.h>
 #include <Common/Stopwatch.h>
+#include <Common/escapeForFileName.h>
 #include <Common/scope_guard_safe.h>
 #include <base/sleep.h>
 #include <Backups/BackupEntriesCollector.h>
@@ -139,6 +144,7 @@ namespace FailPoints
     extern const char smt_check_part_pause_in_check_data[];
     extern const char smt_check_part_pause_after_check_data[];
     extern const char smt_merge_mutate_intention_freeze_in_destructor[];
+    extern const char smt_get_status_pause_before_keeper_read[];
     extern const char smt_simulate_part_removed_during_load[];
     extern const char smt_sleep_in_schedule_data_processing_job[];
     extern const char smt_sleep_in_constructor[];
@@ -172,6 +178,7 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsBool use_minimalistic_part_header_in_zookeeper;
     extern const MergeTreeSettingsBool shared_merge_tree_enable_keeper_parts_extra_data;
     extern const MergeTreeSettingsUInt64 index_granularity_bytes;
+    extern const MergeTreeSettingsFloat primary_key_ratio_of_unique_prefix_values_to_skip_suffix_columns;
     extern const MergeTreeSettingsBool cache_populated_by_fetch;
     extern const MergeTreeSettingsString cache_populated_by_fetch_filename_regexp;
     extern const MergeTreeSettingsMergeSelectorAlgorithm merge_selector_algorithm;
@@ -210,6 +217,8 @@ namespace ErrorCodes
     extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_PERMANENTLY_READ_ONLY;
     extern const int TABLE_IS_READ_ONLY;
+    extern const int TIMEOUT_EXCEEDED;
+    extern const int UNFINISHED;
 }
 
 bool isPartInMemoryDataFile(const String & relative_path)
@@ -2216,7 +2225,7 @@ OutdatedPartAnswer StorageSharedMergeTree::answerOutdatedPart(const OutdatedPart
         return OutdatedPartAnswer::Unknown;
 
     /// The answer of the updater (fetch, applied view) is taken first, the local parts are looked at second: the updater puts a
-    /// fetched part into the local parts before it forgets the fetch (switchPartition), so a part whose fetch the first step did
+    /// fetched part into the local parts before it forgets the fetch (switchPartitions), so a part whose fetch the first step did
     /// not see is found by the second. The other order leaves a gap in which the part is in neither.
     const OutdatedPartAnswer view_answer = [&]
     {
@@ -2318,6 +2327,92 @@ StorageSnapshotPtr StorageSharedMergeTree::getStorageSnapshot(const StorageMetad
     return snapshot;
 }
 
+StorageSnapshotPtr StorageSharedMergeTree::createStorageSnapshot(
+    const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context, bool without_data) const
+{
+    if (without_data)
+        return MergeTreeData::createStorageSnapshot(metadata_snapshot, query_context, without_data);
+
+    /// The base class takes the parts first and the patches second, each under its own lock. A switch in between can replace a base part
+    /// by the one with its patches materialized and take the patches away: the old base part without its patches, an applied update
+    /// would disappear. Only removals of patches matter: a patch that is newer than the parts taken is a newer state of the same rows.
+    /// The counter changes under the same exclusive lock as the switch: if it is the same before the parts and after the patches, no
+    /// such switch was between them.
+    constexpr size_t max_attempts = 100;
+    for (size_t attempt = 0; attempt < max_attempts; ++attempt)
+    {
+        const UInt64 removals_before = patch_removals.load();
+        auto snapshot = MergeTreeData::createStorageSnapshot(metadata_snapshot, query_context, without_data);
+        if (patch_removals.load() == removals_before)
+            return snapshot;
+        LOG_DEBUG(log, "Patches were removed while a snapshot of the parts was taken, taking it again");
+    }
+    throw Exception(ErrorCodes::ABORTED,
+        "Patches of table {} were removed all the time while a snapshot of its parts was taken. You can retry this error",
+        getStorageID().getNameForLogs());
+}
+
+MergeTreeData::DataPartsVector StorageSharedMergeTree::getPartsForCopy(const MatcherFn & matcher, const String & what) const
+{
+    if (!parts_loaded_once)
+        throw Exception(ErrorCodes::NOT_INITIALIZED,
+            "Table {} has not loaded its parts from Keeper yet (replica {}): cannot execute {}",
+            getStorageID().getNameForLogs(), replica_path, what);
+    /// As getStorageSnapshot: what a query must not read must not be copied either. The parts are held from here, so what happens to
+    /// this replica later does not matter.
+    const UInt64 restorings = restorings_started;
+    assertNotRestoring();
+    DataPartsVector parts;
+    DataPartsVector patches;
+    {
+        /// Together: a part and its patches are one state (SharedMergeTreePartsUpdater::switchPartitions).
+        auto parts_lock = readLockParts();
+        parts = getDataPartsVectorForInternalUsage({DataPartState::Active}, {DataPartKind::Regular}, parts_lock);
+        patches = getDataPartsVectorForInternalUsage({DataPartState::Active}, {DataPartKind::Patch}, parts_lock);
+    }
+    if (restorings != restorings_started)
+        throw Exception(ErrorCodes::ABORTED,
+            "The replica of table {} was restored after a long absence during {}. You can retry this error", getStorageID().getNameForLogs(), what);
+    std::erase_if(parts, [&](const auto & part) { return !matcher(part->info.getPartitionId()); });
+
+    /// The copy gets new block numbers when it is attached or restored, so a patch, which names the parts and the rows it changes by the
+    /// old ones, cannot go with it. Without the patch the copy would silently have the rows from before an UPDATE (or DELETE).
+    std::unordered_map<String, DataPartsVector> patches_by_partition;
+    for (const auto & patch : patches)
+        patches_by_partition[patch->info.getOriginalPartitionId()].push_back(patch);
+    for (const auto & part : parts)
+    {
+        const auto in_partition = patches_by_partition.find(part->info.getPartitionId());
+        if (in_partition == patches_by_partition.end())
+            continue;
+        for (const auto & patch : in_partition->second)
+            if (!getPatchesForPart(part->info, patch).empty())
+                throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+                    "Cannot execute {}: patch part {} of a lightweight update is not applied to part {} of table {} yet, and the copy would not "
+                    "have this update. Run ALTER TABLE ... APPLY PATCHES first",
+                    what, patch->name, part->name, getStorageID().getNameForLogs());
+    }
+    return parts;
+}
+
+MergeTreeData::DataPartsVector StorageSharedMergeTree::getDataPartsToFreeze(const MatcherFn & matcher, ContextPtr /*local_context*/) const
+{
+    return getPartsForCopy(matcher, "FREEZE");
+}
+
+std::optional<std::pair<StorageSharedMergeTree::WarmUnmergedSourceInfo, StorageSharedMergeTree::LocalPartIdentity>>
+StorageSharedMergeTree::findWarmUnmergedSourceInfo(const DataPartPtr & part) const
+{
+    std::lock_guard lock(warm_part_maps_mutex);
+    auto it = warm_unmerged_sources.find(PartWeakPtr(part));
+    if (it == warm_unmerged_sources.end())
+        return std::nullopt;
+    auto identity_it = part_local_identities.find(PartWeakPtr(part));
+    if (identity_it == part_local_identities.end())
+        return std::nullopt;
+    return std::make_pair(it->second, identity_it->second);
+}
+
 std::optional<DataPartsVector> StorageSharedMergeTree::resolveWarmUnmergedSources(
     const DataPartPtr & merged_part,
     const WarmUnmergedSourceInfo & info,
@@ -2351,8 +2446,6 @@ std::optional<DataPartsVector> StorageSharedMergeTree::resolveWarmUnmergedSource
         for (size_t i = 0; i < sources.size(); ++i)
         {
             const auto & source = sources[i];
-            if (!source->is_prewarmed.load(std::memory_order_relaxed))
-                return std::nullopt;
             if (source->hasLightweightDelete() || source->getMetadataVersion() != merged_part->getMetadataVersion()
                 || source->info.mutation != merged_part->info.mutation
                 || source->info.getPartitionId() != merged_part->info.getPartitionId())
@@ -2376,7 +2469,28 @@ std::optional<DataPartsVector> StorageSharedMergeTree::resolveWarmUnmergedSource
         source_infos.push_back(source->info);
     if (!mergeSourcesCoverMergedPart(merged_part->info, std::move(source_infos)))
         return std::nullopt;
-    return sources;
+
+    /// A cold source that is a merge result itself is replaced by its own sources (its level is smaller, so this ends). Every step
+    /// proves that the sources read the same as the result, so the whole chain does. The sources are here only for `old_parts_lifetime`
+    /// after the merge: with a longer `prefer_warmed_unmerged_parts_seconds` the merged part is read once they are gone.
+    DataPartsVector warm_sources;
+    warm_sources.reserve(sources.size());
+    for (auto & source : sources)
+    {
+        if (source->is_prewarmed.load(std::memory_order_relaxed))
+        {
+            warm_sources.push_back(std::move(source));
+            continue;
+        }
+        const auto source_info = findWarmUnmergedSourceInfo(source);
+        if (!source_info)
+            return std::nullopt;
+        auto resolved = resolveWarmUnmergedSources(source, source_info->first, source_info->second);
+        if (!resolved)
+            return std::nullopt;
+        warm_sources.insert(warm_sources.end(), resolved->begin(), resolved->end());
+    }
+    return warm_sources;
 }
 
 StorageSharedMergeTree::ColdReadSelection StorageSharedMergeTree::selectPartsForColdRead(
@@ -2406,18 +2520,6 @@ StorageSharedMergeTree::ColdReadSelection StorageSharedMergeTree::selectPartsFor
     std::vector<Decision> decisions(result.parts->size());
     std::vector<PreferCandidate> candidates;
 
-    auto lookup_source_info = [&](const DataPartPtr & part) -> std::optional<std::pair<WarmUnmergedSourceInfo, LocalPartIdentity>>
-    {
-        std::lock_guard lock(warm_part_maps_mutex);
-        auto it = warm_unmerged_sources.find(PartWeakPtr(part));
-        if (it == warm_unmerged_sources.end())
-            return std::nullopt;
-        auto identity_it = part_local_identities.find(PartWeakPtr(part));
-        if (identity_it == part_local_identities.end())
-            return std::nullopt;
-        return std::make_pair(it->second, identity_it->second);
-    };
-
     for (size_t i = 0; i < result.parts->size(); ++i)
     {
         const auto & part = (*result.parts)[i].data_part;
@@ -2425,9 +2527,11 @@ StorageSharedMergeTree::ColdReadSelection StorageSharedMergeTree::selectPartsFor
             continue;
         const bool prefer_cold = isColdReadSettingEnabled(prefer_warmed_unmerged_parts_seconds)
             && isPartColdForColdRead(part->is_prewarmed.load(std::memory_order_relaxed), part->modification_time, now, prefer_warmed_unmerged_parts_seconds);
-        if (prefer_cold)
+        /// A patch names the parts it was made from. One made after the merge names the merged part, and nothing would apply it to the
+        /// sources: the update would disappear. So a part with patches that are not applied yet is read itself.
+        if (prefer_cold && result.mutations_snapshot->getPatchesForPart(part).empty())
         {
-            if (auto info = lookup_source_info(part))
+            if (auto info = findWarmUnmergedSourceInfo(part))
             {
                 if (auto sources = resolveWarmUnmergedSources(part, info->first, info->second))
                 {
@@ -2568,21 +2672,13 @@ void StorageSharedMergeTree::read(
     {
         /// Design 5.13: bring the local view up to the shared water mark, then read locally with enable_parallel_reading = false
         /// (as StorageReplicatedMergeTree:6269-6273, 6340: the sequential read must not be split over the parallel replicas). The
-        /// query snapshot is taken after the sync (the Planner already took one, so it is discarded and re-taken). The block-number
-        /// boundary is read from Keeper as of the target view (openai M1), so a part committed after it is not read even if it was
-        /// loaded locally first. As R:6322-6330, the context already may carry a boundary (an UPDATE in the same session): the two
-        /// intersect by min.
+        /// query snapshot is taken after the sync (the Planner already took one, so it is discarded and re-taken).
+        ///
+        /// The snapshot is the boundary of the read: it has everything that was committed before the query, and every part in it is
+        /// committed in Keeper (there is no quorum to wait for). No block-number boundary as in RMT (getMaxAddedBlocks): the maximum
+        /// block of a partition is of another moment than the snapshot, and a merge in between can put rows from below and from above it
+        /// into one part. Such a part would be left out as a whole, with rows that were committed before the query.
         syncForSequentialConsistency(local_context);
-        auto max_added_blocks = std::make_shared<PartitionIdToMaxBlock>(*readMaxBlockNumbersFromKeeper());
-        if (auto existing = local_context->getPartitionIdToMaxBlock(getStorageID().uuid))
-            for (const auto & [partition_id, max_block] : *existing)
-            {
-                auto it = max_added_blocks->find(partition_id);
-                if (it != max_added_blocks->end())
-                    it->second = std::min(it->second, max_block);
-                else
-                    (*max_added_blocks)[partition_id] = max_block;
-            }
         discardSharedStorageSnapshot(local_context);
         /// Keep the structure the Planner already resolved: a structure ALTER applied in the middle of a read would make the
         /// produced block columns/types disagree with the Planner's header (agy L1). The parts of the snapshot are re-taken, the
@@ -2595,7 +2691,8 @@ void StorageSharedMergeTree::read(
             local_context,
             max_block_size,
             num_streams,
-            max_added_blocks,
+            /// Of a lightweight UPDATE: it holds its block number, so no merge spans the boundary.
+            local_context->getPartitionIdToMaxBlock(getStorageID().uuid),
             /*enable_parallel_reading=*/ false);
 
         if (plan)
@@ -2934,6 +3031,7 @@ void StorageSharedMergeTree::getStatus(ReplicatedStatus & res, bool with_zk_fiel
     if (!with_zk_fields || res.is_session_expired)
         return;
 
+    FailPointInjection::pauseFailPoint(FailPoints::smt_get_status_pause_before_keeper_read);
     try
     {
         auto replicas = replica_set.get(zookeeper);
@@ -3072,6 +3170,8 @@ String StorageSharedMergeTree::PartRecord::toString(bool with_extra_data) const
         out << "attempt: " << attempt << "\n";
     if (with_extra_data)
     {
+        if (!merged_on.empty())
+            out << "merged_on: " << escapeForFileName(merged_on) << "\n";
         if (!generation.empty())
             out << "generation: " << generation << "\n";
         if (!merge_sources.empty())
@@ -3090,9 +3190,14 @@ bool StorageSharedMergeTree::writesKeeperPartsExtraData() const
     return (*getSettings())[MergeTreeSetting::shared_merge_tree_enable_keeper_parts_extra_data];
 }
 
+String StorageSharedMergeTree::makePartGeneration() const
+{
+    return writesKeeperPartsExtraData() ? toString(UUIDHelpers::generateV4()) : String{};
+}
+
 String StorageSharedMergeTree::committingBlockLockData(CommittingBlock::Op op) const
 {
-    return writesKeeperPartsExtraData() ? serializeCommittingBlockOpToString(op) : String{};
+    return op == CommittingBlock::Op::Update || writesKeeperPartsExtraData() ? serializeCommittingBlockOpToString(op) : String{};
 }
 
 bool StorageSharedMergeTree::partObjectMatchesRecord(
@@ -3113,12 +3218,13 @@ bool StorageSharedMergeTree::partObjectMatchesRecord(
         return identity.record_czxid == record_czxid
             && (record.generation.empty() || identity.generation.empty() || identity.generation == record.generation);
     /// Locally written / merged object: the locally committed record has record_czxid == 0 (the czxid was not known there).
-    /// Bind it through the record generation and the current instance of the partition; an old-format record has no
-    /// generation, so an unknown identity is never served.
-    if (record.generation.empty() || identity.generation != record.generation)
+    /// Bind it through the generation of the record and the current instance of the partition. Without extra data both generations are
+    /// empty, and the instance alone is the proof: the block numbers of an instance are never given out again, so a name is of one part
+    /// in it (makePlan relies on the same). The record is of this instance too: one of an older instance was created before its node.
+    if (identity.partition_instance_czxid == 0 || identity.generation != record.generation)
         return false;
     auto stat = parts_updater.getPartitionStat(partition_id);
-    return stat && identity.partition_instance_czxid == stat->czxid;
+    return stat && identity.partition_instance_czxid == stat->czxid && record_czxid >= stat->czxid;
 }
 
 StorageSharedMergeTree::PartRecord StorageSharedMergeTree::PartRecord::parse(const String & value)
@@ -3143,6 +3249,8 @@ StorageSharedMergeTree::PartRecord StorageSharedMergeTree::PartRecord::parse(con
             record.merged_by = field;
         else if (key == "attempt:")
             record.attempt = field;
+        else if (key == "merged_on:")
+            record.merged_on = unescapeForFileName(field);
         else if (key == "generation:")
             record.generation = field;
         else if (key == "merge_sources:")
@@ -3184,41 +3292,27 @@ bool localPartRecordMatches(
     }
 }
 
-UInt64 rendezvousHash(const String & seed, const String & replica)
-{
-    UInt64 hash = 1469598103934665603ULL;
-    for (char c : seed + "/" + replica)
-        hash = (hash ^ static_cast<unsigned char>(c)) * 1099511628211ULL;
-    return hash;
-}
-
+/// The active peers in the rendezvous order of the part: the requests about different parts begin with different peers, and all who load
+/// one part begin with the same one. `preferred` (may be empty) goes first.
 std::vector<const SharedMergeTreeReplicaSet::Replica *> orderPeerCandidates(
     const StorageSharedMergeTree & storage,
     const SharedMergeTreeReplicaSet::Snapshot & snapshot,
-    const String & seed,
-    bool all,
-    size_t limit)
+    const String & part_name,
+    const String & preferred)
 {
-    std::vector<std::pair<UInt64, const SharedMergeTreeReplicaSet::Replica *>> ranked;
+    std::vector<const SharedMergeTreeReplicaSet::Replica *> peers;
+    Strings names;
     for (const auto & replica : snapshot.replicas)
     {
         if (!replica.active || !replica.has_host || replica.name == storage.getReplicaName())
             continue;
-        ranked.emplace_back(all ? UInt64{0} : rendezvousHash(seed, replica.name), &replica);
+        peers.push_back(&replica);
+        names.push_back(replica.name);
     }
-    std::sort(ranked.begin(), ranked.end(), [](const auto & lhs, const auto & rhs)
-    {
-        if (lhs.first != rhs.first)
-            return lhs.first > rhs.first;
-        return lhs.second->name < rhs.second->name;
-    });
-    std::vector<const SharedMergeTreeReplicaSet::Replica *> result;
-    for (const auto & [_, replica] : ranked)
-    {
-        if (limit && result.size() >= limit)
-            break;
-        result.push_back(replica);
-    }
+    std::vector<const SharedMergeTreeReplicaSet::Replica *> result(peers.size());
+    for (const auto * peer : peers)
+        result[*SharedMergeTreeReplicaSet::getRendezvousRank(part_name, names, peer->name)] = peer;
+    std::ranges::stable_partition(result, [&](const auto * peer) { return peer->name == preferred; });
     return result;
 }
 }
@@ -3243,11 +3337,11 @@ bool StorageSharedMergeTree::tryLoadMetadataCacheHint(
     }
     auto zookeeper = getZooKeeper();
     auto snapshot = replica_set.get(zookeeper);
-    auto candidates = orderPeerCandidates(*this, *snapshot, part_name, /*all=*/ false, /*limit=*/ 0);
+    auto candidates = orderPeerCandidates(*this, *snapshot, part_name, /*preferred=*/ {});
     if (candidates.empty())
     {
         snapshot = replica_set.get(zookeeper, /*fresh=*/ true);
-        candidates = orderPeerCandidates(*this, *snapshot, part_name, /*all=*/ false, /*limit=*/ 0);
+        candidates = orderPeerCandidates(*this, *snapshot, part_name, /*preferred=*/ {});
     }
     const String part_path = fs::path(getPartsRootOnDisk()) / part_name;
     for (const auto * replica : candidates)
@@ -3269,7 +3363,9 @@ bool StorageSharedMergeTree::tryLoadMetadataCacheHint(
             /// The local record must still be the same instance before and after the hint.
             if (!localPartRecordMatches(*this, partition_id, part_name, record_czxid, metadata_version))
                 return false;
-            if (metadata_storage->applyCacheHintAndCheck(*serialized, part_path))
+            /// The multi that publishes a part creates its directory and its record: both have one czxid. So the hint is of the part of
+            /// this record, not of another one that had the same name. A directory with another czxid is read from Keeper.
+            if (metadata_storage->applyCacheHint(*serialized, part_path, record_czxid))
             {
                 ProfileEvents::increment(ProfileEvents::SharedMergeTreeMetadataCacheHintLoadedFromCache);
                 return true;
@@ -3312,15 +3408,15 @@ bool StorageSharedMergeTree::tryFetchPartMetadataFromPeers(
     auto zookeeper = getZooKeeper();
     auto snapshot = replica_set.get(zookeeper);
 
-    const bool all_peers = fetch_strategy == SharedMergeTreeFetchStrategy::Full;
-    const String seed = fetch_strategy == SharedMergeTreeFetchStrategy::Coordinated
-        ? part_name + "/" + parsed_record.merged_by
-        : part_name;
-    auto candidates = orderPeerCandidates(*this, *snapshot, seed, all_peers, 0);
+    /// Only the names of the three strategies are official (ProfileEvents.cpp); this order is ours. The result of a merge is surely in
+    /// the memory of the replica that made it, so a Coordinated fetch asks that one first. For the rest (also for Full, when many
+    /// replicas may start at once) the parts are spread over the peers.
+    const String preferred = fetch_strategy == SharedMergeTreeFetchStrategy::Coordinated ? parsed_record.merged_on : String{};
+    auto candidates = orderPeerCandidates(*this, *snapshot, part_name, preferred);
     if (candidates.empty())
     {
         snapshot = replica_set.get(zookeeper, /*fresh=*/ true);
-        candidates = orderPeerCandidates(*this, *snapshot, seed, all_peers, 0);
+        candidates = orderPeerCandidates(*this, *snapshot, part_name, preferred);
     }
     if (candidates.empty())
         return false;
@@ -3364,6 +3460,7 @@ bool StorageSharedMergeTree::tryFetchPartMetadataFromPeers(
             candidate_result.storage_type = response.storage_type;
             candidate_result.auxiliary_info = response.auxiliary_info;
             candidate_result.index_granularity = response.index_granularity;
+            candidate_result.primary_key = response.primary_key;
             candidate_result.primary_index_columns = response.primary_index_columns;
             candidate_result.primary_index = response.primary_index;
 
@@ -3572,7 +3669,7 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::loadSharedPartObject(c
     const std::map<String, String> * file_content_overrides, int64_t partition_czxid, int64_t record_czxid,
     const PartFetchMetadataResult * peer_metadata)
 {
-    /// Official name only; what it does here is [推断]. Every load of a part from the shared tree comes here.
+    /// Official name only; what it does here is [inferred]. Every load of a part from the shared tree comes here.
     fiu_do_on(FailPoints::smt_simulate_part_removed_during_load,
     {
         throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "Injected: part {} was removed while it was loaded", part_name);
@@ -3656,25 +3753,29 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::loadSharedPartObject(c
         const auto metadata_snapshot = part->getMetadataSnapshot();
         const auto & primary_key = metadata_snapshot->getPrimaryKey();
         const size_t key_size = primary_key.column_names.size();
-        const UInt32 columns = peer_metadata->primary_index_columns;
-        if (columns > key_size || (key_size == 0 && (columns != 0 || !peer_metadata->primary_index.empty())))
+        /// The values are in the serialization of the key of the peer. The peer may be before or after an ALTER of the key.
+        if (peer_metadata->primary_key != describePrimaryKeyForPartFetch(primary_key))
+            throw Exception(ErrorCodes::INCORRECT_DATA, "The primary key of the peer is not the one of this replica for part {}", part_name);
+        /// The index of a part without marks has all the columns, empty (as loadIndex() makes it).
+        const size_t columns = marks_count ? peer_metadata->primary_index_columns : key_size;
+        if (columns > key_size || (key_size == 0 && !peer_metadata->primary_index.empty()))
             throw Exception(ErrorCodes::INCORRECT_DATA, "Invalid primary index columns in peer metadata for part {}", part_name);
         if (key_size > 0)
         {
-            if (marks_count > 0 && columns == 0)
+            if (columns == 0)
                 throw Exception(ErrorCodes::INCORRECT_DATA, "Missing primary index columns in peer metadata for part {}", part_name);
             MutableColumns loaded_index;
             {
                 MemoryTrackerBlockerInThread temporarily_disable_memory_tracker;
                 ScopedJemallocThreadArena mergetree_arena_scope(JemallocMergeTreeArena::getArenaIndex());
                 loaded_index.reserve(columns);
-                for (UInt32 j = 0; j < columns; ++j)
+                for (size_t j = 0; j < columns; ++j)
                     loaded_index.push_back(primary_key.data_types[j]->createColumn());
                 ReadBufferFromString index_in(peer_metadata->primary_index);
                 FormatSettings format_settings;
                 for (size_t i = 0; i < marks_count; ++i)
                 {
-                    for (UInt32 j = 0; j < columns; ++j)
+                    for (size_t j = 0; j < columns; ++j)
                         primary_key.data_types[j]->getDefaultSerialization()->deserializeBinary(*loaded_index[j], index_in, format_settings);
                 }
                 if (!index_in.eof())
@@ -3685,6 +3786,21 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::loadSharedPartObject(c
                         throw Exception(ErrorCodes::INCORRECT_DATA, "Wrong row count in the primary index of peer part {}", part_name);
                     column->shrinkToFit();
                     column->protect();
+                }
+                /// The peer cut the suffix columns by its own settings, which can differ from the ones here (a replica group can have its
+                /// own). Enough only if this replica would cut there too, by the condition of IMergeTreeDataPart::optimizeIndexColumns.
+                if (columns < key_size)
+                {
+                    const double ratio = static_cast<double>(
+                        (*getSettings())[MergeTreeSetting::primary_key_ratio_of_unique_prefix_values_to_skip_suffix_columns]);
+                    const auto & last = *loaded_index.back();
+                    size_t changes = 0;
+                    for (size_t i = 1; i < marks_count; ++i)
+                        if (0 != last.compareAt(i, i - 1, last, 0))
+                            ++changes;
+                    if (!(ratio > 0 && ratio < 1 && static_cast<double>(changes) / static_cast<double>(marks_count) >= ratio))
+                        throw Exception(ErrorCodes::INCORRECT_DATA,
+                            "The peer keeps only {} of {} columns of the primary index of part {}, this replica needs more", columns, key_size, part_name);
                 }
                 part->setPreloadedIndex(Columns(std::make_move_iterator(loaded_index.begin()), std::make_move_iterator(loaded_index.end())));
             }
@@ -3700,6 +3816,12 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::loadSharedPartObject(c
     part->setColumns(part->getColumns(), part->getSerializationInfos(), parsed_record.metadata_version);
     part->modification_time = disk->getLastModified(part_path).epochTime();
     part->version->loadAndUpdateMetadata();
+    /// As a part written here (MergedBlockOutputStream): with the primary index cache the index lives there, within its budget, and not
+    /// in the part. Without the cache it stays in the part whatever `primary_key_lazy_load` is: to have it without reading it is what
+    /// `shared_merge_tree_try_fetch_part_in_memory_data_from_replicas` is for ("part in memory data (like primary key)").
+    if (peer_metadata)
+        if (auto index_cache = getPrimaryIndexCache())
+            part->moveIndexToCache(*index_cache);
     notePartIdentity(part, LocalPartIdentity{
         .partition_instance_czxid = partition_czxid,
         .generation = parsed_record.generation,
@@ -3728,6 +3850,10 @@ void StorageSharedMergeTree::switchSharedParts(
     MergeTreeData::Transaction transaction(*this, NO_TRANSACTION_RAW);
     {
     auto parts_lock = lockParts();
+    /// First, so that it is counted whatever happens below (see createStorageSnapshot).
+    const auto is_patch = [](const auto & part) { return part->info.isPatch(); };
+    if (std::ranges::any_of(to_remove, is_patch) || (to_replace && std::ranges::any_of(*to_replace, is_patch)))
+        ++patch_removals;
     /// The candidates are the objects of `to_add` themselves: on a failure, any of them that is PreActive (also one that
     /// addTempPart() put into the working set before it failed) leaves it again, without allocations and without the
     /// ordinary rollback of the transaction (these parts are published; the next round adds them).
@@ -4045,7 +4171,7 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
     ProfileEvents::increment(ProfileEvents::SharedMergeTreeScheduleDataProcessingJob);
     ProfileEventTimeIncrement<Microseconds> elapsed(ProfileEvents::SharedMergeTreeScheduleDataProcessingJobMicroseconds);
 
-    /// Official name only; its meaning here is [推断]: a pause, and nothing is scheduled in this round (the claimed merges
+    /// Official name only; its meaning here is [inferred]: a pause, and nothing is scheduled in this round (the claimed merges
     /// stay queued, still held by this replica).
     fiu_do_on(FailPoints::smt_sleep_in_schedule_data_processing_job, { sleepForMilliseconds(500); return false; });
 
@@ -4178,7 +4304,7 @@ void StorageSharedMergeTree::releaseIntention(const IntentionState & state_to_re
         }
     };
 
-    /// The release is left to the background retry, as when Keeper is unreachable (design 5.5; the meaning of "freeze" is [推断]).
+    /// The release is left to the background retry, as when Keeper is unreachable (design 5.5; the meaning of "freeze" is [inferred]).
     fiu_do_on(FailPoints::smt_merge_mutate_intention_freeze_in_destructor, { keep_for_retry(); return; });
 
     try
@@ -4501,7 +4627,7 @@ bool StorageSharedMergeTree::optimize(
     return true;
 }
 
-void StorageSharedMergeTree::syncReplica(SyncReplicaMode mode, const std::unordered_set<String> & source_replicas)
+void StorageSharedMergeTree::syncReplica(SyncReplicaMode mode, const std::unordered_set<String> & source_replicas, UInt64 timeout_ms)
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::syncReplica");
     /// SharedMergeTree has no replication log queue. DEFAULT and LIGHTWEIGHT (the SMT default, 02438) refresh the virtual
@@ -4512,22 +4638,45 @@ void StorageSharedMergeTree::syncReplica(SyncReplicaMode mode, const std::unorde
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "SYSTEM SYNC REPLICA ... FROM is not supported for SharedMergeTree: there is no replication log queue");
     if (is_readonly)
         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Table is in readonly mode: replica_path={}", replica_path);
+    if (shutdown_called || shutdown_prepared_called)
+        throw Exception(ErrorCodes::ABORTED, "The table is shut down");
+    Stopwatch watch;
+    const auto check_timeout = [&]
+    {
+        if (timeout_ms && watch.elapsedMilliseconds() > timeout_ms)
+            throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "SYNC REPLICA {}: command timed out. See the 'receive_timeout' setting",
+                getStorageID().getNameForLogs());
+    };
     /// Every mode also reads the mutations (as RMT: waitForProcessingQueue -> pullLogsToQueue -> updateMutations; stateless fix
-    /// plan item 12).
-    mutations.update(getZooKeeper(), {});
+    /// plan item 12): after the parts, so that they are not older than the parts shown here.
     if (mode == SyncReplicaMode::PULL)
-        parts_updater.pullVirtualParts();
-    else
-        parts_updater.updateFromKeeper();
+    {
+        parts_updater.pullVirtualParts(check_timeout);
+        mutations.update(getZooKeeper(), {});
+        return;
+    }
+    /// The structure as well. Before the parts: the new ones are loaded with it. After them: an ALTER made meanwhile.
+    const auto sync_structure = [&]
+    {
+        check_timeout();
+        mutations.update(getZooKeeper(), {});
+        if (!mutations.applyStructure(getZooKeeper()))
+            throw Exception(ErrorCodes::UNFINISHED, "The structure of table {} is not up to date on this replica: "
+                "its database cannot process it now, or it keeps changing", getStorageID().getNameForLogs());
+    };
+    sync_structure();
+    parts_updater.updateFromKeeper(/*startup=*/ false, check_timeout);
+    sync_structure();
 }
 
 IStorage::DataValidationTasksPtr StorageSharedMergeTree::getCheckTaskList(
     const std::variant<std::monostate, ASTPtr, String> & check_task_filter, ContextPtr local_context)
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::getCheckTaskList");
-    /// As StorageReplicatedMergeTree::getCheckTaskList (there is no part check thread to pause yet). The parts of other
-    /// replicas are loaded first (a part is loaded here in the background, stateless fix plan section 22); a readonly table
-    /// checks its local parts, as RMT, without Keeper.
+    /// As StorageReplicatedMergeTree::getCheckTaskList, but the part check thread is not paused: the query only reads the parts and tells
+    /// it about those it could not read (reportBrokenPart), the thread proves and isolates them. The parts of other replicas are loaded
+    /// first (a part is loaded here in the background, stateless fix plan section 22); a readonly table checks its local parts, as RMT,
+    /// without Keeper.
     if (!is_readonly)
         parts_updater.updateFromKeeper();
     DataPartsVector data_parts;
@@ -4565,7 +4714,7 @@ std::optional<CheckResult> StorageSharedMergeTree::checkDataNext(DataValidationT
     {
         try
         {
-            /// The positions of the two official pause points are inferred [推断]: around the check of the data.
+            /// The positions of the two official pause points are inferred: around the check of the data.
             FailPointInjection::pauseFailPoint(FailPoints::smt_check_part_pause_in_check_data);
             bool is_broken_projection = false;
             checkDataPart(part, /*require_checksums=*/ true, is_broken_projection, /*is_cancelled=*/ []{ return false; },
@@ -4580,11 +4729,49 @@ std::optional<CheckResult> StorageSharedMergeTree::checkDataNext(DataValidationT
                 throw;
 
             tryLogCurrentException(log, __PRETTY_FUNCTION__);
+            reportBrokenPart(part);
             return CheckResult(part->name, false, "Check of part finished with error: '" + ex.message() + "'");
         }
     }
 
     return {};
+}
+
+void StorageSharedMergeTree::reportBrokenPart(DataPartPtr data_part) const
+{
+    try
+    {
+        if (data_part && data_part->isProjectionPart())
+            data_part = getPartIfExists(data_part->getParentPartName(), {DataPartState::Active});
+        if (!data_part || data_part->getState() != DataPartState::Active)
+            return;   /// Not a part of the table any more.
+
+        Int64 record_czxid = 0;
+        {
+            std::lock_guard lock(warm_part_maps_mutex);
+            if (auto it = part_local_identities.find(PartWeakPtr(data_part)); it != part_local_identities.end())
+                record_czxid = it->second.record_czxid;
+        }
+        if (record_czxid == 0)
+        {
+            /// Written here: its record is known from the view.
+            const String & partition_id = data_part->info.getPartitionId();
+            const auto partition = parts_updater.getVirtualPartition(partition_id);
+            if (!partition)
+                return;
+            const auto it = partition->records.find(data_part->name);
+            if (it == partition->records.end()
+                || !partObjectMatchesRecord(data_part, partition_id, data_part->name, it->second.stat.czxid, PartRecord::parse(it->second.value)))
+                return;
+            record_czxid = it->second.stat.czxid;
+        }
+        part_check_thread.noteSuspectedPart(data_part->name, record_czxid);
+    }
+    catch (...)
+    {
+        /// Called while another exception is handled: that one must reach the query.
+        tryLogCurrentException(log, "Cannot note a part that could not be read");
+    }
 }
 
 std::unique_ptr<MergeTreeSettings> StorageSharedMergeTree::getDefaultSettings() const
@@ -4627,7 +4814,7 @@ std::pair<size_t, size_t> StorageSharedMergeTree::getMaxPartsCountAndSizeForPart
         return local;
     /// As the base class: the count and the size of one partition, the one with the most parts. The count is the records of
     /// active parts of the partition; its size is that of the local active parts of the same partition (a record has no size)
-    /// [推断]; a partition with no local parts has size 0, so the average part size never lifts the limit.
+    /// [inferred]; a partition with no local parts has size 0, so the average part size never lifts the limit.
     size_t max_count = 0;
     String max_partition;
     for (const auto & [partition_id, partition] : parts_updater.getVirtualParts())
@@ -4768,17 +4955,15 @@ void StorageSharedMergeTree::backupData(
                 "Table {} mounts the parts of a lightweight snapshot, it cannot take part in another one", getStorageID().getNameForLogs());
         assertSnapshotMountIsReadable(local_context);
     }
-    if (!parts_loaded_once)
-        throw Exception(ErrorCodes::NOT_INITIALIZED,
-            "Table {} has not loaded its parts from Keeper yet (replica {}): it cannot take part in a backup",
-            getStorageID().getNameForLogs(), replica_path);
     auto zookeeper_retries_info = backup_entries_collector.getZooKeeperRetriesInfo();
 
-    DataPartsVector data_parts;
+    std::optional<std::unordered_set<String>> partition_ids;
     if (partitions)
-        data_parts = getVisibleDataPartsVectorInPartitions(local_context, getPartitionIDsFromQuery(*partitions, local_context));
-    else
-        data_parts = getVisibleDataPartsVector(local_context);
+        partition_ids = getPartitionIDsFromQuery(*partitions, local_context);
+    /// Not only the regular parts as StorageReplicatedMergeTree does: with a patch that is not applied yet the backup would succeed
+    /// with the rows from before the update.
+    const DataPartsVector data_parts = getPartsForCopy(
+        [&](const String & partition_id) { return !partition_ids || partition_ids->contains(partition_id); }, "BACKUP");
 
     auto parts_backup_entries = backupParts(data_parts, /* data_path_in_backup */ "", backup_settings, local_context);
 
@@ -5246,3 +5431,5 @@ void StorageSharedMergeTree::attachRestoredParts(MutableDataPartsVector && parts
 }
 
 }
+
+#endif

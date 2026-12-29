@@ -1,3 +1,7 @@
+#include "config.h"
+
+#if CLICKHOUSE_CLOUD
+
 #include <Access/EnabledMaskingPolicies.h>
 #include <Access/AccessControl.h>
 
@@ -24,3 +28,5 @@ std::shared_ptr<const EnabledMaskingPolicies> AccessControl::getEnabledMaskingPo
 }
 
 }
+
+#endif

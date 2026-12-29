@@ -1,3 +1,7 @@
+#include "config.h"
+
+#if CLICKHOUSE_CLOUD
+
 #include <Storages/System/StorageSystemVirtualParts.h>
 
 #include <Storages/System/forEachSharedMergeTree.h>
@@ -108,3 +112,5 @@ void StorageSystemVirtualParts::fillData(MutableColumns & res_columns, ContextPt
 }
 
 }
+
+#endif

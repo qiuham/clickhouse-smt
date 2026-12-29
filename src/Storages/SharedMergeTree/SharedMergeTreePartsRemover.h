@@ -67,7 +67,7 @@ struct CondemnedLeftovers
   * (official path, docs); the last one removes the lock and the record (design 3.1). The files are removed by a transaction of
   * the metadata storage of the disk in the same multi, which puts the objects into the dead queue of the disk (its
   * BlobKillerThread removes them). The directory is removed only if it is the instance of the part: its czxid is not newer than
-  * the record of the part (a directory created again under the same name, after FORGET, stays) [推断].
+  * the record of the part (a directory created again under the same name, after FORGET, stays) [inferred].
   * If one multi is too big (ZBADARGUMENTS), the files go in batches of half the size each time, every batch with the same checks
   * and the directory instance; a batch of one file that is still too big is an error and the record stays.
   *

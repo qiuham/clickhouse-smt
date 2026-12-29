@@ -167,8 +167,10 @@ void SharedMergeTreeRestartingThread::run()
 
     if (first_time)
     {
-        if (storage.is_readonly && !storage.is_readonly_metric_set.exchange(true))
-            CurrentMetrics::add(CurrentMetrics::ReadonlyReplica);
+        {
+            std::lock_guard readonly_lock(readonly_state_mutex);
+            setReadonlyMetric(storage.is_readonly);
+        }
         storage.startup_event.set();
         first_time = false;
     }
@@ -374,7 +376,18 @@ SharedMergeTreeStartupResult SharedMergeTreeRestartingThread::tryStartup()
 
         /// A new session first sees the whole current set of parts, then it accepts writes (design 5.11).
         const bool first_load = !storage.parts_loaded_once;
-        storage.parts_updater.updateFromKeeper(/*startup=*/ first_load);
+        try
+        {
+            storage.parts_updater.updateFromKeeper(/*startup=*/ first_load);
+        }
+        catch (...)
+        {
+            /// A part that is damaged for good would keep the replica from ever becoming active, and the part check thread works only on
+            /// an active one. The same check (with the same limits) is done here once; the next activation goes on without the parts it
+            /// isolated.
+            storage.part_check_thread.checkDuringActivation();
+            throw;
+        }
         /// From now on reads are served from the local parts, even while the session is lost (design 5.11).
         storage.parts_loaded_once = true;
         storage.mutations.noteRestored();
@@ -398,6 +411,12 @@ SharedMergeTreeStartupResult SharedMergeTreeRestartingThread::tryStartup()
         /// re-declares the advertisement.
         storage.clearReplicaFlagsAdvertisement();
         storage.replica_is_active_node = nullptr;
+        /// The next attempt does not call partialShutdown() (the table is readonly already), so what this one started is stopped here. The
+        /// generation was of the `is_active` node removed above: no request may be answered in its name.
+        storage.replica_generation = 0;
+        storage.parts_update_leader.stop();
+        storage.replica_set.stop();
+        storage.cache_warmer.partialShutdown();
 
         try
         {
@@ -552,31 +571,36 @@ void SharedMergeTreeRestartingThread::shutdown(bool part_of_full_shutdown)
 
 void SharedMergeTreeRestartingThread::setReadonly(bool on_shutdown)
 {
-    bool old_val = false;
-    bool became_readonly = storage.is_readonly.compare_exchange_strong(old_val, true);
+    std::lock_guard lock(readonly_state_mutex);
+    const bool became_readonly = !storage.is_readonly.exchange(true);
     if (became_readonly)
         storage.readonly_start_time.store(static_cast<UInt32>(time(nullptr)), std::memory_order_relaxed);
-
-    if (became_readonly && on_shutdown)
-        return;
-
-    if (became_readonly)
+    if (on_shutdown)
     {
-        storage.is_readonly_metric_set = true;
-        CurrentMetrics::add(CurrentMetrics::ReadonlyReplica);
-        return;
+        readonly_metric_closed = true;
+        setReadonlyMetric(false);
     }
-
-    if (on_shutdown && storage.is_readonly_metric_set.exchange(false))
-        CurrentMetrics::sub(CurrentMetrics::ReadonlyReplica);
+    else if (became_readonly)
+        setReadonlyMetric(true);
 }
 
 void SharedMergeTreeRestartingThread::setNotReadonly()
 {
-    bool old_val = true;
-    if (storage.is_readonly.compare_exchange_strong(old_val, false) && storage.is_readonly_metric_set.exchange(false))
-        CurrentMetrics::sub(CurrentMetrics::ReadonlyReplica);
+    std::lock_guard lock(readonly_state_mutex);
+    storage.is_readonly = false;
+    setReadonlyMetric(false);
     storage.readonly_start_time.store(0, std::memory_order_relaxed);
+}
+
+void SharedMergeTreeRestartingThread::setReadonlyMetric(bool is_counted)
+{
+    is_counted = is_counted && !readonly_metric_closed;
+    if (storage.is_readonly_metric_set.exchange(is_counted) == is_counted)
+        return;
+    if (is_counted)
+        CurrentMetrics::add(CurrentMetrics::ReadonlyReplica);
+    else
+        CurrentMetrics::sub(CurrentMetrics::ReadonlyReplica);
 }
 
 }

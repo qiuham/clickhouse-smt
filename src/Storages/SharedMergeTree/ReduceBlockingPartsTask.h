@@ -52,7 +52,7 @@ struct HashRemoval
   * record itself once nothing it covers is left. Controlled by `allow_reduce_blocking_parts_task` (setting text:
   * "Background task which reduces blocking parts for shared merge tree tables") and by
   * `SYSTEM STOP/START REDUCE BLOCKING PARTS` (ActionLocks::ReduceBlockingParts); after a round that did nothing it waits
-  * `reduce_blocking_parts_sleep_ms`. The name is official (the setting); the algorithm is [推断] (design step 7 report).
+  * `reduce_blocking_parts_sleep_ms`. The name is official (the setting); the algorithm is [inferred] (design step 7 report).
   */
 class ReduceBlockingPartsTask
 {

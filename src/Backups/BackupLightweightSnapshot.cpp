@@ -33,7 +33,7 @@
 #include <Core/Settings.h>
 #include <Databases/DatabaseReplicated.h>
 #include <Databases/IDatabase.h>
-#include <Disks/DiskObjectStorage/MetadataStorages/getKeeperMetadataStorage.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/Keeper/getKeeperMetadataStorage.h>
 #include <Disks/IDisk.h>
 #include <IO/ReadBufferFromFileBase.h>
 #include <IO/WriteBufferFromFileBase.h>
@@ -45,7 +45,7 @@
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTFunction.h>
 #include <Parsers/ASTSystemQuery.h>
-#include <Storages/SharedMergeTree/KeeperMultiRead.h>
+#include <Common/ZooKeeper/KeeperMultiRead.h>
 #include <Storages/StorageProxy.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <base/scope_guard.h>
@@ -478,38 +478,54 @@ size_t BackupImpl::copyFileToDiskByObjectKey(
 
 void BackupsWorker::unlockSnapshot(ASTPtr unlock_query, ContextPtr context, const std::optional<UUID> & table_uuid)
 {
-    String snapshot_id;
-    std::optional<BackupInfo> backup_info;
+    struct SnapshotToUnlock
+    {
+        String id;
+        std::optional<BackupInfo> backup_info;
+    };
+    std::vector<SnapshotToUnlock> snapshots;
 
     if (const auto * system_query = unlock_query->as<const ASTSystemQuery>())
     {
-        snapshot_id = system_query->backup_name;
+        auto & snapshot = snapshots.emplace_back(SnapshotToUnlock{.id = system_query->backup_name, .backup_info = {}});
         if (system_query->backup_source)
-            backup_info = BackupInfo::fromAST(*system_query->backup_source);
+            snapshot.backup_info = BackupInfo::fromAST(*system_query->backup_source);
     }
     else if (const auto * alter_query = unlock_query->as<const ASTAlterQuery>())
     {
-        const auto * command = alter_query->command_list && !alter_query->command_list->children.empty()
-            ? alter_query->command_list->children[0]->as<const ASTAlterCommand>()
-            : nullptr;
-        if (!command)
+        /// ALTER TABLE t UNLOCK SNAPSHOT 'a' [FROM ...], UNLOCK SNAPSHOT 'b' [FROM ...]: ASTAlterQuery::isUnlockSnapshot lets no other
+        /// command through.
+        if (alter_query->command_list)
+            for (const auto & child : alter_query->command_list->children)
+            {
+                const auto * command = child->as<const ASTAlterCommand>();
+                if (!command || command->type != ASTAlterCommand::UNLOCK_SNAPSHOT)
+                    throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected command in ALTER TABLE ... UNLOCK SNAPSHOT");
+                auto & snapshot = snapshots.emplace_back(SnapshotToUnlock{.id = command->snapshot_name, .backup_info = {}});
+                if (command->snapshot_desc)
+                    snapshot.backup_info = BackupInfo::fromAST(*command->snapshot_desc);
+            }
+        if (snapshots.empty())
             throw Exception(ErrorCodes::LOGICAL_ERROR, "ALTER TABLE ... UNLOCK SNAPSHOT has no command");
-        snapshot_id = command->snapshot_name;
     }
     else
     {
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected query kind for UNLOCK SNAPSHOT");
     }
 
-    if (!isValidSnapshotId(snapshot_id))
-        throw Exception(ErrorCodes::BAD_ARGUMENTS,
-            "Invalid snapshot id '{}': it must be a non-empty path segment without '/'", snapshot_id);
+    /// Everything the query names is checked before anything is unlocked.
+    for (const auto & snapshot : snapshots)
+    {
+        if (!isValidSnapshotId(snapshot.id))
+            throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                "Invalid snapshot id '{}': it must be a non-empty path segment without '/'", snapshot.id);
 
-    /// FROM (SYSTEM ... UNLOCK SNAPSHOT ... FROM ...): open the destination in UNLOCK mode. The manifest is read only to
-    /// validate the destination; the lock-tree scan below stays authoritative and never touches `file_object_keys`
-    /// (BackupImpl.cpp:853-865). Narrowing the scan to the tables of the manifest is an optional optimization left out.
-    if (backup_info)
-        (void)openBackupForUnlockSnapshot(*backup_info, context);
+        /// FROM (SYSTEM ... UNLOCK SNAPSHOT ... FROM ...): open the destination in UNLOCK mode. The manifest is read only to
+        /// validate the destination; the lock-tree scan below stays authoritative and never touches `file_object_keys`
+        /// (BackupImpl.cpp:853-865). Narrowing the scan to the tables of the manifest is an optional optimization left out.
+        if (snapshot.backup_info)
+            (void)openBackupForUnlockSnapshot(*snapshot.backup_info, context);
+    }
 
     auto zookeeper = context->getZooKeeper();
     const String root = std::string(SNAPSHOT_ROOT_PATH);
@@ -524,10 +540,13 @@ void BackupsWorker::unlockSnapshot(ASTPtr unlock_query, ContextPtr context, cons
             throw zkutil::KeeperException::fromPath(code, path);
     }
 
-    if (table_uuid)
-        unlockSnapshotInOneTable(zookeeper, snapshot_id, toString(*table_uuid), log);
-    else
-        unlockSnapshotInAllTables(zookeeper, snapshot_id, log);
+    for (const auto & snapshot : snapshots)
+    {
+        if (table_uuid)
+            unlockSnapshotInOneTable(zookeeper, snapshot.id, toString(*table_uuid), log);
+        else
+            unlockSnapshotInAllTables(zookeeper, snapshot.id, log);
+    }
 }
 
 BackupMutablePtr BackupsWorker::openBackupForUnlockSnapshot(const BackupInfo & backup_info, const ContextPtr & context) const

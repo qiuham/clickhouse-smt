@@ -1,19 +1,23 @@
+#include "config.h"
+
+#if CLICKHOUSE_CLOUD
+
 #include <gtest/gtest.h>
 
 #include <Core/ServerUUID.h>
 #include <IO/WriteHelpers.h>
-#include <Interpreters/SharedCatalogDependencies.h>
-#include <Interpreters/SharedCatalogGroups.h>
-#include <Interpreters/SharedCatalogHistory.h>
-#include <Interpreters/SharedCatalogInspection.h>
-#include <Interpreters/SharedCatalogKeeper.h>
-#include <Interpreters/SharedCatalogRecord.h>
-#include <Interpreters/SharedCatalogReplica.h>
-#include <Interpreters/SharedCatalogSettings.h>
-#include <Interpreters/SharedCatalogStartup.h>
-#include <Interpreters/SharedCatalogState.h>
-#include <Interpreters/SharedCatalogStateFetcher.h>
-#include <Interpreters/SharedCatalogStore.h>
+#include <Interpreters/SharedCatalog/SharedCatalogDependencies.h>
+#include <Interpreters/SharedCatalog/SharedCatalogGroups.h>
+#include <Interpreters/SharedCatalog/SharedCatalogHistory.h>
+#include <Interpreters/SharedCatalog/SharedCatalogInspection.h>
+#include <Interpreters/SharedCatalog/SharedCatalogKeeper.h>
+#include <Interpreters/SharedCatalog/SharedCatalogRecord.h>
+#include <Interpreters/SharedCatalog/SharedCatalogReplica.h>
+#include <Interpreters/SharedCatalog/SharedCatalogSettings.h>
+#include <Interpreters/SharedCatalog/SharedCatalogStartup.h>
+#include <Interpreters/SharedCatalog/SharedCatalogState.h>
+#include <Interpreters/SharedCatalog/SharedCatalogStateFetcher.h>
+#include <Interpreters/SharedCatalog/SharedCatalogStore.h>
 #include <Common/Exception.h>
 #include <Common/Macros.h>
 #include <Common/ZooKeeper/KeeperException.h>
@@ -28,6 +32,7 @@
 #include <algorithm>
 #include <functional>
 #include <limits>
+#include <set>
 #include <sstream>
 
 using namespace DB;
@@ -612,7 +617,10 @@ TEST(SharedCatalog, Fold)
     for (const auto mode : {CatalogFoldMode::Incremental, CatalogFoldMode::Full})
     {
         auto folded = state;
-        foldCatalogHistoryEntry(folded, entry, /*entry_czxid=*/ 42, mode);
+        foldCatalogHistoryEntry(folded, entry, /*entry_czxid=*/ 42, mode, /*entry_version=*/ 7);
+        EXPECT_EQ(folded.tryGet(table_a)->commit_version, 7);
+        /// It has only got a new version of its node.
+        EXPECT_EQ(folded.tryGet(database_a)->commit_version, 0);
         EXPECT_EQ(folded.tryGet(table_a)->record.name, "u");
         EXPECT_EQ(folded.tryGet(table_a)->identity.version, 2);
         /// `self`: the czxid of the entry.
@@ -1060,8 +1068,6 @@ TEST(SharedCatalog, ExtraRequestsAreMapped)
     EXPECT_EQ(catalog.readFull()->versions.version, 0);
 }
 
-/// TestKeeper does not give the ephemeral nodes the owner that the client expects, so what checks the owner of a lock (the end of a
-/// successful creation, createOwnedRoot, writeProgress) is only covered by the integration tests.
 TEST(SharedCatalog, BeginAndAbandonObject)
 {
     const TestCatalog catalog;
@@ -1173,26 +1179,45 @@ TEST(SharedCatalog, RootIsCreatedUnderTheRenewedLock)
     };
     expect_requests();
 
-    /// The node of TestKeeper always has another owner than the session, as after a loss: the lock is replaced.
+    /// The session still has the lock.
     std::vector<int64_t> sessions;
-    intention.lock = store.renewIntentionLock(catalog.zookeeper, identity, old_czxid, sessions);
-    EXPECT_NE(intention.lock->getCzxid(), old_czxid);
+    const auto same_lock = store.renewIntentionLock(catalog.zookeeper, identity, old_czxid, sessions);
+    EXPECT_EQ(same_lock->getCzxid(), old_czxid);
+    EXPECT_TRUE(sessions.empty());
+    same_lock->detach();
+
+    /// The ephemeral nodes of TestKeeper are all of one session, so a persistent node stands for the lock of another one.
+    auto lock_by_another_session = [&]
+    {
+        intention.lock->detach();
+        catalog.zookeeper->remove(test_paths.intentionLock(table_a));
+        catalog.zookeeper->create(test_paths.intentionLock(table_a), "", zkutil::CreateMode::Persistent);
+        Coordination::Stat stat;
+        EXPECT_TRUE(catalog.zookeeper->exists(test_paths.intentionLock(table_a), &stat));
+        EXPECT_NE(stat.ephemeralOwner, catalog.zookeeper->getClientID());
+        return stat;
+    };
+
+    /// The lock of the lost session is replaced.
+    auto stat = lock_by_another_session();
+    intention.lock = store.renewIntentionLock(catalog.zookeeper, identity, stat.czxid, sessions);
+    EXPECT_NE(intention.lock->getCzxid(), stat.czxid);
     EXPECT_EQ(sessions.size(), 1u);
     expect_requests();
 
     /// The lock of somebody else, unless it was made by a session of this creation whose answer was lost.
+    stat = lock_by_another_session();
     sessions.clear();
     EXPECT_EQ(getErrorCode([&] { store.renewIntentionLock(catalog.zookeeper, identity, old_czxid, sessions); }), ErrorCodes::ABORTED);
-    Coordination::Stat stat;
-    ASSERT_TRUE(catalog.zookeeper->exists(test_paths.intentionLock(table_a), &stat));
     sessions.push_back(stat.ephemeralOwner);
     intention.lock = store.renewIntentionLock(catalog.zookeeper, identity, old_czxid, sessions);
+    expect_requests();
 
     /// The object was cleaned up meanwhile.
+    stat = lock_by_another_session();
     auto cleaned = identity;
     cleaned.version = 7;
-    EXPECT_EQ(getErrorCode([&] { store.renewIntentionLock(catalog.zookeeper, cleaned, intention.lock->getCzxid(), sessions); }),
-        ErrorCodes::ABORTED);
+    EXPECT_EQ(getErrorCode([&] { store.renewIntentionLock(catalog.zookeeper, cleaned, stat.czxid, sessions); }), ErrorCodes::ABORTED);
 }
 
 TEST(SharedCatalog, RegistrationSeesEveryOldEntry)
@@ -1219,6 +1244,56 @@ TEST(SharedCatalog, RegistrationSeesEveryOldEntry)
     EXPECT_EQ(contents.replicas.at("r1").malformed_nodes, (Strings{test_paths.replicaFailed("r1") + "/x"}));
     EXPECT_TRUE(contents.replicas.at("r1").failed.empty());
     EXPECT_FALSE(checkCatalogContents(contents, test_paths, 3600, 5000).empty());
+}
+
+TEST(SharedCatalog, CommitVersionOfAnObject)
+{
+    const TestCatalog catalog;
+    ASSERT_EQ(catalog.createDatabase(database_a, "a").version, 1);
+    const auto first = catalog.readFull();
+    EXPECT_EQ(first->tryGet(database_a)->commit_version, 1);
+
+    /// Several changes at once: every object has the version of its own one.
+    ASSERT_EQ(catalog.createDatabase(database_b, "b").version, 2);
+    ASSERT_EQ(catalog.rename(database_a, "c").version, 3);
+    ASSERT_EQ(catalog.rename(database_b, "d").version, 4);
+    ASSERT_EQ(catalog.rename(database_b, "e").version, 5);
+    const auto second = CatalogStateReader(test_paths, {}).fetchIncremental(catalog.zookeeper, first, nullptr).state;
+    ASSERT_TRUE(second);
+    EXPECT_EQ(second->tryGet(database_a)->commit_version, 3);
+    EXPECT_EQ(second->tryGet(database_b)->commit_version, 5);
+
+    /// It is not known what has happened before a full read.
+    EXPECT_EQ(catalog.readFull()->tryGet(database_a)->commit_version, 5);
+}
+
+TEST(SharedCatalog, RegistrationsCheck)
+{
+    const TestCatalog catalog;
+    auto info = [](const String & group, UInt64 server)
+    {
+        return CatalogReplicaInfo{.host = "host", .port = 9000, .replica_group = group, .server_uuid = makeUUID(server)};
+    };
+    auto check = [&](const CatalogReplicaGroups & groups)
+    {
+        Coordination::Responses responses;
+        return catalog.zookeeper->tryMulti({makeCatalogRegistrationsCheck(test_paths, groups)}, responses);
+    };
+    CatalogReplica(catalog.session, "r1", info("g1", 1)).activate({});
+    auto groups = readCatalogReplicaGroups(catalog.zookeeper, test_paths);
+    EXPECT_EQ(groups.groups, std::set<String>{"g1"});
+    EXPECT_EQ(check(groups), Coordination::Error::ZOK);
+
+    CatalogReplica(catalog.session, "r2", info("g2", 2)).activate({});
+    EXPECT_EQ(check(groups), Coordination::Error::ZBADVERSION);
+
+    /// The same server with another group: the list of the servers does not change.
+    groups = readCatalogReplicaGroups(catalog.zookeeper, test_paths);
+    EXPECT_EQ(groups.groups, (std::set<String>{"g1", "g2"}));
+    catalog.zookeeper->remove(test_paths.replicaActive("r2"));
+    CatalogReplica(catalog.session, "r2", info("g3", 2)).activate({});
+    EXPECT_EQ(check(groups), Coordination::Error::ZBADVERSION);
+    EXPECT_EQ(readCatalogReplicaGroups(catalog.zookeeper, test_paths).groups, (std::set<String>{"g1", "g3"}));
 }
 
 TEST(SharedCatalog, FetcherLifecycle)
@@ -1347,3 +1422,5 @@ TEST(SharedCatalog, TrimKeepsTheCatalogReadable)
     EXPECT_EQ(state->tryGet(database_a)->record.name, "a118");
     EXPECT_EQ(catalog.rename(database_a, "b").version, 121);
 }
+
+#endif

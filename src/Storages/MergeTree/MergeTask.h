@@ -141,8 +141,17 @@ public:
             global_ctx->data_settings
                 = global_ctx->data->getSettings(global_ctx->projection ? &global_ctx->projection->settings_changes : nullptr);
 
-            auto prewarm_stage_ctx = std::make_shared<PrewarmRuntimeContext>();
-            (*stages.begin())->setRuntimeContext(std::move(prewarm_stage_ctx), global_ctx);
+            StageRuntimeContextPtr first_stage_ctx;
+            if (hasPartsToPrewarm(*global_ctx))
+            {
+                first_stage_ctx = std::make_shared<PrewarmRuntimeContext>();
+            }
+            else
+            {
+                ++stages_iterator;
+                first_stage_ctx = std::make_shared<ExecuteAndFinalizeHorizontalPartRuntimeContext>();
+            }
+            (*stages_iterator)->setRuntimeContext(std::move(first_stage_ctx), global_ctx);
         }
 
     std::future<MergeTreeData::MutableDataPartPtr> getFuture()
@@ -299,6 +308,9 @@ private:
         /// Current merge may or may not reduce number of rows. It's not known until the horizontal stage is finished.
         bool merge_may_reduce_rows{false};
 
+        /// The share of the filesystem cache taken by PrewarmStage: until the merge has read its sources.
+        std::shared_ptr<MergePrewarmState> prewarm_state;
+
         // will throw an exception if merge was cancelled in any way.
         void checkOperationIsNotCanceled() const;
         bool isCancelled() const;
@@ -317,8 +329,9 @@ private:
     /// Prewarms the Compact/Packed input parts of the merge into the local filesystem cache before the read
     /// stages, bounded per part and in total by merge_max_bytes_to_prewarm_cache /
     /// merge_total_max_bytes_to_prewarm_cache, in cooperative time slices. Best-effort for IO errors; only
-    /// task cancellation aborts the merge. [推断] The public Cloud implementation is not available; the stage
-    /// follows the setting descriptions and the MergePrewarmStage* events.
+    /// task cancellation aborts the merge. The stage is left out if there is nothing to prewarm (hasPartsToPrewarm).
+    /// [Inferred] The Cloud implementation is not public; the stage follows the setting descriptions and the
+    /// MergePrewarmStage* events.
     struct PrewarmStage : public IStage
     {
         bool execute() override;
@@ -637,6 +650,8 @@ private:
 
     Stages::const_iterator stages_iterator = stages.begin();
 
+    /// Whether PrewarmStage is enabled and may have something to do. Always false outside of ClickHouse Cloud.
+    static bool hasPartsToPrewarm(const GlobalRuntimeContext & global_ctx);
     static bool enabledBlockNumberColumn(GlobalRuntimeContextPtr global_ctx);
     static bool enabledBlockOffsetColumn(GlobalRuntimeContextPtr global_ctx);
     static void addGatheringColumn(GlobalRuntimeContextPtr global_ctx, const String & name, const DataTypePtr & type);

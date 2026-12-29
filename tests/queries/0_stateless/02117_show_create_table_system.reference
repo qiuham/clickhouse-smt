@@ -1241,7 +1241,6 @@ CREATE TABLE system.tables
     `target_database` String,
     `target_table` String,
     `definer` String,
-    `local_group_settings` String,
     `table` String ALIAS name
 )
 ENGINE = SystemTables
@@ -1302,3 +1301,4 @@ CREATE TABLE system.zeros_mt
 )
 ENGINE = SystemZeros
 COMMENT 'Multithreaded version of system.zeros.'
+1

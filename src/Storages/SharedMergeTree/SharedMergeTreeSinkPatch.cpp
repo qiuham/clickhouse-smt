@@ -38,6 +38,7 @@ namespace Setting
 namespace ErrorCodes
 {
     extern const int ABORTED;
+    extern const int DIRECTORY_ALREADY_EXISTS;
     extern const int LOGICAL_ERROR;
     extern const int NO_SUCH_DATA_PART;
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
@@ -185,28 +186,46 @@ void SharedMergeTreeSinkPatch::commit(const std::shared_ptr<DatabaseDDLOperation
         /// The min_block of the patch part is its own block number in block_numbers/patch-...; the data version is the
         /// Op::Update block number of the original partition (design 5.9, agy M1). Only the block numbers parent is
         /// created here: parts/patch-… is created by the publish multi (agy M3.3).
-        auto patch_lock = storage.allocatePatchBlockNumber(part_to_commit.patch_partition_id,
-            ZooKeeperWithFaultInjection::createInstance(0, 0, holder.zookeeper, "lightweight_update", log), {},
-            storage.committingBlockLockData(CommittingBlock::Op::Unknown));
-        part->info.min_block = patch_lock.getNumber();
-        part->info.max_block = patch_lock.getNumber();
-        part->info.mutation = part_to_commit.data_version;
-        part->setName(part->getNewName(part->info));
+        const String temporary_part_name = part->name;
+        const String temporary_part_dir = part->getDataPartStorage().getPartDirectory();
+        while (true)
+        {
+            auto patch_lock = storage.allocatePatchBlockNumber(part_to_commit.patch_partition_id,
+                ZooKeeperWithFaultInjection::createInstance(0, 0, holder.zookeeper, "lightweight_update", log), {},
+                storage.committingBlockLockData(CommittingBlock::Op::Unknown));
+            part->info.min_block = patch_lock.getNumber();
+            part->info.max_block = patch_lock.getNumber();
+            part->info.mutation = part_to_commit.data_version;
+            part->setName(part->getNewName(part->info));
 
-        Coordination::Stat patch_partition_stat;
-        const bool patch_partition_exists = holder.zookeeper->exists(table_path / "parts" / part_to_commit.patch_partition_id, &patch_partition_stat);
+            Coordination::Stat patch_partition_stat;
+            const bool patch_partition_exists = holder.zookeeper->exists(table_path / "parts" / part_to_commit.patch_partition_id, &patch_partition_stat);
 
-        Published p;
-        p.part = &part_to_commit;
-        p.patch_block = patch_lock.getNumber();
-        p.patch_partition_czxid = patch_partition_stat.czxid;
-        p.patch_partition_exists = patch_partition_exists;
+            storage.getSharedDisk()->getMetadataStorage()->invalidateCache(fs::path(storage.getRelativeDataPath()) / part->name);
+            try
+            {
+                part->renameTo(part->name, /*remove_new_dir_if_exists=*/ false);
+            }
+            catch (const Exception & e)
+            {
+                /// As SharedMergeTreeSink: an empty patch partition was removed and its block numbers started from 0 again, while a
+                /// directory of an older patch with this name is not deleted yet. Another number is taken; the lock goes with `patch_lock`.
+                if (e.code() != ErrorCodes::DIRECTORY_ALREADY_EXISTS || part->getDataPartStorage().getPartDirectory() != temporary_part_dir)
+                    throw;
+                LOG_INFO(log, "Directory of patch part {} exists in the shared tree, taking a new block number", part->name);
+                part->setName(temporary_part_name);
+                continue;
+            }
 
-        storage.getSharedDisk()->getMetadataStorage()->invalidateCache(fs::path(storage.getRelativeDataPath()) / part->name);
-        part->renameTo(part->name, /*remove_new_dir_if_exists=*/ false);
-
-        patch_locks.push_back(std::move(patch_lock));
-        published.push_back(p);
+            Published p;
+            p.part = &part_to_commit;
+            p.patch_block = patch_lock.getNumber();
+            p.patch_partition_czxid = patch_partition_stat.czxid;
+            p.patch_partition_exists = patch_partition_exists;
+            patch_locks.push_back(std::move(patch_lock));
+            published.push_back(p);
+            break;
+        }
     }
 
     /// All the block number locks of the update as the instances they were created as. After an unknown outcome they are not removed

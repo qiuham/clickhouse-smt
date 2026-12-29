@@ -2,10 +2,14 @@
 
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
 #include <Core/Types.h>
+#include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Common/Logger.h>
+#include <base/defines.h>
 #include <base/types.h>
 
 #include <atomic>
+#include <map>
+#include <mutex>
 #include <optional>
 #include <vector>
 
@@ -52,9 +56,13 @@ bool brokenPartsWithinThresholds(
     size_t isolated_count, UInt64 isolated_bytes, bool isolated_has_unknown_bytes,
     const std::vector<std::optional<UInt64>> & candidate_bytes, UInt64 max_parts, UInt64 max_bytes);
 
-/** The part check thread of SharedMergeTree (design phase 2 block 4): the one replica chosen by the rendezvous hash of the
-  * table (rank 0) looks at the load failures of this replica, re-reads the shared objects of the suspected parts with every
-  * content cache disabled and detaches a part only after a full read proves its bytes differ from the recorded checksums.
+/** The part check thread of SharedMergeTree (design phase 2 block 4): looks at the suspected parts of this replica (a load that failed,
+  * or a read, merge or CHECK TABLE that failed on a loaded part), re-reads their shared objects with every content cache disabled and
+  * detaches a part only after a full read proves its bytes differ from the recorded checksums.
+  *
+  * The replicas take turns by the rendezvous hash of the table: rank 0 begins at once, each next one a period later. So usually one of
+  * them reads the part; but a part suspected only here, or a first replica that must not write (`table_readonly` of its group), does not
+  * leave the part unchecked.
   *
   * The detach is one Keeper multi for a whole batch, guarded by the data version of `broken_parts` (a root CAS) against a
   * concurrent detacher, and refused whole when the shared isolated set plus the batch would pass either of the two official
@@ -70,9 +78,24 @@ public:
     void stop();
     void trigger();
 
+    /// A loaded part whose files could not be read. Only a hint: the check decides. `record_czxid`: the record the part object was made of.
+    void noteSuspectedPart(const String & part_name, int64_t record_czxid) const;
+    /// The parts noted by noteSuspectedPart() and not decided yet.
+    std::map<String, LoadFailure> getSuspectedLoadedParts() const;
+    /// One round of the check for a replica whose activation failed because of the parts. Never throws.
+    void checkDuringActivation();
+
 private:
     void run();
-    void runImpl();
+    /// `activation`: the replica is not active yet, and it can not be without this. It does not wait for its turn.
+    void runImpl(bool activation = false);
+    /// All the suspected parts of this replica: the failed loads and the loaded parts.
+    std::map<String, LoadFailure> getSuspects() const;
+    /// The part is not suspected any more, as this record instance.
+    void forgetSuspect(const String & part_name, int64_t record_czxid) const;
+    void forgetSuspectedLoadedPart(const String & part_name, int64_t record_czxid) const;
+    /// The check of a loaded part said nothing: it is repeated later and later.
+    void postponeSuspect(const String & part_name, int64_t record_czxid) const;
 
     StorageSharedMergeTree & storage;
     const String log_name;
@@ -81,6 +104,9 @@ private:
     /// Set by stop() and cleared by start(): a run() that is in flight when stop() runs must not re-schedule itself with its
     /// trailing scheduleAfter (the deactivate() alone does not cover that window).
     std::atomic<bool> stopped{false};
+    /// Apart from the load failures of the updater, which are dropped as soon as no plan wants to load the part.
+    mutable std::mutex suspected_loaded_parts_mutex;
+    mutable std::map<String, LoadFailure> suspected_loaded_parts TSA_GUARDED_BY(suspected_loaded_parts_mutex);
 };
 
 }

@@ -1,8 +1,8 @@
 #include <Storages/StorageSharedMergeTree.h>
 
-#include <Storages/SharedMergeTree/KeeperMultiRead.h>
+#include <Common/ZooKeeper/KeeperMultiRead.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeTableRemoval.h>
-#include <Storages/SharedMergeTree/SnapshotMountReplay.h>
+#include <Backups/SnapshotMountReplay.h>
 #include <Backups/BackupsHelper.h>
 #include <Backups/IBackup.h>
 #include <Backups/IRestoreCoordination.h>

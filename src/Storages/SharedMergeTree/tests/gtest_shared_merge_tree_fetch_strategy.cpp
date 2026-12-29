@@ -8,6 +8,10 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeInterserverEndpoints.h>
 #include <Storages/MergeTree/MergeTreeIndexGranularityAdaptive.h>
 #include <Storages/MergeTree/MergeTreeIndexGranularityConstant.h>
+#include <Storages/KeyDescription.h>
+#include <Storages/StorageSharedMergeTree.h>
+#include <DataTypes/DataTypeString.h>
+#include <DataTypes/DataTypesNumber.h>
 #include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
 
@@ -94,6 +98,26 @@ TEST(SharedMergeTreeFetchGranularity, ConstantRoundTrip)
     expectRoundTrip(without_final);
 }
 
+TEST(SharedMergeTreeFetchGranularity, LastMarkOfConstant)
+{
+    /// The writer adds a short rest of a block to the last granule: it can be bigger than the others, and the answer must be usable.
+    MergeTreeIndexGranularityConstant bigger_last(8192, 11000, 3, true);
+    expectRoundTrip(bigger_last);
+    MergeTreeIndexGranularityConstant one_mark(8192, 8192, 1, false);
+    expectRoundTrip(one_mark);
+
+    /// A data mark without rows: neither sent nor accepted.
+    MergeTreeIndexGranularityConstant empty_last(8192, 0, 2, true);
+    EXPECT_TRUE(encodePartFetchIndexGranularity(empty_last).empty());
+    WriteBufferFromOwnString out;
+    writeBinaryLittleEndian(static_cast<UInt8>('C'), out);
+    writeBinaryLittleEndian(static_cast<UInt64>(8192), out);
+    writeBinaryLittleEndian(static_cast<UInt64>(2), out);
+    writeBinaryLittleEndian(static_cast<UInt64>(1), out);
+    writeBinaryLittleEndian(static_cast<UInt64>(0), out);
+    EXPECT_FALSE(decodePartFetchIndexGranularity(out.str()));
+}
+
 TEST(SharedMergeTreeFetchGranularity, ZeroConstantIsRejected)
 {
     /// A constant granularity of zero with data marks would divide by zero in fixFromRowsCount on the receiver.
@@ -156,6 +180,42 @@ TEST(SharedMergeTreeFetchGranularity, DecodeRejectsMalformed)
         writeBinaryLittleEndian(static_cast<UInt64>(MAX_PART_FETCH_MARKS + 1), out);
         EXPECT_FALSE(decodePartFetchIndexGranularity(out.str()));
     }
+}
+
+/// G13: the values of a primary index are sent in the serialization of the key of the sender.
+TEST(SharedMergeTreeFetchPrimaryKey, DescriptionTellsKeysApart)
+{
+    KeyDescription key;
+    EXPECT_EQ(describePrimaryKeyForPartFetch(key), "");
+    key.column_names = {"a", "b"};
+    key.data_types = {std::make_shared<DataTypeUInt64>(), std::make_shared<DataTypeString>()};
+    const String description = describePrimaryKeyForPartFetch(key);
+    EXPECT_EQ(describePrimaryKeyForPartFetch(key), description);
+
+    auto other_type = key;
+    other_type.data_types[0] = std::make_shared<DataTypeUInt32>();
+    EXPECT_NE(describePrimaryKeyForPartFetch(other_type), description);
+    auto other_order = key;
+    std::swap(other_order.column_names[0], other_order.column_names[1]);
+    EXPECT_NE(describePrimaryKeyForPartFetch(other_order), description);
+    auto prefix = key;
+    prefix.column_names.pop_back();
+    prefix.data_types.pop_back();
+    EXPECT_NE(describePrimaryKeyForPartFetch(prefix), description);
+}
+
+/// G12: the replica that made a merge is asked first by a Coordinated fetch; the name can have any characters.
+TEST(SharedMergeTreeFetchStrategy, RecordNamesTheReplicaOfTheMerge)
+{
+    StorageSharedMergeTree::PartRecord record;
+    record.metadata_version = 3;
+    record.merged_by = "intention";
+    record.merged_on = "replica 1\nx";
+    const auto parsed = StorageSharedMergeTree::PartRecord::parse(record.toString(/*with_extra_data=*/ true));
+    EXPECT_EQ(parsed.merged_on, record.merged_on);
+    EXPECT_EQ(parsed.merged_by, record.merged_by);
+    EXPECT_EQ(parsed.metadata_version, 3);
+    EXPECT_TRUE(StorageSharedMergeTree::PartRecord::parse(record.toString(/*with_extra_data=*/ false)).merged_on.empty());
 }
 
 #endif

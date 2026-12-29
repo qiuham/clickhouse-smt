@@ -28,8 +28,7 @@
 #include <Interpreters/TemporaryReplaceTableName.h>
 #include "config.h"
 #if CLICKHOUSE_CLOUD
-#include <Interpreters/SharedCatalogDDL.h>
-#include <Interpreters/SharedDatabaseCatalog.h>
+#include <Interpreters/SharedCatalog/SharedCatalogDDL.h>
 #endif
 #include <Interpreters/getHeaderForProcessingStage.h>
 #include <Interpreters/getTableExpressions.h>
@@ -87,6 +86,7 @@ namespace ErrorCodes
     extern const int QUERY_IS_NOT_SUPPORTED_IN_MATERIALIZED_VIEW;
     extern const int TOO_MANY_MATERIALIZED_VIEWS;
     extern const int NO_SUCH_COLUMN_IN_TABLE;
+    extern const int TABLE_IS_PERMANENTLY_READ_ONLY;
 }
 
 namespace ActionLocks
@@ -323,11 +323,11 @@ StorageMaterializedView::StorageMaterializedView(
             refresh_settings_overrides = shared_catalog_ddl->getReplicaGroupSettings(table_id_.uuid);
         if (shared_catalog_ddl && refresh_coordinated && !is_for_metadata_only)
             shared_catalog_refresh = shared_catalog_ddl->makeRefresh(table_id_, getContext());
-#endif
         {
             std::lock_guard lock(local_group_settings_mutex);
             local_group_settings_overrides = refresh_settings_overrides;
         }
+#endif
         if (!is_for_metadata_only)
             refresher = RefreshTask::create(this, getContext(), *query.refresh_strategy, std::move(refresh_settings_overrides), mode >= LoadingStrictnessLevel::ATTACH, refresh_coordinated, query.is_create_empty, is_create_or_replace_temp, is_restore_from_backup, shared_catalog_refresh);
     }
@@ -740,13 +740,15 @@ StorageMaterializedView::prepareRefresh(bool append, ContextMutablePtr refresh_c
         auto new_table_name = ".tmp" + generateInnerTableName(getStorageID());
 
 #if CLICKHOUSE_CLOUD
-        /// The overrides of the target table for all groups, applied to the temporary table before the INSERT.
-        ReplicaGroupSettings target_group_settings;
-        if (db->getEngineName() == "Shared")
+        /// The new table has the settings of the definition. The ones of the replica groups are taken from the target at the moment when it is
+        /// replaced (makeCatalogRefreshExchangeTargets), so nothing else would say that the target is readonly for the group of this server.
+        if (const auto target = DatabaseCatalog::instance().tryGetTable(inner_table_id, refresh_context))
         {
-            StoragePtr inner_table = DatabaseCatalog::instance().getTable(inner_table_id, refresh_context);
-            target_group_settings = SharedDatabaseCatalog::instance().getReplicaGroupSettingsForAllGroups(
-                inner_table->getStorageID().uuid, refresh_context);
+            const auto group_settings = target->getLocalGroupSettings();
+            if (const auto * readonly = group_settings.tryGet("table_readonly"); readonly && readonly->safeGet<bool>())
+                throw Exception(ErrorCodes::TABLE_IS_PERMANENTLY_READ_ONLY,
+                    "The target table {} of the view is readonly for the replica group of this server. If its servers must not refresh the view, "
+                    "use ALTER TABLE ... MODIFY SETTING allow_refresh = 0 ON LOCAL GROUP for the view", target->getStorageID().getNameForLogs());
         }
 #endif
 
@@ -782,12 +784,6 @@ StorageMaterializedView::prepareRefresh(bool append, ContextMutablePtr refresh_c
 
         target_table = StorageID(db_name, new_table_name, create_query->uuid);
         out_temp_table_id = target_table;
-#if CLICKHOUSE_CLOUD
-        /// Runtime-only overrides of all groups, so the temporary table has the same effective settings as the target it replaces.
-        if (!target_group_settings.empty())
-            SharedDatabaseCatalog::instance().setReplicaGroupSettingsForAllGroups(
-                DatabaseCatalog::instance().getTable(target_table, refresh_context), target_group_settings, refresh_context);
-#endif
     }
 
     // Create a thread group for the query.
@@ -816,7 +812,7 @@ StorageMaterializedView::prepareRefresh(bool append, ContextMutablePtr refresh_c
 std::optional<StorageID> StorageMaterializedView::exchangeTargetTable(StorageID fresh_table, ContextPtr refresh_context) const
 {
     /// Known problem: if the target table was ALTERed during refresh, this will effectively revert
-    /// the ALTER.
+    /// the ALTER. (Not an ALTER ... ON LOCAL GROUP: the new table takes over these settings.)
 
     auto stale_table_id = getTargetTableId();
     fresh_table.uuid = UUIDHelpers::Nil;
@@ -1057,13 +1053,13 @@ void StorageMaterializedView::applyCatalogLocalGroupSettings(SettingsChanges ove
     if (refresher)
         refresher->setSettingsOverrides(std::move(overrides), apply);
 }
-#endif
 
 SettingsChanges StorageMaterializedView::getLocalGroupSettings() const
 {
     std::lock_guard lock(local_group_settings_mutex);
     return local_group_settings_overrides;
 }
+#endif
 
 void StorageMaterializedView::startup()
 {

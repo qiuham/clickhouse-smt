@@ -1,3 +1,7 @@
+#include "config.h"
+
+#if CLICKHOUSE_CLOUD
+
 #include <Storages/StorageSharedSetJoin.h>
 
 #include <Common/Exception.h>
@@ -17,3 +21,5 @@ SetPtr StorageSharedSet::getSet(ContextPtr) const
 }
 
 }
+
+#endif

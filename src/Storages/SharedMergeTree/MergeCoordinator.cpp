@@ -63,11 +63,14 @@ namespace
 constexpr auto ELECTION_PREFIX = "leader-";
 
 /// G09: the upper bound of a worker re-ready time the coordinator remembers (one day). The local registry of the worker uses
-/// the full window; only this re-probe time is capped, so a restarted coordinator does not hold a merge back forever [推断].
+/// the full window; only this re-probe time is capped, so a restarted coordinator does not hold a merge back forever [inferred].
 constexpr UInt64 POSTPONE_MS_CAP = 86400000;
 
+/// How soon a coordinator that must not assign merges now looks at the setting again.
+constexpr UInt64 READONLY_RECHECK_MS = 1000;
+
 /// A worker that did not ask for twice its regular period, or an assignment sent and not answered for that long, is given up
-/// [推断].
+/// [inferred].
 std::chrono::milliseconds workerTimeout(const MergeTreeSettings & settings)
 {
     return std::chrono::milliseconds(2 * settings[MergeTreeSetting::shared_merge_tree_merge_worker_regular_timeout_ms].totalMilliseconds());
@@ -267,6 +270,14 @@ void MergeCoordinator::runCoordinator()
     const int64_t current_term = term.load();
     if (current_term == 0)
         return;
+    /// `table_readonly` was set: the election task gives the coordinator up, until then nothing is prepared or assigned. The task stays
+    /// scheduled, the setting may be changed back before that.
+    if (storage.isReadonlyBySetting())
+    {
+        election_task->schedule();
+        coordinator_task->scheduleAfter(READONLY_RECHECK_MS);
+        return;
+    }
 
     auto component_guard = Coordination::setCurrentComponent("MergeCoordinator::runCoordinator");
     ProfileEvents::increment(ProfileEvents::CoordinatedMergesMergeCoordinatorUpdateCount);
@@ -332,7 +343,7 @@ void MergeCoordinator::runCoordinator()
     }
     updateMetrics();
 
-    /// From `min_period_ms` up to `max_period_ms`, multiplied by `factor` after a round without anything new [推断].
+    /// From `min_period_ms` up to `max_period_ms`, multiplied by `factor` after a round without anything new [inferred].
     const UInt64 min_period = std::max<UInt64>(1, (*settings)[MergeTreeSetting::shared_merge_tree_merge_coordinator_min_period_ms].totalMilliseconds());
     if (waiting_for_view)
     {
@@ -578,7 +589,7 @@ size_t MergeCoordinator::selectMerges()
         request_size = 1;
 
     /// Merges and mutations share `merges_prepare_count` (the official setting is one number). Either may take all of it. If both
-    /// wait, they take turns to choose first, and the first one takes at most half of the free slots [推断].
+    /// wait, they take turns to choose first, and the first one takes at most half of the free slots [inferred].
     std::set<String> busy;
     size_t have = 0;
     {
@@ -750,7 +761,7 @@ size_t MergeCoordinator::distribute(bool only_deferred)
     };
 
     /// The best worker for one merge now, or nullptr: only workers that reported recently, accept merges, are active, have
-    /// room, and (for the merge) are not still refusing it [推断: the formulas below].
+    /// room, and (for the merge) are not still refusing it [inferred: the formulas below].
     auto best_worker = [&](const MergeAssignment & merge) -> const String *
     {
         const String * best = nullptr;
@@ -846,6 +857,9 @@ MergeAssignmentResponse MergeCoordinator::handleRequest(const MergeAssignmentReq
     response.term = current_term;
     /// Not the coordinator, or the worker means another term: it looks for the coordinator again at once.
     if (current_term == 0 || request.term != current_term)
+        return response;
+    /// This replica does not change the table any more, and it is about to give the coordinator up (runElection).
+    if (storage.is_readonly || storage.isReadonlyBySetting())
         return response;
 
     const auto settings = storage.getSettings();

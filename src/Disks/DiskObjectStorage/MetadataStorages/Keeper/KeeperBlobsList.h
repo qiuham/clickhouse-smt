@@ -17,7 +17,7 @@ namespace DB
 /// record (as MetadataStorageFromMemory::getSerializedMetadata produces it: `ref_count` 0; objects, inline data and the read-only
 /// flag kept). A part directory with this node has no other child in Keeper.
 ///
-/// The outer encoding is [推断] (the official one is not public):
+/// The outer encoding is [inferred] (the official one is not public):
 ///   blobs.list\t<format version>\n<entries>\t<total record bytes>\n
 ///   then per entry: `d` or `f`, \t, escaped relative path, \t, record length, \n, record bytes, \n.
 struct KeeperBlobsList

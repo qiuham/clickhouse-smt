@@ -23,7 +23,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdateLeader.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/Keeper/MetadataStorageFromKeeper.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/Keeper/MetadataStorageFromKeeperCache.h>
-#include <Disks/DiskObjectStorage/MetadataStorages/getKeeperMetadataStorage.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/Keeper/getKeeperMetadataStorage.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/DiskObjectStorageMetadata.h>
 #include <IO/ReadBufferFromFileBase.h>
 #include <Storages/MergeTree/IMergeTreeDataPart.h>
@@ -42,6 +42,7 @@
 #include <Formats/FormatSettings.h>
 #include <IO/HashingWriteBuffer.h>
 #include <IO/WriteBufferFromString.h>
+#include <algorithm>
 #include <filesystem>
 #include <limits>
 #include <set>
@@ -77,6 +78,11 @@ namespace ErrorCodes
 /// The upper bound of every deserialized list of an interserver request (agy D1): a malformed or hostile peer must not make
 /// this server allocate an unbounded vector.
 constexpr size_t MAX_ENDPOINT_ITEMS = 100000;
+/// All records of a leader snapshot together (the limits of the partitions and of the records of one partition multiply). Over it the
+/// asker reads Keeper itself.
+constexpr size_t MAX_LEADER_SNAPSHOT_RECORDS = 10000000;
+/// The memory reserved for a list before any item of it has arrived.
+constexpr size_t MAX_ENDPOINT_RESERVE = 1000;
 
 /// The common construction of an interserver HTTP POST (agy D1): the URI with the endpoint id and protocol version, the
 /// `shared_merge_tree_interserver_http_*` timeouts, the interserver credentials and the HTTP client, as DataPartsExchange
@@ -124,7 +130,7 @@ static ReadBufferPtr postInterserverRequest(
 
 namespace
 {
-/// The format of the request and the answer ([推断]); a replica that does not know it refuses, and the asker blocks.
+/// The format of the request and the answer ([inferred]); a replica that does not know it refuses, and the asker blocks.
 constexpr auto PROTOCOL_VERSION = "1";
 }
 
@@ -433,7 +439,7 @@ namespace
 {
 constexpr auto PARTS_UPDATE_LEADER_PROTOCOL_VERSION = "1";
 constexpr auto METADATA_HINT_PROTOCOL_VERSION = "1";
-constexpr auto PART_FETCH_PROTOCOL_VERSION = "2";
+constexpr auto PART_FETCH_PROTOCOL_VERSION = "3";
 
 void writeStatFields(const Coordination::Stat & stat, WriteBuffer & out)
 {
@@ -737,23 +743,29 @@ struct PartFetchMetadataGenerator
         const auto & primary_key = metadata_snapshot->getPrimaryKey();
         const size_t key_size = primary_key.column_names.size();
         generated.primary_index_present = true;
+        generated.primary_key = describePrimaryKeyForPartFetch(primary_key);
         generated.primary_index_columns = 0;
         generated.primary_index.clear();
+        if (!reserveBudget(generated.primary_key.size()))
+            return false;
         if (key_size == 0)
             return true;
 
-        const auto loaded_index = part.tryGetIndex();
-        if (!loaded_index || !part.index_granularity)
+        if (!part.index_granularity)
             return false;
         const size_t marks_count = part.index_granularity->getMarksCount();
+        /// Nothing to send: the receiver makes the empty columns itself.
+        if (marks_count == 0)
+            return true;
+        const auto loaded_index = part.tryGetIndex();
+        if (!loaded_index)
+            return false;
         const size_t columns = loaded_index->size();
-        if (columns > key_size || (marks_count > 0 && columns == 0))
+        if (columns > key_size || columns == 0)
             return false;
         for (size_t j = 0; j < columns; ++j)
             if (!(*loaded_index)[j] || (*loaded_index)[j]->size() != marks_count)
                 return false;
-        if (columns == 0)
-            return true;
 
         WriteBufferFromOwnString out_index;
         FormatSettings format_settings;
@@ -867,6 +879,7 @@ PartFetchResponse readPartFetchResponseBody(ReadBuffer & in)
     in >> "primary_index_present: " >> primary_index_present >> "\n"
         >> "primary_index_columns: " >> response.primary_index_columns >> "\n";
     response.primary_index_present = primary_index_present != 0;
+    read_sized("primary_key_size: ", response.primary_key);
     read_sized("primary_index_size: ", response.primary_index);
     read_sized("auxiliary_info_size: ", response.auxiliary_info);
     read_sized("index_granularity_size: ", response.index_granularity);
@@ -887,11 +900,20 @@ void writePartFetchResponseBody(const PartFetchResponse & response, WriteBuffer 
     }
     out << "primary_index_present: " << (response.primary_index_present ? 1 : 0) << "\n"
         << "primary_index_columns: " << response.primary_index_columns << "\n";
+    writePartFetchSizedString(out, "primary_key_size", response.primary_key);
     writePartFetchSizedString(out, "primary_index_size", response.primary_index);
     writePartFetchSizedString(out, "auxiliary_info_size", response.auxiliary_info);
     writePartFetchSizedString(out, "index_granularity_size", response.index_granularity);
 }
 
+}
+
+String describePrimaryKeyForPartFetch(const KeyDescription & primary_key)
+{
+    WriteBufferFromOwnString out;
+    for (size_t i = 0; i < primary_key.column_names.size(); ++i)
+        out << escape << primary_key.column_names[i] << "\t" << escape << primary_key.data_types[i]->getName() << "\n";
+    return out.str();
 }
 
 String encodePartFetchIndexGranularity(const MergeTreeIndexGranularity & granularity)
@@ -916,6 +938,8 @@ String encodePartFetchIndexGranularity(const MergeTreeIndexGranularity & granula
         if (*constant == 0 && num_without_final > 0)
             return {};
         const size_t last_mark_rows = num_without_final ? granularity.getMarkRows(num_without_final - 1) : 0;
+        if (num_without_final > 0 && last_mark_rows == 0)
+            return {};
         if (num_without_final > 1
             && *constant > (std::numeric_limits<UInt64>::max() - last_mark_rows) / (num_without_final - 1))
             return {};
@@ -989,7 +1013,9 @@ MergeTreeIndexGranularityPtr decodePartFetchIndexGranularity(const String & data
                 return nullptr;
             if (num_without_final > 0 && constant == 0)
                 return nullptr;
-            if (num_without_final == 0 && last_mark_rows != 0)
+            /// A data mark has rows. The last one can have more than `constant`: the writer adds a short rest of a block to it
+            /// (MergeTreeIndexGranularityAdaptive::optimize keeps such a granularity as a constant one).
+            if ((num_without_final == 0) != (last_mark_rows == 0))
                 return nullptr;
             if (num_without_final > 1
                 && constant > (std::numeric_limits<UInt64>::max() - last_mark_rows) / (num_without_final - 1))
@@ -1113,7 +1139,8 @@ VirtualPartsSnapshotResponse SharedMergeTreePartsUpdateLeaderEndpoint::ask(
     if (count > MAX_ENDPOINT_ITEMS)
         throw Exception(ErrorCodes::INCORRECT_DATA, "Too many partitions in a leader snapshot: {}", count);
     response.complete = complete != 0;
-    response.partitions.reserve(count);
+    response.partitions.reserve(std::min(count, MAX_ENDPOINT_RESERVE));
+    size_t total_records = 0;
     for (size_t i = 0; i < count; ++i)
     {
         VirtualPartsSnapshotPartition partition;
@@ -1123,7 +1150,10 @@ VirtualPartsSnapshotResponse SharedMergeTreePartsUpdateLeaderEndpoint::ask(
         *in >> "\t" >> records >> "\n";
         if (records > MAX_ENDPOINT_ITEMS)
             throw Exception(ErrorCodes::INCORRECT_DATA, "Too many records in a leader snapshot partition: {}", records);
-        partition.records.reserve(records);
+        total_records += records;
+        if (total_records > MAX_LEADER_SNAPSHOT_RECORDS)
+            throw Exception(ErrorCodes::INCORRECT_DATA, "Too many records in a leader snapshot: {}", total_records);
+        partition.records.reserve(std::min(records, MAX_ENDPOINT_RESERVE));
         for (size_t j = 0; j < records; ++j)
         {
             String name;
@@ -1166,7 +1196,9 @@ void SharedMergeTreeMetadataCacheHintEndpoint::processQuery(const HTMLForm & par
         && partRecordMatches(storage, request.partition_id, request.part_name, request.record_czxid, request.metadata_version))
     {
         const String part_path = fs::path(storage.getPartsRootOnDisk()) / request.part_name;
-        found = metadata_storage->exportCacheSubtree(part_path, serialized);
+        /// The directory of the part has the czxid of its record: they are created by one multi. The view of the records can be ahead of
+        /// the cache, which may still have the directory of a former part of the same name. The asker does not accept more bytes.
+        found = metadata_storage->exportCacheSubtree(part_path, request.record_czxid, serialized) && serialized.size() <= MAX_PART_FETCH_TOTAL_BYTES;
     }
     out << "found: " << (found ? 1 : 0) << "\n";
     if (found)
@@ -1192,7 +1224,7 @@ std::optional<String> SharedMergeTreeMetadataCacheHintEndpoint::ask(
     if (!found)
         return std::nullopt;
     String serialized;
-    readStringBinary(serialized, *in);
+    readStringBinary(serialized, *in, MAX_PART_FETCH_TOTAL_BYTES);
     return serialized;
 }
 
@@ -1246,6 +1278,7 @@ void SharedMergeTreeDataPartsFetchEndpoint::processQuery(const HTMLForm & params
                                 response.auxiliary_info = std::move(generated.auxiliary_info);
                                 response.index_granularity = std::move(generated.index_granularity);
                                 response.primary_index_present = generated.primary_index_present;
+                                response.primary_key = std::move(generated.primary_key);
                                 response.primary_index_columns = generated.primary_index_columns;
                                 response.primary_index = std::move(generated.primary_index);
                             }

@@ -161,8 +161,9 @@ struct MergeTreeWriterSettings
     size_t min_columns_to_activate_adaptive_write_buffer{};
     size_t adaptive_write_buffer_initial_size{};
     bool compress_per_column_in_compact_parts{};
-    size_t compact_parts_max_bytes_to_buffer{};
-    size_t compact_parts_max_granules_to_buffer{};
+    /// The stripes of Compact parts are only available in ClickHouse Cloud. Otherwise every granule is a stripe, whatever the settings are.
+    size_t compact_parts_max_bytes_to_buffer = 0;
+    size_t compact_parts_max_granules_to_buffer = 1;
     bool apply_adaptive_codec = false;
 };
 

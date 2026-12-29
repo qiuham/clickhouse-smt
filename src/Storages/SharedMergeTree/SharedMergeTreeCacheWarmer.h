@@ -18,7 +18,7 @@ class StorageSharedMergeTree;
 
 /// The filesystem-cache warmer of one SharedMergeTree table (G04, phase 2): pulls the logical data
 /// files of a part that just became Active into the local filesystem cache in the background, so the
-/// first SELECT does not pay the remote download. [推断] A descriptive name, not an official class.
+/// first SELECT does not pay the remote download. [Inferred] A descriptive name, not an official class.
 ///
 /// Scheduling model: a process-level shared pool (see getCacheWarmerThreadPool in
 /// Interpreters/getCacheWarmerThreadPool.h), sized by the global default of `cache_warmer_threads` (0 disables

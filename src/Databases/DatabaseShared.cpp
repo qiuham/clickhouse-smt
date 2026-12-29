@@ -1,3 +1,7 @@
+#include "config.h"
+
+#if CLICKHOUSE_CLOUD
+
 #include <Databases/DatabaseShared.h>
 
 #include <Databases/DatabaseFactory.h>
@@ -5,10 +9,10 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/DDLGuard.h>
 #include <Interpreters/DatabaseCatalog.h>
-#include <Interpreters/SharedCatalogAlter.h>
-#include <Interpreters/SharedCatalogDDL.h>
-#include <Interpreters/SharedCatalogEngines.h>
-#include <Interpreters/SharedCatalogPublished.h>
+#include <Interpreters/SharedCatalog/SharedCatalogAlter.h>
+#include <Interpreters/SharedCatalog/SharedCatalogDDL.h>
+#include <Interpreters/SharedCatalog/SharedCatalogEngines.h>
+#include <Interpreters/SharedCatalog/SharedCatalogPublished.h>
 #include <Interpreters/SharedDatabaseCatalog.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTFunction.h>
@@ -360,3 +364,5 @@ nothing of them is stored on its own disks.
 }
 
 }
+
+#endif

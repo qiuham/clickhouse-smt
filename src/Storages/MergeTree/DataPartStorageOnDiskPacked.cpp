@@ -4,8 +4,6 @@
 #include <IO/Operators.h>
 #include <IO/ReadBufferFromString.h>
 #include <IO/ReadBufferFromMemory.h>
-#include <Disks/DiskObjectStorage/MetadataStorages/Keeper/MetadataStorageFromKeeper.h>
-#include <Disks/DiskObjectStorage/MetadataStorages/getKeeperMetadataStorage.h>
 #include <IO/ReadBufferFromFileBase.h>
 #include <IO/ReadBufferFromFileView.h>
 #include <IO/ReadPipeline.h>
@@ -13,6 +11,13 @@
 #include <IO/ReadHelpers.h>
 #include <IO/copyData.h>
 #include <Disks/SingleDiskVolume.h>
+#include "config.h"
+
+#if CLICKHOUSE_CLOUD
+#include <Disks/DiskObjectStorage/MetadataStorages/Keeper/MetadataStorageFromKeeper.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/Keeper/getKeeperMetadataStorage.h>
+#endif
+
 #include <Disks/IDiskTransaction.h>
 #include <Storages/MergeTree/IMergeTreeDataPart.h>
 #include <Storages/MergeTree/MergeTreeData.h>
@@ -28,6 +33,7 @@ namespace ErrorCodes
     extern const int NOT_IMPLEMENTED;
     extern const int NOT_INITIALIZED;
     extern const int FILE_DOESNT_EXIST;
+    extern const int INCORRECT_DATA;
 }
 
 DataPartStorageOnDiskPacked::DataPartStorageOnDiskPacked(
@@ -205,14 +211,18 @@ Poco::Timestamp DataPartStorageOnDiskPacked::getFileLastModified(const String & 
     return disk->getLastModified(getRelativeDataPath());
 }
 
-const String * DataPartStorageOnDiskPacked::findFileOverride(const std::string & file_name) const
+const String * DataPartStorageOnDiskPacked::findFileOverride([[maybe_unused]] const std::string & file_name) const
 {
+#if CLICKHOUSE_CLOUD
     /// Use the shared capability lookup: it unwraps a filesystem cache disk (`type = cache`) to the Keeper metadata
     /// storage, while a direct cast to DiskObjectStorage would fail for a cached shared disk (agy #3).
     const auto * keeper_storage = getKeeperMetadataStorage(volume->getDisk());
     if (!keeper_storage)
         return nullptr;
     return keeper_storage->getScopedFileContentOverride((fs::path(root_path) / part_dir / file_name).string());
+#else
+    return nullptr;
+#endif
 }
 
 bool DataPartStorageOnDiskPacked::existsFileImpl(const std::string & file_name) const
@@ -1208,8 +1218,17 @@ void DataPartStorageOnDiskPacked::deserializeAuxiliaryInfo(ReadBuffer & in)
 
     in >> "part header: \n";
     auto index = PackedFilesReader::readIndex(in);
-    reader.emplace(index);
     in >> "\n";
+    assertEOF(in);
+
+    /// The index comes from another server: every file of it has to be inside the archive that is here.
+    const UInt64 archive_size = getFileSize(DATA_FILE_NAME);
+    for (const auto & [file_name, position] : index)
+        if (position.size > archive_size || position.offset > archive_size - position.size)
+            throw Exception(ErrorCodes::INCORRECT_DATA,
+                "File {} (offset {}, size {}) in the received index of {} is out of the archive of {} bytes",
+                file_name, position.offset, position.size, getRelativeDataPath(), archive_size);
+    reader.emplace(std::move(index));
 }
 #endif
 

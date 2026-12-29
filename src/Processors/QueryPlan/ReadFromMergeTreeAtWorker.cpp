@@ -1,3 +1,7 @@
+#include "config.h"
+
+#if CLICKHOUSE_CLOUD
+
 #include <Processors/QueryPlan/ReadFromMergeTreeAtWorker.h>
 #include <Processors/QueryPlan/ReadFromMergeTree.h>
 
@@ -28,3 +32,5 @@ Strings ReadFromMergeTreeAtWorker::getShardsForDistributedRead() const
 }
 
 }
+
+#endif

@@ -26,6 +26,8 @@
 #include <Storages/MergeTree/checkDataPart.h>
 #include <Common/ThrottlerArray.h>
 
+#include "config.h"
+
 #include <algorithm>
 #include <ranges>
 
@@ -107,6 +109,7 @@ private:
     void finish();
 };
 
+#if CLICKHOUSE_CLOUD
 /// Worst-case memory of the per-column buffers of a Compact part read with all its columns:
 /// the configured read buffer per column, and one more per column if it prefetches.
 static size_t estimateCompactMultiBufferMemory(const IMergeTreeDataPart & part, const ReadSettings & read_settings)
@@ -116,6 +119,7 @@ static size_t estimateCompactMultiBufferMemory(const IMergeTreeDataPart & part, 
     bool use_prefetch = is_remote ? read_settings.remote_fs_settings.prefetch : read_settings.local_fs_settings.prefetch;
     return part.getColumns().size() * buffer_size * (use_prefetch ? 2 : 1);
 }
+#endif
 
 MergeTreeSequentialSource::MergeTreeSequentialSource(
     SharedHeader result_header,
@@ -194,6 +198,7 @@ MergeTreeSequentialSource::MergeTreeSequentialSource(
             break;
     }
 
+#if CLICKHOUSE_CLOUD
     /// Whole-part prefetch of a small Compact part: read it with one buffer of the size of the part.
     /// Keep the original settings for patch readers so they do not inherit the part-sized buffer.
     MergeTreeReaderSettings original_reader_settings = MergeTreeReaderSettings::createForMergeMutation(read_settings);
@@ -243,6 +248,9 @@ MergeTreeSequentialSource::MergeTreeSequentialSource(
     std::optional<MergeTreeReaderSettings> patch_reader_settings;
     if (compact_parts_read_method == CompactPartsReadMethod::SingleBuffer && !read_task_info->patch_parts.empty())
         patch_reader_settings = std::move(original_reader_settings);
+#else
+    MergeTreeReaderSettings reader_settings = MergeTreeReaderSettings::createForMergeMutation(std::move(read_settings));
+#endif
 
     MergeTreeReadTask::Extras extras =
     {
@@ -250,7 +258,9 @@ MergeTreeSequentialSource::MergeTreeSequentialSource(
         .patch_join_cache = patch_join_cache.get(),
         .reader_settings = reader_settings,
         .storage_snapshot = storage_snapshot,
+#if CLICKHOUSE_CLOUD
         .patch_reader_settings = std::move(patch_reader_settings),
+#endif
     };
 
     readers = MergeTreeReadTask::createReaders(read_task_info, extras, mark_ranges, patch_ranges);

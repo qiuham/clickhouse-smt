@@ -5,6 +5,7 @@
 #include <fstream>
 #include <sstream>
 #include <algorithm>
+#include <optional>
 #include <vector>
 #include <chrono>
 #include <ctime>
@@ -18,13 +19,15 @@
 #include <Common/Exception.h>
 #include <Common/re2.h>
 #include <Common/RemoteHostFilter.h>
+#include <Common/HTTPConnectionPool.h>
 #include <Common/ObjectStorageKeyGenerator.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/ZooKeeper/KeeperException.h>
+#include <Common/ZooKeeper/KeeperMultiRead.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/Keeper/KeeperBlobManager.h>
-#include <Disks/DiskObjectStorage/MetadataStorages/Keeper/KeeperBlobReferenceWalker.h>
-#include <Disks/DiskObjectStorage/MetadataStorages/Keeper/OrphanReclaimPolicy.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/Keeper/OrphanReclaim/KeeperBlobReferenceWalker.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/Keeper/OrphanReclaim/OrphanReclaimPolicy.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/StoredObject.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/S3/S3ObjectStorage.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/ObjectStorageIterator.h>
@@ -32,10 +35,14 @@
 #include <IO/S3/URI.h>
 #include <IO/S3/Credentials.h>
 #include <IO/S3Settings.h>
+#include <IO/ConnectionTimeouts.h>
+#include <IO/HTTPCommon.h>
 #include <IO/WriteBufferFromFile.h>
 #include <IO/WriteHelpers.h>
 #include <Formats/FormatSettings.h>
 #include <Interpreters/Context.h>
+#include <Poco/Net/HTTPRequest.h>
+#include <Poco/Net/HTTPResponse.h>
 #include <Poco/URI.h>
 #include <Poco/Util/XMLConfiguration.h>
 #if USE_SSL
@@ -49,6 +56,7 @@ namespace DB
 {
 namespace ErrorCodes
 {
+    extern const int ABORTED;
     extern const int BAD_ARGUMENTS;
     extern const int SUPPORT_IS_DISABLED;
 }
@@ -163,6 +171,94 @@ String endpointIdentityFromURI(const Poco::URI & uri)
     return result;
 }
 
+/// The time of the object storage: the `Date` of its answer, whatever the answer is. The age of an object is told by its own clock (the
+/// LastModified comes from there), not by the clock of this host. Empty if there is no such answer.
+std::optional<Int64> readObjectStorageClock(const Poco::URI & uri)
+{
+    try
+    {
+        auto session = makeHTTPSession(HTTPConnectionGroupType::HTTP, uri, ConnectionTimeouts());
+        Poco::Net::HTTPRequest request(Poco::Net::HTTPRequest::HTTP_HEAD, "/", Poco::Net::HTTPRequest::HTTP_1_1);
+        request.setHost(uri.getHost(), uri.getPort());
+        session->sendRequest(request);
+        Poco::Net::HTTPResponse response;
+        session->receiveResponse(response);
+        if (!response.has("Date"))
+            return {};
+        return static_cast<Int64>(response.getDate().epochTime());
+    }
+    catch (...)
+    {
+        std::cerr << "Cannot read the clock of the object storage: " << getCurrentExceptionMessage(false) << std::endl;
+        return {};
+    }
+}
+
+using DirectoryInstance = KeeperBlobReferenceWalker::DirectoryInstance;
+
+/// The disk must be as it was walked: any difference means that some server still works with it. `own_batches`: batches were added to the
+/// dead queue by this program, so its children differ.
+void checkDirectoriesUnchanged(
+    zkutil::ZooKeeper & zookeeper, const std::map<String, DirectoryInstance> & directories, const String & dead_path, bool own_batches)
+{
+    /// A follower can be behind.
+    zookeeper.sync(dead_path);
+    Strings paths;
+    size_t max_path_size = 0;
+    for (const auto & [path, _] : directories)
+    {
+        paths.push_back(path);
+        max_path_size = std::max(max_path_size, path.size());
+    }
+    const size_t page = std::min<size_t>(1000, multiReadBatch(zookeeper, std::max<size_t>(1, paths.size()), max_path_size));
+    for (size_t begin = 0; begin < paths.size(); begin += page)
+    {
+        const Strings batch(paths.begin() + begin, paths.begin() + std::min(paths.size(), begin + page));
+        const auto responses = zookeeper.exists(batch);
+        for (size_t i = 0; i < batch.size(); ++i)
+        {
+            const auto & expected = directories.at(batch[i]);
+            const auto & stat = responses[i].stat;
+            bool same = responses[i].error == Coordination::Error::ZOK && stat.czxid == expected.czxid && stat.version == expected.version;
+            if (same && !(own_batches && batch[i] == dead_path))
+                same = stat.cversion == expected.cversion && stat.pzxid == expected.pzxid && stat.numChildren == expected.numChildren;
+            if (!same)
+                throw Exception(ErrorCodes::ABORTED,
+                    "Keeper node '{}' changed since it was walked: a server still uses the disk. Stop all of them and run the inventory again", batch[i]);
+        }
+    }
+}
+
+/// The same check in the multi that adds a batch, for the directories every publish goes through: the service ones and those near the
+/// root (the tables, whose children are the parts). As many as fit into `max_bytes`; the others are checked before and after.
+Coordination::Requests makeDirectoryChecks(
+    const std::map<String, DirectoryInstance> & directories, const String & root, const String & dead_path, bool own_batches, size_t max_bytes)
+{
+    static constexpr size_t MAX_CHECKS = 1000;
+    static constexpr size_t CHECK_OVERHEAD = 128;
+    static constexpr auto TABLE_DEPTH = 2;
+    const auto root_depth = std::ranges::count(root, '/');
+    std::vector<std::pair<Int64, String>> ordered;
+    for (const auto & [path, _] : directories)
+        if (const auto depth = std::ranges::count(path, '/') - root_depth; depth <= TABLE_DEPTH)
+            ordered.emplace_back(depth, path);
+    std::ranges::sort(ordered);
+
+    Coordination::Requests checks;
+    size_t bytes = 0;
+    for (const auto & [_, path] : ordered)
+    {
+        bytes += path.size() + CHECK_OVERHEAD;
+        if (checks.size() >= MAX_CHECKS || (max_bytes && bytes > max_bytes))
+            break;
+        const auto & instance = directories.at(path);
+        const bool check_children = !(own_batches && path == dead_path);
+        checks.push_back(KeeperBlobManager::makeCheckStat(
+            path, instance.version, instance.czxid, /*ephemeral_owner=*/ -1, check_children ? instance.cversion : -1));
+    }
+    return checks;
+}
+
 struct InventoryRow
 {
     String key;
@@ -176,6 +272,112 @@ struct InventoryRow
     String life;
     String keeper_node;
 };
+
+/// Puts the objects that pass all the gates into the dead queue. All of them, or none: if something goes wrong on the way, or the disk
+/// turns out to be in use, the batches added here are taken back (a server deletes the objects of a batch only after
+/// `deleted_objects_delay_sec`). Returns the number of the objects.
+size_t enqueueOrphans(
+    zkutil::ZooKeeper & zookeeper,
+    const KeeperBlobReferenceWalker::WalkResult & walk,
+    const OrphanPriorReport & prior_report,
+    const std::vector<OrphanCurrentObject> & current_objects,
+    const std::map<String, UInt64> & size_by_key,
+    const OrphanTargetIdentity & target,
+    UInt64 min_age_sec,
+    bool allow_short_min_age)
+{
+    OrphanReclaimGates gates;
+    gates.current_target = target;
+    gates.current_report_type = String(ORPHAN_REPORT_TYPE);
+    gates.current_walk_complete = walk.status == KeeperBlobReferenceWalker::Status::Complete;
+    gates.current_walk_degraded = walk.degraded;
+    gates.current_unparseable_nodes = walk.unparseable_nodes.size();
+    gates.current_layout_violations = walk.layout_violations.size();
+    gates.orphan_min_age_sec = min_age_sec;
+    gates.allow_short_min_age = allow_short_min_age;
+    const std::vector<String> selected = selectOrphansForReclaim(prior_report, current_objects, gates);
+
+    const String & keeper_path = target.keeper_path;
+    const KeeperBlobManager blob_manager(keeper_path);
+    const String & dead_path = blob_manager.deadRoot();
+    if (!walk.directories.contains(keeper_path) || !walk.directories.contains(dead_path))
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Internal error: the walk has no state of '{}' or '{}'", keeper_path, dead_path);
+
+    const UInt64 max_request_size = zookeeper.getArgs().max_request_size;
+    const UInt64 byte_budget = max_request_size ? std::max<UInt64>(1, max_request_size / 2) : 0;
+    const UInt64 overhead = dead_path.size() + 128;
+
+    checkDirectoriesUnchanged(zookeeper, walk.directories, dead_path, /*own_batches=*/ false);
+
+    Strings created;
+    try
+    {
+        size_t position = 0;
+        while (position < selected.size())
+        {
+            StoredObjects chunk;
+            chunk.reserve(KeeperBlobManager::MAX_OBJECTS_IN_BATCH);
+            while (position + chunk.size() < selected.size() && chunk.size() < KeeperBlobManager::MAX_OBJECTS_IN_BATCH)
+            {
+                const String & key = selected[position + chunk.size()];
+                auto size_it = size_by_key.find(key);
+                if (size_it == size_by_key.end())
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS, "Internal error: selected key '{}' has no listed size", key);
+                chunk.emplace_back(key, String(), size_it->second);
+            }
+            while (byte_budget)
+            {
+                const UInt64 payload = KeeperBlobManager::serializeBatch(chunk).size();
+                if (payload + overhead <= byte_budget)
+                    break;
+                if (chunk.size() == 1)
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                        "A single dead-queue batch entry ({} bytes + {} overhead) exceeds the max_request_size/2 budget {}",
+                        payload, overhead, byte_budget);
+                /// Not one by one: every step serializes the chunk again.
+                chunk.erase(chunk.begin() + chunk.size() / 2, chunk.end());
+            }
+
+            Coordination::Requests requests = makeDirectoryChecks(
+                walk.directories, keeper_path, dead_path, /*own_batches=*/ !created.empty(), /*max_bytes=*/ max_request_size / 4);
+            const size_t first_enqueue = requests.size();
+            blob_manager.addEnqueueRequests(chunk, requests);
+            const auto responses = zookeeper.multi(requests);
+            for (size_t i = first_enqueue; i < responses.size(); ++i)
+                created.push_back(dynamic_cast<const Coordination::CreateResponse &>(*responses[i]).path_created);
+            position += chunk.size();
+        }
+        checkDirectoriesUnchanged(zookeeper, walk.directories, dead_path, /*own_batches=*/ !created.empty());
+    }
+    catch (...)
+    {
+        Strings left;
+        for (const auto & path : created)
+        {
+            try
+            {
+                /// Version 0: as it was created. A batch some server has taken (it has a `lock` child then) stays.
+                const auto code = zookeeper.tryRemove(path, 0);
+                if (code != Coordination::Error::ZOK && code != Coordination::Error::ZNONODE)
+                    left.push_back(path);
+            }
+            catch (...)
+            {
+                left.push_back(path);
+            }
+        }
+        std::cerr << "The reclaim failed, " << created.size() << " batch(es) were added to the dead queue, " << created.size() - left.size()
+                  << " of them were taken back" << std::endl;
+        if (!left.empty())
+            std::cerr << "Not taken back (remove these Keeper nodes before any server starts, unless their objects are known to be garbage):" << std::endl;
+        for (const auto & path : left)
+            std::cerr << path << std::endl;
+        if (zookeeper.expired())
+            std::cerr << "The session was lost: a batch whose answer was lost may be in " << dead_path << " as well" << std::endl;
+        throw;
+    }
+    return selected.size();
+}
 }
 }
 
@@ -311,6 +513,13 @@ int runOrphanMode(const OrphanModeOptions & options)
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeGarbageCleaner");
     auto zookeeper = zkutil::ZooKeeper::createWithoutKillingPreviousSessions(address);
 
+    /// Before the walk: what is uploaded after this moment is never older than it.
+    const auto storage_clock = readObjectStorageClock(Poco::URI(options.endpoint));
+    if (reclaim_mode && !storage_clock)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "The object storage at '{}' does not tell its time (a Date header), so the age of its objects is not known: nothing is reclaimed",
+            options.endpoint);
+
     KeeperBlobReferenceWalker walker(batch_size_hint);
     KeeperBlobReferenceWalkOptions walk_options;
     walk_options.sync_on_start = true;
@@ -402,7 +611,8 @@ int runOrphanMode(const OrphanModeOptions & options)
     re2::RE2 layout_pattern(layout_regex);
 
     const Int64 scan_start_sec = static_cast<Int64>(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
-    const Int64 keeper_start_sec = static_cast<Int64>(std::chrono::system_clock::to_time_t(walk.keeper_start));
+    /// The clock of the storage. The one of this host only for a report, if there is no other.
+    const Int64 keeper_start_sec = storage_clock.value_or(static_cast<Int64>(std::chrono::system_clock::to_time_t(walk.keeper_start)));
 
     std::vector<InventoryRow> rows;
     std::vector<OrphanCurrentObject> current_objects;
@@ -455,7 +665,7 @@ int runOrphanMode(const OrphanModeOptions & options)
         {
             row.classification = "unknown";
         }
-        else if (!row.mtime_known || row.mtime_sec > scan_start_sec)
+        else if (!row.mtime_known)
         {
             row.classification = "unknown";
         }
@@ -498,6 +708,11 @@ int runOrphanMode(const OrphanModeOptions & options)
 
     const Int64 scan_end_sec = static_cast<Int64>(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
 
+    /// The gates and the queue first: a report with mode=reclaim exists only if the reclaim it tells about was done.
+    size_t enqueued = 0;
+    if (reclaim_mode)
+        enqueued = enqueueOrphans(*zookeeper, walk, *prior_report, current_objects, size_by_key, current_target, min_age_sec, allow_short_min_age);
+
     /// Write the report to a sibling temporary file, fsync it and atomically rename it: an interrupted run never leaves a half
     /// report, and a failed run removes the temporary file without throwing.
     const std::filesystem::path output_path(output);
@@ -526,9 +741,11 @@ int runOrphanMode(const OrphanModeOptions & options)
             emit("mode", reclaim_mode ? "reclaim" : "inventory");
             emit("reclaim_from", reclaim_mode ? options.reclaim_from : String());
             emit("offline_reclaim", (reclaim_mode && options.offline_reclaim) ? "1" : "0");
+            emit("enqueued_objects", toString(enqueued));
             emit("scan_start", formatTime(scan_start_sec));
             emit("scan_end", formatTime(scan_end_sec));
             emit("keeper_start", formatTime(keeper_start_sec));
+            emit("keeper_start_clock", storage_clock ? "object_storage" : "local");
             emit("s3_endpoint_identity", current_target.s3_endpoint_identity);
             emit("bucket", bucket);
             emit("object_key_prefix", object_key_prefix);
@@ -651,74 +868,6 @@ int runOrphanMode(const OrphanModeOptions & options)
 
     std::filesystem::rename(temp_output, output_path);
     renamed = true;
-
-    size_t enqueued = 0;
-    if (reclaim_mode)
-    {
-        OrphanReclaimGates gates;
-        gates.current_target = current_target;
-        gates.current_report_type = String(ORPHAN_REPORT_TYPE);
-        gates.current_walk_complete = walk.status == KeeperBlobReferenceWalker::Status::Complete;
-        gates.current_walk_degraded = walk.degraded;
-        gates.current_unparseable_nodes = walk.unparseable_nodes.size();
-        gates.current_layout_violations = walk.layout_violations.size();
-        gates.orphan_min_age_sec = min_age_sec;
-        gates.allow_short_min_age = allow_short_min_age;
-        std::vector<String> selected = selectOrphansForReclaim(*prior_report, current_objects, gates);
-
-        KeeperBlobManager blob_manager(keeper_path);
-        const String & dead_path = blob_manager.deadRoot();
-        const UInt64 max_request_size = zookeeper->getArgs().max_request_size;
-        const UInt64 byte_budget = max_request_size ? std::max<UInt64>(1, max_request_size / 2) : 0;
-        size_t position = 0;
-        while (position < selected.size())
-        {
-            StoredObjects chunk;
-            chunk.reserve(KeeperBlobManager::MAX_OBJECTS_IN_BATCH);
-            while (position + chunk.size() < selected.size() && chunk.size() < KeeperBlobManager::MAX_OBJECTS_IN_BATCH)
-            {
-                const String & key = selected[position + chunk.size()];
-                auto size_it = size_by_key.find(key);
-                if (size_it == size_by_key.end())
-                    throw Exception(ErrorCodes::BAD_ARGUMENTS, "Internal error: selected key '{}' has no listed size", key);
-                chunk.emplace_back(key, String(), size_it->second);
-            }
-            if (byte_budget)
-            {
-                const UInt64 overhead = static_cast<UInt64>(keeper_path.size()) * 2 + dead_path.size() + 128;
-                while (!chunk.empty())
-                {
-                    const UInt64 payload = KeeperBlobManager::serializeBatch(chunk).size();
-                    if (payload + overhead <= byte_budget)
-                        break;
-                    if (chunk.size() == 1)
-                        throw Exception(ErrorCodes::BAD_ARGUMENTS,
-                            "A single dead-queue batch entry ({} bytes + {} overhead) exceeds the max_request_size/2 budget {}",
-                            payload, overhead, byte_budget);
-                    chunk.pop_back();
-                }
-            }
-            if (chunk.empty())
-                throw Exception(ErrorCodes::BAD_ARGUMENTS, "Internal error: empty dead-queue chunk");
-
-            Coordination::Requests requests;
-            requests.push_back(KeeperBlobManager::makeCheckStat(keeper_path, walk.keeper_root_version, walk.keeper_root_czxid));
-            requests.push_back(KeeperBlobManager::makeCheckStat(dead_path, -1, walk.dead_czxid));
-            blob_manager.addEnqueueRequests(chunk, requests);
-            try
-            {
-                zookeeper->multi(requests);
-            }
-            catch (...)
-            {
-                std::cerr << "Dead-queue enqueue failed after " << enqueued << " of " << selected.size()
-                          << " object(s); stopping without retry" << std::endl;
-                throw;
-            }
-            enqueued += chunk.size();
-            position += chunk.size();
-        }
-    }
 
     std::cerr << "Status " << KeeperBlobReferenceWalker::statusName(walk.status)
               << (walk.degraded ? " (degraded)" : "") << ": " << rows.size() << " object(s) reported ("

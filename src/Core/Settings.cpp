@@ -6539,6 +6539,12 @@ Allow long-running DDL queries (CREATE AS SELECT and POPULATE) in Replicated dat
     DECLARE(UInt64, database_shared_drop_table_delay_seconds, 8 * 60 * 60, R"(
 The delay in seconds before a dropped table is actually removed from a Shared database. This allows to recover the table within this time using `UNDROP TABLE` statement.
 )", 0) \
+    DECLARE(Bool, shared_catalog_wait_for_replicas, false, R"(
+Before a query is sent to other servers of the Shared Catalog cluster (parallel replicas and `clusterAllReplicas`), wait until they have the tables of the query as this server sees them: the last change of these tables is applied there, and none of them is still being loaded.
+)", 0) \
+    DECLARE(UInt64, shared_catalog_wait_for_replicas_timeout_ms, 1000, R"(
+How long `shared_catalog_wait_for_replicas` waits, in milliseconds, for the whole query. After that, parallel replicas do without the servers that are not ready, and `clusterAllReplicas` throws an exception. 0 means no limit of its own: only the cancellation of the query and `max_execution_time` stop the waiting.
+)", 0) \
     DECLARE(Bool, cloud_mode, false, R"(
 Cloud mode
 
@@ -7231,7 +7237,7 @@ Whether to use only prewhere columns size to determine reading task size.
 Hard lower limit on the task size (even when the number of granules is low and the number of available threads is high we won't allocate smaller tasks
 )", 0) \
     DECLARE(UInt64, merge_tree_compact_parts_min_granules_to_multibuffer_read, 16, R"(
-Number of granules in a compact part of a `MergeTree` table to read it with a buffer per column (the multibuffer reader). Inside a stripe of a compact part the data of a column is contiguous (see the `MergeTree` settings `compact_parts_max_granules_to_buffer` and `compact_parts_max_bytes_to_buffer`), so the buffer of a column reads it sequentially, the columns are prefetched in parallel, and a query that reads a subset of columns does not read the other columns. On remote filesystems the multibuffer reader makes one read request per column instead of one per granule range. The threshold is applied to the number of granules of a single read task, not to the size of the part: a read is done with a single buffer when it touches both fewer granules than this threshold and fewer granules than the number of columns being read, because in that case the single buffer reader issues fewer read requests than the multibuffer reader. The threshold does not apply when the read task touches several consecutive granules of one stripe and their data does not fit into the read buffer: the single buffer would read the stripe again for every granule, so the multibuffer reader is used. A part written without stripes is always read with a single buffer.
+Only has an effect in ClickHouse Cloud. Number of granules in a compact part of a `MergeTree` table to read it with a buffer per column (the multibuffer reader). Inside a stripe of a compact part the data of a column is contiguous (see the `MergeTree` settings `compact_parts_max_granules_to_buffer` and `compact_parts_max_bytes_to_buffer`), so the buffer of a column reads it sequentially, the columns are prefetched in parallel, and a query that reads a subset of columns does not read the other columns. On remote filesystems the multibuffer reader makes one read request per column instead of one per granule range. The threshold is applied to the number of granules of a single read task, not to the size of the part: a read is done with a single buffer when it touches both fewer granules than this threshold and fewer granules than the number of columns being read, because in that case the single buffer reader issues fewer read requests than the multibuffer reader. The threshold does not apply when the read task touches several consecutive granules of one stripe and their data does not fit into the read buffer: the single buffer would read the stripe again for every granule, so the multibuffer reader is used. A part written without stripes is always read with a single buffer.
 )", 0) \
     \
     DECLARE(Bool, send_table_structure_on_insert_with_inline_data, true, R"(
@@ -9292,15 +9298,6 @@ Maximum number of WebAssembly UDF instances that can run in parallel per functio
     DECLARE(Bool, allow_experimental_eval_table_function, false, R"(
 Enable experimental table function `eval`.
 )", EXPERIMENTAL) \
-    \
-    DECLARE(Bool, shared_catalog_wait_for_replicas, false, R"(
-Wait during query execution until the other servers of the Shared Catalog cluster have applied the required Catalog version
-before sending queries to parallel replicas or clusterAllReplicas over the Catalog cluster. Default off.
-)", 0) \
-    DECLARE(UInt64, shared_catalog_wait_for_replicas_timeout_ms, 1000, R"(
-Timeout in milliseconds for shared_catalog_wait_for_replicas. 0 means no separate wait timeout (only query cancellation and
-max_execution_time). After timeout, parallel replicas treat lagging replicas as unavailable; clusterAllReplicas throws.
-)", 0) \
     /* ####################################################### */ \
     /* ############ END OF EXPERIMENTAL FEATURES ############# */ \
     /* ####################################################### */ \

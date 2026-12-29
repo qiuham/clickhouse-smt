@@ -47,6 +47,8 @@ const VersionToSettingsChangesMap & getSettingsChangesHistory()
         });
         addSettingsChanges(settings_changes_history, "26.8",
         {
+            {"shared_catalog_wait_for_replicas", false, false, "New setting to wait until the other servers of the Shared Catalog have the tables of a query before it is sent to them."},
+            {"shared_catalog_wait_for_replicas_timeout_ms", 1000, 1000, "New setting that limits the time of `shared_catalog_wait_for_replicas`."},
             {"async_insert_use_deduplication_cache", true, true, "New setting to disable the deduplication cache for asynchronous inserts."},
             {"json_extract_use_cast_string_to_date_time_mode", false, true, "`JSONExtract` parses `DateTime` values according to `cast_string_to_date_time_mode` instead of `date_time_input_format`. `compatibility` with versions before 26.8 restores the previous behavior."},
             {"backup_s3_expired_token_retry_timeout_ms", 0, 120000, "Retry S3 backup and restore requests after an expired token; 0 restores the previous behavior."},

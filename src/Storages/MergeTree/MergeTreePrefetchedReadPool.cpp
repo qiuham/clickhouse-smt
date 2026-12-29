@@ -15,6 +15,8 @@
 #include <Common/threadPoolCallbackRunner.h>
 #include <Common/setThreadName.h>
 
+#include "config.h"
+
 
 namespace ProfileEvents
 {
@@ -452,8 +454,10 @@ void MergeTreePrefetchedReadPool::fillPerPartStatistics()
         /// Every requested column is charged, even if the part has no column with this name: the name
         /// can be resolved to another column of the part by the reader (e.g. a pending `RENAME COLUMN`),
         /// and every requested column has at most one buffer, so the estimate stays an upper bound.
-        auto get_compact_part_buffer_size = [&](const IMergeTreeDataPartInfoForReader & part_info) -> std::optional<size_t>
+        /// Outside of ClickHouse Cloud there is one buffer for all columns, and it is not prefetched.
+        auto get_compact_part_buffer_size = [&]([[maybe_unused]] const IMergeTreeDataPartInfoForReader & part_info) -> std::optional<size_t>
         {
+#if CLICKHOUSE_CLOUD
             if (!part_info.isCompactPart())
                 return std::nullopt;
 
@@ -470,6 +474,9 @@ void MergeTreePrefetchedReadPool::fillPerPartStatistics()
             if (read_settings.local_fs_settings.prefetch)
                 buffer_size *= 2;
             return std::max<size_t>(buffer_size, 1);
+#else
+            return std::nullopt;
+#endif
         };
 
         auto update_stat_for_column = [&](const IMergeTreeDataPartInfoForReader & part_info,
@@ -511,6 +518,7 @@ void MergeTreePrefetchedReadPool::fillPerPartStatistics()
             for (const auto & column : pre_columns)
                 update_stat_for_column(part_info, compact_part_buffer_size, column.name);
 
+#if CLICKHOUSE_CLOUD
         /// The readers of the patch parts are prefetched together with the readers of the part.
         for (size_t patch_idx = 0; patch_idx < read_info.patch_parts.size(); ++patch_idx)
         {
@@ -519,6 +527,7 @@ void MergeTreePrefetchedReadPool::fillPerPartStatistics()
             for (const auto & column : read_info.task_columns.patch_columns.at(patch_idx))
                 update_stat_for_column(patch_part_info, patch_compact_part_buffer_size, column.name);
         }
+#endif
     }
 }
 

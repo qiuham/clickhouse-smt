@@ -744,14 +744,14 @@ public:
     /// Prewarm mark cache, index mark cache, and primary index cache for the most recent data parts.
     void prewarmCaches(ThreadPool & pool, const CachesToPrewarm & caches);
 
-    /// The compiled `cache_populated_by_fetch_filename_regexp` (empty: every logical data file). [推断]
+    /// The compiled `cache_populated_by_fetch_filename_regexp` (empty: every logical data file). [inferred]
     /// The member is private; the SharedMergeTree cache warmer (G04) reads it through this narrow accessor.
     MultiVersion<re2::RE2>::Version getFilenameRegexpForCachePrewarming() const { return filename_regexp_for_cache_prewarming.get(); }
-    /// Compiles `cache_populated_by_fetch_filename_regexp` and stores it; throws on an invalid pattern. [推断]
+    /// Compiles `cache_populated_by_fetch_filename_regexp` and stores it; throws on an invalid pattern. [inferred]
     void setFilenameRegexpForCachePrewarming(const String & pattern);
     /// The single source of the compilation (shared by setFilenameRegexpForCachePrewarming and the CREATE/ALTER
     /// validation of StorageSharedMergeTree::checkNewSettings): nullptr for an empty pattern, throws
-    /// CANNOT_COMPILE_REGEXP on an invalid one. [推断]
+    /// CANNOT_COMPILE_REGEXP on an invalid one. [inferred]
     static std::unique_ptr<const re2::RE2> compileFilenameRegexpForCachePrewarming(const String & pattern);
 
     String getLogName() const { return log.loadName(); }
@@ -1935,8 +1935,17 @@ protected:
         DataPartState state,
         const DataPartsAnyLock & /* data_parts_lock */) const;
 
+    /// Virtual: the parts and the mutations snapshot (with the patches) are taken one after the other, and an engine that can remove patches
+    /// in between has to check that they belong together.
+    virtual StorageSnapshotPtr
+    createStorageSnapshot(const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context, bool without_data) const;
+
     /// Checks whether the column is in the primary key, possibly wrapped in a chain of functions with single argument.
     bool isPrimaryOrMinMaxKeyColumnPossiblyWrappedInFunctions(const ASTPtr & node, const StorageMetadataPtr & metadata_snapshot) const;
+
+    /// The visible parts that FREEZE copies, at least the ones of the partitions that satisfy `matcher`. An engine can refuse here to
+    /// make a copy that would not have everything that is visible.
+    virtual DataPartsVector getDataPartsToFreeze(const MatcherFn & matcher, ContextPtr local_context) const;
 
     /// Common part for |freezePartition()| and |freezeAll()|.
     PartitionCommandsResultInfo freezePartitionsByMatcher(MatcherFn matcher, const String & with_name, ContextPtr context);
@@ -2290,9 +2299,6 @@ private:
 
     void checkColumnFilenamesForCollision(const StorageInMemoryMetadata & metadata, bool throw_on_error) const;
     void checkColumnFilenamesForCollision(const ColumnsDescription & columns, const MergeTreeSettings & settings, bool throw_on_error) const;
-
-    StorageSnapshotPtr
-    createStorageSnapshot(const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context, bool without_data) const;
 
     bool isReadonlySetting(const std::string & setting_name) const;
 

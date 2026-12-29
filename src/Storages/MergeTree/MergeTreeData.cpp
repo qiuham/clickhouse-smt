@@ -11712,6 +11712,11 @@ PartitionCommandsResultInfo MergeTreeData::freezeAll(
     return freezePartitionsByMatcher([] (const String &) { return true; }, with_name, local_context);
 }
 
+MergeTreeData::DataPartsVector MergeTreeData::getDataPartsToFreeze(const MatcherFn & /*matcher*/, ContextPtr local_context) const
+{
+    return getVisibleDataPartsVector(local_context);
+}
+
 PartitionCommandsResultInfo MergeTreeData::freezePartitionsByMatcher(
     MatcherFn matcher,
     const String & with_name,
@@ -11727,7 +11732,7 @@ PartitionCommandsResultInfo MergeTreeData::freezePartitionsByMatcher(
     const String shadow_path = "shadow/";
 
     /// Acquire a snapshot of active data parts to prevent removing while doing backup.
-    const auto data_parts = getVisibleDataPartsVector(local_context);
+    const auto data_parts = getDataPartsToFreeze(matcher, local_context);
 
     bool has_zero_copy_part = false;
     for (const auto & part : data_parts)

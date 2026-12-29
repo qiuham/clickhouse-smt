@@ -23,7 +23,13 @@ option(FAIL_ON_UNSUPPORTED_OPTIONS_COMBINATION
    but is not possible to satisfy" ON)
 
 # This allows to compile some code conditionally in the private build while having byte-identical source files.
-set (CLICKHOUSE_CLOUD 1)
+option(CLICKHOUSE_CLOUD "Build the components of ClickHouse Cloud: SharedMergeTree, the Shared Catalog, lightweight snapshots" ON)
+# The value is in `system.build_options`, and the tests compare it with '1'.
+if (CLICKHOUSE_CLOUD)
+    set (CLICKHOUSE_CLOUD 1)
+else()
+    set (CLICKHOUSE_CLOUD 0)
+endif()
 
 if(FAIL_ON_UNSUPPORTED_OPTIONS_COMBINATION)
     set(RECONFIGURE_MESSAGE_LEVEL FATAL_ERROR)

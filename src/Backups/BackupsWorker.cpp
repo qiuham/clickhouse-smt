@@ -532,8 +532,6 @@ struct BackupsWorker::BackupStarter
         /// refused before any work; an encrypted shared disk is refused in `backupData`.
         if (backup_settings.experimental_lightweight_snapshot)
         {
-            /// An explicitly given id (also an explicitly empty one) must be a valid snapshot id; an unset id stays the
-            /// auto-generated UUID, which is always valid.
             if (backup_settings.id_specified && !isValidSnapshotId(backup_settings.id))
                 throw Exception(ErrorCodes::BAD_ARGUMENTS,
                     "Invalid snapshot id '{}': it must be a non-empty path segment without '/'", backup_settings.id);
@@ -543,6 +541,11 @@ struct BackupsWorker::BackupStarter
             if (backup_settings.base_backup_info)
                 throw Exception(ErrorCodes::WRONG_BACKUP_SETTINGS,
                     "Incremental BACKUP is not supported for lightweight snapshots");
+            /// "The `id` setting is required" (docs/concepts/features/backup-restore/snapshot.mdx): the snapshot is held until it is
+            /// unlocked by this name.
+            if (!backup_settings.id_specified)
+                throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                    "A lightweight snapshot needs a name: set `id`, it is what UNLOCK SNAPSHOT is called with");
         }
 #else
         /// The non-cloud build has no producer/consumer loop; reject the request before any work, so no committed marker is
@@ -857,8 +860,10 @@ void BackupsWorker::doBackup(
     {
         auto zookeeper = context->getGlobalContext()->getZooKeeper();
         const UInt64 max_held_snapshots = context->getServerSettings()[ServerSetting::max_held_snapshots].value;
+        /// The same way to the main session of the server both times: a new one ends the old one (ZooKeeper::initSession).
         snapshot_guard = std::make_unique<SnapshotCreationGuard>(
-            zookeeper, backup_id, max_held_snapshots, context->getProcessListElement());
+            zookeeper, backup_id, max_held_snapshots, context->getProcessListElement(),
+            [global_context = context->getGlobalContext()] { return global_context->getZooKeeper(); });
     }
 #endif
 
@@ -1206,6 +1211,25 @@ void BackupsWorker::writeBackupEntries(
     }
 
 
+    /// The metadata of a lightweight snapshot has one endpoint and one namespace for all its objects, so
+    /// all of them must be there. Before anything is written.
+    for (size_t i = 0; i != num_entries; ++i)
+    {
+        const auto & entry = backup_entries[begin_index + i].second;
+        if (!entry || !entry->isFromRemoteFile())
+            continue;
+        const String endpoint = entry->getEndpointURI();
+        const String objects_namespace = entry->getNamespace();
+        backup->setOriginalEndpointAndNamespaceIfEmpty(endpoint, objects_namespace);
+#if CLICKHOUSE_CLOUD
+        if (backup->getOriginalEndpoint() != endpoint || backup->getOriginalNamespace() != objects_namespace)
+            throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+                "A lightweight snapshot cannot hold tables of different object storages: {} is in endpoint '{}' and namespace '{}', "
+                "but others are in endpoint '{}' and namespace '{}'. Make a snapshot for the tables of each of them",
+                backup_entries[begin_index + i].first, endpoint, objects_namespace, backup->getOriginalEndpoint(), backup->getOriginalNamespace());
+#endif
+    }
+
     std::atomic_bool failed = false;
 
     bool always_single_threaded = !backup->supportsWritingInMultipleThreads();
@@ -1238,11 +1262,9 @@ void BackupsWorker::writeBackupEntries(
 
         auto & entry = backup_entries[index].second;
 
+        /// Nothing to write, only its key is in the metadata.
         if (entry->isFromRemoteFile())
-        {
-            backup->setOriginalEndpointAndNamespaceIfEmpty(entry->getEndpointURI(), entry->getNamespace());
             continue;
-        }
 
         const auto & file_info = file_infos[index];
 

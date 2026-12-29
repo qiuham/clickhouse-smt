@@ -87,7 +87,6 @@
 #include <Interpreters/Cache/ReverseLookupCache.h>
 #include <Interpreters/ContextTimeSeriesTagsCollector.h>
 #include <Interpreters/SessionTracker.h>
-#include <Interpreters/SharedCatalogNames.h>
 #include <Interpreters/WasmModuleManager.h>
 #include <Core/ProtocolDefines.h>
 #include <Core/ServerSettings.h>
@@ -124,6 +123,8 @@
 #if CLICKHOUSE_CLOUD
 #include <Backups/BackupsHelper.h>
 #include <Backups/SnapshotDeadLockReclaimer.h>
+#include <Interpreters/SharedCatalog/SharedCatalogNames.h>
+#include <Interpreters/SharedCatalog/SharedCatalogQueryVersions.h>
 #include <Interpreters/SharedDatabaseCatalog.h>
 #include <Server/StatelessWorker/StatelessWorkersProvider.h>
 #include <Storages/SharedMergeTree/PartsKillerThread.h>
@@ -2282,7 +2283,7 @@ ConfigurationPtr Context::getUsersConfig()
 void Context::setUser(const UUID & user_id_, const std::vector<UUID> & external_roles_)
 {
     /// Prepare lists of user's profiles, constraints, settings, roles.
-    /// NOTE: AccessControl::read{User}() and other AccessControl's functions may require some IO work,
+    /// NOTE: AccessControl::read<User>() and other AccessControl's functions may require some IO work,
     /// so Context::getLocalLock() and Context::getGlobalLock() must be unlocked while we're doing this.
 
     auto & access_control = getAccessControl();
@@ -5646,7 +5647,7 @@ void Context::clearCaches() const
 
     /// Each cache is null-checked because some `Context` users (e.g. the
     /// `execute_query_fuzzer` libFuzzer harness) intentionally do not initialize
-    /// the full set of caches; matches the single-cache `clear{X}Cache` methods.
+    /// the full set of caches; matches the single-cache `clear<X>Cache` methods.
 
     if (shared->uncompressed_cache)
         shared->uncompressed_cache->clear();
@@ -9521,12 +9522,35 @@ void Context::keepSharedCatalogNames()
         shared_catalog_query_names = std::make_shared<SharedCatalogQueryNames>();
 }
 
-/// The Context members that Context.h declares under CLICKHOUSE_CLOUD. The features behind them (ALTER in the Shared Catalog, stateless
-/// workers) are not supported in this build.
-void Context::setVersionToWaitSharedCatalog(UInt64) const
+void Context::setVersionToWaitSharedCatalog(UInt64 version) const
 {
-    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "ALTER is not implemented yet in the Shared Catalog");
+    /// The queries of the catalog wait for their version themselves (SharedDatabaseCatalog::finishQuery). This is about what the query sends to
+    /// other servers after that.
+    if (const auto state = getSharedCatalogQueryWaitState())
+        state->require({.version = static_cast<Int32>(version), .uuids = {}});
 }
+
+void Context::setSharedCatalogQueryWaitState(std::shared_ptr<SharedCatalogQueryWaitState> state)
+{
+    std::lock_guard lock(mutex);
+    shared_catalog_query_wait = std::move(state);
+}
+
+std::shared_ptr<SharedCatalogQueryWaitState> Context::keepSharedCatalogQueryWaitState(std::shared_ptr<SharedCatalogQueryWaitState> state)
+{
+    std::lock_guard lock(mutex);
+    if (!shared_catalog_query_wait)
+        shared_catalog_query_wait = std::move(state);
+    return shared_catalog_query_wait;
+}
+
+std::shared_ptr<SharedCatalogQueryWaitState> Context::getSharedCatalogQueryWaitState() const
+{
+    SharedLockGuard lock(mutex);
+    return shared_catalog_query_wait;
+}
+
+/// Context.h declares it under CLICKHOUSE_CLOUD. Stateless workers are not supported in this build.
 
 std::shared_ptr<StatelessWorkersProvider> Context::getStatelessWorkersProvider() const
 {

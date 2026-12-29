@@ -60,7 +60,8 @@ private:
         size_t num_granules = 0;
     };
     CompleteGranules getCompleteGranules(size_t rows) const;
-    bool shouldWriteStripe(size_t rows, size_t bytes) const;
+    /// The number of the first rows to write now, whole granules only. 0: wait for more rows.
+    size_t getRowsToWrite(size_t rows, size_t bytes) const;
 
     /// Write block of rows into .bin file and marks in .mrk files, primary index in .idx file
     /// and skip indices in their corresponding files.

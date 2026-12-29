@@ -14,7 +14,7 @@
 
 #include "config.h"
 #if CLICKHOUSE_CLOUD
-#include <Interpreters/SharedCatalogDDL.h>
+#include <Interpreters/SharedCatalog/SharedCatalogDDL.h>
 #endif
 
 #include <optional>

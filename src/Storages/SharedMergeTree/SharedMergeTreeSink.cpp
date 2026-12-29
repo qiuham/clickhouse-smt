@@ -1,7 +1,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
 
 #include <Storages/StorageSharedMergeTree.h>
-#include <Storages/SharedMergeTree/KeeperMultiRead.h>
+#include <Common/ZooKeeper/KeeperMultiRead.h>
 #include <Storages/SharedMergeTree/ReduceBlockingPartsTask.h>
 #include <Storages/MergeTree/MergeTreeCommittingBlock.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
@@ -100,7 +100,7 @@ struct CommitState
     SharedMergeTreePublishMemo memo;
 
     /// The block number lock of the current attempt: its path, the czxid of its node and the session that owns it. It is
-    /// released only as this instance (design 5.3, "块号锁怎么收尾").
+    /// released only as this instance (design 5.3, how a block number lock ends).
     std::optional<EphemeralLockInZooKeeper> lock;
     String lock_path;
     int64_t lock_czxid = -1;
@@ -568,7 +568,7 @@ SharedMergeTreeSink::CommitResult SharedMergeTreeSink::commitPart(
         return {CommitOutcome::Committed, {}, false};
     };
 
-    /// The outcome of a send is unknown: decide it by the memo id (design 5.3, "结果未知时").
+    /// The outcome of a send is unknown: decide it by the memo id (design 5.3, an unknown outcome).
     /// Returns true if it was committed; false if it surely was not; throws if it cannot be decided.
     auto resolve_unknown_outcome = [&]() -> bool
     {
@@ -1116,7 +1116,7 @@ size_t SharedMergeTreeSink::clearOldMemoIds(
     for (const auto & bucket : buckets)
         now = std::max(now, bucket.stat.ctime);
     /// The ctime of a bucket is the first publish into it; its end is at most a bucket length later. A negative timeout is
-    /// taken as 0 ([推断]: the official description does not say). The time a bucket is kept is computed without overflow:
+    /// taken as 0 ([inferred]: the official description does not say). The time a bucket is kept is computed without overflow:
     /// a timeout beyond what milliseconds can represent never expires.
     const UInt64 timeout_seconds = static_cast<UInt64>(std::max<Int64>(0, remove_timeout_seconds));
     const UInt64 session_timeout_ms = zookeeper->getSessionTimeoutMS();

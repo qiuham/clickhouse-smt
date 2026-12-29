@@ -1,3 +1,7 @@
+#include "config.h"
+
+#if CLICKHOUSE_CLOUD
+
 #include <Server/CloudReadinessHandler.h>
 
 #include <Common/Exception.h>
@@ -22,3 +26,5 @@ HTTPRequestHandlerFactoryPtr createCloudMainHandlerFactory(IServer &, const Poco
 }
 
 }
+
+#endif

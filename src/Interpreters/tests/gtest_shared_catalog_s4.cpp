@@ -1,15 +1,19 @@
+#include "config.h"
+
+#if CLICKHOUSE_CLOUD
+
 #include <gtest/gtest.h>
 
 #include <Core/ServerUUID.h>
 #include <IO/WriteHelpers.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/DatabaseCatalog.h>
-#include <Interpreters/SharedCatalogAlter.h>
-#include <Interpreters/SharedCatalogGroups.h>
-#include <Interpreters/SharedCatalogLocalSlots.h>
-#include <Interpreters/SharedCatalogOnCluster.h>
-#include <Interpreters/SharedCatalogStateFetcher.h>
-#include <Interpreters/SharedCatalogStore.h>
+#include <Interpreters/SharedCatalog/SharedCatalogAlter.h>
+#include <Interpreters/SharedCatalog/SharedCatalogGroups.h>
+#include <Interpreters/SharedCatalog/SharedCatalogLocalSlots.h>
+#include <Interpreters/SharedCatalog/SharedCatalogOnCluster.h>
+#include <Interpreters/SharedCatalog/SharedCatalogStateFetcher.h>
+#include <Interpreters/SharedCatalog/SharedCatalogStore.h>
 #include <Parsers/ASTAlterQuery.h>
 #include <Parsers/ParserQuery.h>
 #include <Parsers/parseQuery.h>
@@ -178,12 +182,7 @@ struct TestCatalog
     void createTable(const UUID & uuid, CatalogRecord record) const
     {
         const auto intention = store->beginObject(uuid, std::move(record), read(database_a));
-        auto target = makeCatalogPromotion(intention.object, intention.lock, {});
-        /// TestKeeper does not give the ephemeral nodes the owner that the client expects.
-        target.lock.reset();
-        intention.lock->detach();
-        zookeeper->remove(intention.lock->getPath());
-        commit({target});
+        commit({makeCatalogPromotion(intention.object, intention.lock, {})});
     }
 
     CatalogTargetStatePtr readState() const { return CatalogStateReader(paths, {}).fetchFull(zookeeper, 0, nullptr).state; }
@@ -483,3 +482,5 @@ TEST(SharedCatalogS4, DecisionsOnCluster)
     EXPECT_EQ(decide("other", {Owner::Other, Owner::Missing}), false);
     EXPECT_EQ(decide("other", {}), false);
 }
+
+#endif

@@ -20,14 +20,14 @@ SOURCE_DIRS = ("src", "programs")
 
 # (file, function): {path: how many writes}, the reason.
 ALLOWED = {
-    ("src/Interpreters/SharedCatalogStore.cpp", "CatalogStore::buildCommit"): (
+    ("src/Interpreters/SharedCatalog/SharedCatalogStore.cpp", "CatalogStore::buildCommit"): (
         {"uuids": 1, "history": 1}, "the commit"),
-    ("src/Interpreters/SharedCatalogKeeper.cpp", "initializeCatalogRoot"): (
+    ("src/Interpreters/SharedCatalog/SharedCatalogKeeper.cpp", "initializeCatalogRoot"): (
         {"uuids": 1, "history": 1}, "creates the empty nodes: version 0, no entries"),
 }
 
 # Removes only the oldest entries, by its argument.
-TRIMMER = ("src/Interpreters/SharedCatalogHistory.cpp", "trimCatalogHistory")
+TRIMMER = ("src/Interpreters/SharedCatalog/SharedCatalogHistory.cpp", "trimCatalogHistory")
 
 WRITE = re.compile(
     r"\b(?:make(?:Create|Set|Remove|RemoveRecursive)Request"
@@ -36,8 +36,8 @@ WRITE = re.compile(
     r"|\bcreate)\s*\(")
 PATH = re.compile(r"\b(?P<path>uuids|history|newHistoryEntry|historyEntry)\s*\(")
 BY_HAND = re.compile(r'"[^"\n]*/(?:uuids|history)(?:/[^"\n]*)?"|CATALOG_HISTORY_NODE_PREFIX')
-BY_HAND_ALLOWED = {"src/Interpreters/SharedCatalogKeeper.h", "src/Interpreters/SharedCatalogKeeper.cpp",
-                   "src/Interpreters/SharedCatalogHistory.h", "src/Interpreters/SharedCatalogHistory.cpp"}
+BY_HAND_ALLOWED = {"src/Interpreters/SharedCatalog/SharedCatalogKeeper.h", "src/Interpreters/SharedCatalog/SharedCatalogKeeper.cpp",
+                   "src/Interpreters/SharedCatalog/SharedCatalogHistory.h", "src/Interpreters/SharedCatalog/SharedCatalogHistory.cpp"}
 
 
 def strip_comments(code):

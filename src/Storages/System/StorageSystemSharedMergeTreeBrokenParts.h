@@ -8,7 +8,7 @@ namespace DB
 
 /** `system.shared_merge_tree_broken_parts` (design phase 2 block 4): the isolated broken parts (from `broken_parts` in
   * Keeper) and the suspected ones (from the load failures of this replica). The name follows the official part check thread;
-  * the columns are [推断].
+  * the columns are [inferred].
   */
 class StorageSystemSharedMergeTreeBrokenParts final : public IStorageSystemOneBlock
 {

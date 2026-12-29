@@ -42,7 +42,7 @@
 #include <string>
 #include <utility>
 #if CLICKHOUSE_CLOUD
-#include <Interpreters/SharedCatalogPublished.h>
+#include <Interpreters/SharedCatalog/SharedCatalogPublished.h>
 #include <Interpreters/SharedDatabaseCatalog.h>
 #endif
 

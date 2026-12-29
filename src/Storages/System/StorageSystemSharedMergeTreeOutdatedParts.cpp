@@ -1,3 +1,7 @@
+#include "config.h"
+
+#if CLICKHOUSE_CLOUD
+
 #include <Storages/System/StorageSystemSharedMergeTreeOutdatedParts.h>
 
 #include <Storages/System/forEachSharedMergeTree.h>
@@ -11,7 +15,7 @@
 #include <Interpreters/DatabaseCatalog.h>
 #include <Storages/MergeTree/MergeTreePartInfo.h>
 #include <Storages/MergeTree/checkDataPart.h>
-#include <Storages/SharedMergeTree/KeeperMultiRead.h>
+#include <Common/ZooKeeper/KeeperMultiRead.h>
 #include <Storages/StorageProxy.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <Common/Exception.h>
@@ -123,3 +127,5 @@ void StorageSystemSharedMergeTreeOutdatedParts::fillData(MutableColumns & res_co
 }
 
 }
+
+#endif

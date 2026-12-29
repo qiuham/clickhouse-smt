@@ -122,7 +122,7 @@ private:
         std::optional<UInt64> max_source_parts_bytes_override = {});
 
     /// Releases the intentions this replica left: of an older generation, or of this one that nothing here executes any more
-    /// (design 5.5, "副本重启后先清理自己前世留下的意图"). Runs even when assignments are off.
+    /// (design 5.5, a restarted replica first removes the intentions of its previous life). Runs even when assignments are off.
     void releaseOwnLeftIntentions();
 
     StorageSharedMergeTree & storage;

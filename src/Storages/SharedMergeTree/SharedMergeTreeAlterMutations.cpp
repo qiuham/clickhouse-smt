@@ -1,7 +1,7 @@
 #include <Storages/StorageSharedMergeTree.h>
 
 #include <Storages/SharedMergeTree/DatabaseDDLOperations.h>
-#include <Storages/SharedMergeTree/SharedCatalogTable.h>
+#include <Interpreters/SharedCatalog/SharedCatalogTable.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMutations.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
 #include <Storages/AlterCommands.h>

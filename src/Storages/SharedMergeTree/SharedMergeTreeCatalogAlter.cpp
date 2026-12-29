@@ -2,14 +2,14 @@
 
 #include <Interpreters/Context.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
-#include <Interpreters/SharedCatalogAlter.h>
-#include <Interpreters/SharedCatalogDDL.h>
-#include <Interpreters/SharedCatalogReplicaGroupSettings.h>
+#include <Interpreters/SharedCatalog/SharedCatalogAlter.h>
+#include <Interpreters/SharedCatalog/SharedCatalogDDL.h>
+#include <Interpreters/SharedCatalog/SharedCatalogReplicaGroupSettings.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTLiteral.h>
 #include <Parsers/ASTSetQuery.h>
 #include <Storages/AlterCommands.h>
-#include <Storages/SharedMergeTree/SharedCatalogTable.h>
+#include <Interpreters/SharedCatalog/SharedCatalogTable.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeWriteBarrier.h>
 #include <Common/Exception.h>
 #include <Common/ZooKeeper/KeeperException.h>

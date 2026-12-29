@@ -282,12 +282,12 @@ void MergeTreeDataPartWriterCompact::write(const Block & block, const IColumnPer
         header = result_block.cloneEmpty();
 
     /// Rows are accumulated in the buffer until they form a stripe (see `writeDataBlock`), or at least one granule
-    /// when the limits of a stripe are reached. Only a whole number of granules is written (see `shouldWriteStripe`),
+    /// when the limits of a stripe are reached. Only a whole number of granules is written (see `getRowsToWrite`),
     /// so the beginning of an incomplete granule stays in the buffer until the next blocks complete it, and the
     /// incomplete granule of the very last block is written by `finalizeIndexGranularity`.
     Block flushed_block;
     size_t flushed_bytes = 0;
-    if (columns_buffer.size() == 0 && shouldWriteStripe(result_block.rows(), block_bytes))
+    if (columns_buffer.size() == 0 && getRowsToWrite(result_block.rows(), block_bytes) == result_block.rows())
     {
         flushed_block = std::move(result_block);
         flushed_bytes = block_bytes;
@@ -295,10 +295,26 @@ void MergeTreeDataPartWriterCompact::write(const Block & block, const IColumnPer
     else
     {
         columns_buffer.add(result_block.getColumns(), block_bytes);
-        if (shouldWriteStripe(columns_buffer.size(), columns_buffer.bytes()))
+        const size_t rows_in_buffer = columns_buffer.size();
+        if (const size_t rows_to_write = getRowsToWrite(rows_in_buffer, columns_buffer.bytes()))
         {
             flushed_bytes = columns_buffer.bytes();
-            flushed_block = header.cloneWithColumns(columns_buffer.releaseColumns());
+            Columns columns = columns_buffer.releaseColumns();
+            if (rows_to_write < rows_in_buffer)
+            {
+                /// The beginning of the next granule goes back to the buffer.
+                Columns rest;
+                rest.reserve(columns.size());
+                for (auto & column : columns)
+                {
+                    rest.push_back(column->cut(rows_to_write, rows_in_buffer - rows_to_write));
+                    column = column->cut(0, rows_to_write);
+                }
+                const size_t rest_bytes = std::min(flushed_bytes, getBlockSizeForGranularity(header.cloneWithColumns(rest)));
+                flushed_bytes -= rest_bytes;
+                columns_buffer.add(std::move(rest), rest_bytes);
+            }
+            flushed_block = header.cloneWithColumns(columns);
         }
     }
 
@@ -565,24 +581,29 @@ MergeTreeDataPartWriterCompact::CompleteGranules MergeTreeDataPartWriterCompact:
     return result;
 }
 
-bool MergeTreeDataPartWriterCompact::shouldWriteStripe(size_t rows, size_t bytes) const
+size_t MergeTreeDataPartWriterCompact::getRowsToWrite(size_t rows, size_t bytes) const
 {
     auto complete_granules = getCompleteGranules(rows);
     if (complete_granules.num_granules == 0)
-        return false;
+        return 0;
 
     /// The rows are written with `getGranulesToWrite(last_block = false)`, which requires every granule to be
     /// complete, so the beginning of the next granule has to wait in the buffer until the granule is complete.
-    if (complete_granules.rows != rows)
-        return false;
+    /// If the granularity is computed here, the granules are made to end with a block (`fillIndexGranularityImpl`), so the rows are
+    /// complete again soon. If it is given, the ends of the blocks may never meet the ends of the granules, and the whole part would
+    /// stay in the buffer: then the complete granules are written without the rest.
+    if (complete_granules.rows != rows && compute_granularity)
+        return 0;
 
     /// All columns of a granule must share a compressed block, so they have to be adjacent: one granule per stripe.
     if (!settings.compress_per_column_in_compact_parts)
-        return true;
+        return complete_granules.rows;
 
     bool bytes_limit_reached = settings.compact_parts_max_bytes_to_buffer != 0
         && bytes >= settings.compact_parts_max_bytes_to_buffer;
-    return complete_granules.num_granules >= settings.compact_parts_max_granules_to_buffer || bytes_limit_reached;
+    if (complete_granules.num_granules >= settings.compact_parts_max_granules_to_buffer || bytes_limit_reached)
+        return complete_granules.rows;
+    return 0;
 }
 
 void MergeTreeDataPartWriterCompact::finalizeIndexGranularity()

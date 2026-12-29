@@ -26,7 +26,7 @@ class StorageSharedMergeTree;
   * merges, a merge ended, the coordinator changed), and claims them in Keeper as way A does (the claim decides). It reports
   * the outcome of every assignment in its next request. Events `CoordinatedMergesMergeWorker*`,
   * `CoordinatedMergesMergeAssignmentRequest*`; metric `CoordinatedMergesWorkerAssignedMerges` (the assignments of the last
-  * answer, [推断]).
+  * answer, [inferred]).
   */
 class MergeWorker
 {

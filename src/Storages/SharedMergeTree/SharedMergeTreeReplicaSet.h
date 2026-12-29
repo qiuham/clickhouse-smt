@@ -43,7 +43,7 @@ class StorageSharedMergeTree;
   *
   * The official names are the setting `shared_merge_tree_replica_set_max_lifetime_seconds` and the events
   * `SharedMergeTreeReplicaSetUpdatesFromZooKeeper*` (an "update replica set" task); how the official cache is kept is not
-  * known [推断]: here a snapshot is kept until a watch says it changed (the version of `replicas`, set by every activation, and
+  * known [inferred]: here a snapshot is kept until a watch says it changed (the version of `replicas`, set by every activation, and
   * each `is_active`, which goes with the session) or until it is older than the lifetime. A user whose Keeper multi depends on
   * the read (it checks the version of `replicas`) asks for a fresh read.
   */

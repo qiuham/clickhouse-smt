@@ -1,3 +1,7 @@
+#include "config.h"
+
+#if CLICKHOUSE_CLOUD
+
 #include <Storages/System/StorageSystemSharedMergeTreeBrokenParts.h>
 
 #include <Storages/System/forEachSharedMergeTree.h>
@@ -10,7 +14,7 @@
 #include <Interpreters/DatabaseCatalog.h>
 #include <Storages/MergeTree/MergeTreePartInfo.h>
 #include <Storages/MergeTree/checkDataPart.h>
-#include <Storages/SharedMergeTree/KeeperMultiRead.h>
+#include <Common/ZooKeeper/KeeperMultiRead.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartCheckThread.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/StorageProxy.h>
@@ -135,7 +139,7 @@ void StorageSystemSharedMergeTreeBrokenParts::fillData(MutableColumns & res_colu
                 throw;
             LOG_WARNING(getLogger("StorageSystemSharedMergeTreeBrokenParts"),
                 "Cannot read the broken parts of table {}.{}: {}", database, table, getCurrentExceptionMessage(false));
-            return;   /// The whole table is skipped on a read error, not reported as empty.
+            responses.clear();   /// What this replica suspects is known without Keeper.
         }
         for (size_t n = 0; n < responses.size(); ++n)
         {
@@ -186,7 +190,17 @@ void StorageSystemSharedMergeTreeBrokenParts::fillData(MutableColumns & res_colu
                     fmt::format("missing for {} s", failure.missing_since->elapsedSeconds()));
             }
         }
+        for (const auto & [name, suspect] : storage.part_check_thread.getSuspectedLoadedParts())
+        {
+            String partition_id;
+            if (const auto info = MergeTreePartInfo::tryParsePartName(name, storage.format_version))
+                partition_id = info->getPartitionId();
+            insert_row(partition_id, name, "suspected", "corrupt", suspect.record_czxid, std::nullopt,
+                fmt::format("a loaded part could not be read ({} times)", suspect.attempts));
+        }
     });
 }
 
 }
+
+#endif

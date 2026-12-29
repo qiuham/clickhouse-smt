@@ -1528,6 +1528,8 @@ void IMergeTreeDataPart::loadColumnsChecksumsIndexes(bool require_columns_checks
                 auto index_columns = std::move(preloaded_index);
                 preloaded_index.clear();
                 has_preloaded_index = false;
+                /// As loadIndex(): the settings of this server decide which suffix columns are kept.
+                optimizeIndexColumns(index_granularity->getMarksCount(), index_columns);
                 std::scoped_lock lock(index_mutex);
                 index = std::make_shared<Index>(std::move(index_columns));
             }

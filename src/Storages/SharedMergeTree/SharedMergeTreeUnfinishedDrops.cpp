@@ -1,9 +1,9 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeUnfinishedDrops.h>
 
-#include <Storages/SharedMergeTree/KeeperMultiRead.h>
+#include <Common/ZooKeeper/KeeperMultiRead.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeInstance.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeTableRemoval.h>
-#include <Disks/DiskObjectStorage/MetadataStorages/getKeeperMetadataStorage.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/Keeper/getKeeperMetadataStorage.h>
 #include <Common/Exception.h>
 #include <Common/ZooKeeper/KeeperException.h>
 

@@ -1,3 +1,7 @@
+#include "config.h"
+
+#if CLICKHOUSE_CLOUD
+
 #include <Backups/BackupEntryFromRemotePath.h>
 
 #include <Common/Exception.h>
@@ -37,3 +41,5 @@ std::unique_ptr<SeekableReadBuffer> BackupEntryFromRemotePath::getReadBuffer(con
 }
 
 }
+
+#endif

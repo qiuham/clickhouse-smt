@@ -75,7 +75,7 @@ BackupSettings BackupSettings::fromBackupQuery(const ASTBackupQuery & query)
             else if (setting.name == "id")
             {
                 /// Handled here (not by the macro below) to record whether the user set `id` explicitly: an explicit empty id
-                /// must be rejected by the lightweight-snapshot entry validation, an unset id stays auto-generated.
+                /// is not a name of a lightweight snapshot, and without an id there is no lightweight snapshot at all.
                 res.id = SettingFieldString{setting.value}.value;
                 res.id_specified = true;
             }

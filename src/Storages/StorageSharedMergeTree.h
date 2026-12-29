@@ -3,7 +3,7 @@
 #include <Backups/SnapshotCommon.h>
 #include <Common/AggregatedMetrics.h>
 #include <Common/ActionBlocker.h>
-#include <Interpreters/SharedCatalogReplicaGroupSettings.h>
+#include <Interpreters/SharedCatalog/SharedCatalogReplicaGroupSettings.h>
 #include <Storages/MergeTree/AsyncBlockIDsCache.h>
 #include <Storages/MergeTree/EphemeralLockInZooKeeper.h>
 #include <Storages/MergeTree/MergeTreeData.h>
@@ -15,7 +15,7 @@
 #include <Storages/SharedMergeTree/MergeMutateIntention.h>
 #include <Storages/SharedMergeTree/ReduceBlockingPartsTask.h>
 #include <Storages/SharedMergeTree/MergeWorker.h>
-#include <Storages/SharedMergeTree/SharedCatalogTable.h>
+#include <Interpreters/SharedCatalog/SharedCatalogTable.h>
 #include <Storages/SharedMergeTree/OutdatedPartsQuorumThread.h>
 #include <Storages/SharedMergeTree/PartsKillerThread.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartCheckThread.h>
@@ -79,6 +79,8 @@ using SnapshotMountProvenancePtr = std::shared_ptr<const SnapshotMountProvenance
 class IBackup;
 class IDatabase;
 enum class LoadStatus : uint8_t;
+class QueryStatus;
+using QueryStatusPtr = std::shared_ptr<QueryStatus>;
 
 /// Whether `relative_path` (a file of a part, relative to its directory; of a projection: relative to the part with the
 /// projection directory) is one of the in-memory metadata / index files that loadColumnsChecksumsIndexes() reads. These are
@@ -344,12 +346,14 @@ public:
     ActionLock getActionLock(StorageActionBlockType action_type) override;
     void onActionLockRemove(StorageActionBlockType action_type) override;
 
-    /// SYSTEM SYNC REPLICA (design 5.13).
-    void syncReplica(SyncReplicaMode mode, const std::unordered_set<String> & source_replicas);
+    /// SYSTEM SYNC REPLICA (design 5.13). `timeout_ms`: of the whole command, 0 is no limit.
+    void syncReplica(SyncReplicaMode mode, const std::unordered_set<String> & source_replicas, UInt64 timeout_ms);
 
     /// `select_sequential_consistency = 1` (design 5.13): Keeper sync, read the shared water mark, then bring the local view up
     /// to it (backoffs are the official settings). Throws UNFINISHED when the view cannot catch up; refuses on a readonly replica.
     void syncForSequentialConsistency(ContextPtr query_context) const;
+    /// `query`: the query that waits, may be empty.
+    void syncForSequentialConsistency(const Settings & settings, const QueryStatusPtr & query) const;
     /// Step 11 metadata hint (design 5.4): asks an active peer of this table for the serialized disk metadata cache of the
     /// part (no Keeper read on the peer), validates the part record instance and source generation, and installs it with the
     /// monotonic cache rules. Returns whether the hint was loaded (the caller then skips updateCache from Keeper).
@@ -366,8 +370,6 @@ public:
     /// Whether the peer fetch is even attempted for a load: the settings `..._from_replicas` and `..._from_replicas_on_startup`.
     /// The one place that decides it, used by the updater to tell "peer" from "disk" in the fetch source.
     bool shouldTryFetchPartMetadataFromPeers(bool startup) const;
-    /// Reads the max block number of every original partition from Keeper: the query boundary (openai M1).
-    PartitionIdToMaxBlockPtr readMaxBlockNumbersFromKeeper() const;
     /// The remote wait of design 5.7 (a data change, OPTIMIZE or a partition command with `= 2/3`): first the caller proves the
     /// shared state is done, then waits until the target replicas applied the given publish points (the zxids of `parts/{p}`
     /// and the `virtual_parts` mzxid read from Keeper).
@@ -410,7 +412,7 @@ public:
     [[noreturn]] static void throwStructureChangedDuringUpdate();
     [[noreturn]] static void throwStructureTooOld(Int32 metadata_version, const SharedMergeTreeAlterHistory & history);
 
-    /// The value of parts/{partition}/<part name>: the attributes of the part (design 3.4; the text format is [推断]).
+    /// The value of parts/{partition}/<part name>: the attributes of the part (design 3.4; the text format is [inferred]).
     struct PartRecord
     {
         Int32 metadata_version = 0;
@@ -419,6 +421,8 @@ public:
         /// For the result of a merge: the intention and the commit attempt that published it.
         String merged_by;
         String attempt;
+        /// For the result of a merge: the replica that made it and has its metadata in memory (a hint for the peer fetch, extra data).
+        String merged_on;
         /// G05: unique id of this record creation (written by inserts and merges), an immutable part-record identity.
         String generation;
         /// G05 (`prefer_warmed_unmerged_parts_seconds`): the exact sources of a pure merge result. The lists are parallel.
@@ -433,6 +437,10 @@ public:
         static PartRecord parse(const String & value);
     };
 
+    /// A read (of a query or a merge) or CHECK TABLE could not read the files of a loaded part: SharedMergeTreePartCheckThread decides
+    /// whether it is damaged. There is no other copy to take it from, as ReplicatedMergeTree does.
+    void reportBrokenPart(DataPartPtr data_part) const override;
+
     /// G13: whether the loaded part object is proven to be the record instance `record_czxid` of `part_name`.
     bool partObjectMatchesRecord(
         const DataPartPtr & part, const String & partition_id, const String & part_name,
@@ -440,7 +448,10 @@ public:
 
     /// Whether new Keeper part records and committing block locks carry the optional extra data.
     bool writesKeeperPartsExtraData() const;
-    /// The data of a block number lock: the op under extra data, an empty legacy string otherwise.
+    /// A new PartRecord::generation; empty if the extra data are not written.
+    String makePartGeneration() const;
+    /// The data of a block number lock: the op under extra data, empty otherwise. The op of a lightweight update is always written: a
+    /// concurrent update must tell it from the writes and mutations it waits for.
     String committingBlockLockData(CommittingBlock::Op op) const;
 
     /// The partition commands of one ALTER. An error after one of them was committed says so (CommittedStatement.cpp).
@@ -534,6 +545,8 @@ public:
     AggregatedMetrics::GlobalSum reported_broken_condemned_parts{CurrentMetrics::SharedMergeTreeBrokenCondemnedPartsInKeeper};
     /// The condemned records this replica tried and could not remove (M8): kept here, not on the short-lived remover.
     CondemnedLeftovers condemned_leftovers;
+    /// The last record of `snapshot_parts` the snapshot cleaner looked at: the next round goes on from there. Used only by its main thread.
+    String snapshot_parts_cursor;
 
     const String zookeeper_path;
     const String replica_name;
@@ -589,6 +602,12 @@ public:
     std::map<std::string, MutationCommands> getUnfinishedMutationCommands() const override { return mutations.getUnfinishedCommands(); }
     std::vector<MergeTreeMutationStatus> getMutationsStatus() const override { return mutations.getStatus(); }
     MutationsSnapshotPtr getMutationsSnapshot(const IMutationsSnapshot::Params & params) const override;
+    StorageSnapshotPtr
+    createStorageSnapshot(const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context, bool without_data) const override;
+    DataPartsVector getDataPartsToFreeze(const MatcherFn & matcher, ContextPtr local_context) const override;
+    /// The active parts of the partitions that satisfy `matcher`, for a copy of the parts without their patches (BACKUP, FREEZE). Throws
+    /// if the copy would not have what a query sees: a patch is not applied to a part yet, or this replica is being restored.
+    DataPartsVector getPartsForCopy(const MatcherFn & matcher, const String & what) const;
     /// Whether the part is covered by a drop range (blocking part) of its partition in the current virtual parts (design 5.6):
     /// a part under a drop range that is not reduced yet must not be merged, claimed or counted as an active part.
     bool partCoveredByDropRange(const MergeTreePartInfo & part_info) const;
@@ -623,6 +642,9 @@ private:
     void forgetWarmUnmergedSources(const DataPartPtr & part) noexcept;
     void forgetPartLocalIdentity(const DataPartPtr & part) noexcept;
     void clearWarmPartMaps() noexcept;
+
+    /// The sources a merge result was made of, if both the result and its identity are known here.
+    std::optional<std::pair<WarmUnmergedSourceInfo, LocalPartIdentity>> findWarmUnmergedSourceInfo(const DataPartPtr & part) const;
 
     struct ColdReadSelection
     {
@@ -773,7 +795,7 @@ private:
     void waitForReplicasMetadataVersion(Int32 version, bool only_active, ContextPtr query_context);
 
     /// All interserver endpoints of the table in one container (agy D1, step 11): register before the replica is activated,
-    /// remove and drain on shutdown. The endpoints and their formats are [推断].
+    /// remove and drain on shutdown. The endpoints and their formats are [inferred].
     void registerOutdatedPartsEndpoint();
     void unregisterOutdatedPartsEndpoint();
     void registerMergeCoordinatorEndpoint();
@@ -1077,6 +1099,9 @@ private:
     /// updater that started after it was noticed is applied (0: not restoring).
     std::atomic<UInt64> restoring_until_round {0};
     std::atomic<UInt64> restorings_started {0};
+    /// How many times active patches were taken away together with a change of the parts they were applied to. Changed under the
+    /// exclusive lock of the parts (switchSharedParts), see createStorageSnapshot.
+    std::atomic<UInt64> patch_removals {0};
     void startRestoring();
     void finishRestoring(UInt64 applied_round);
     void assertNotRestoring() const;

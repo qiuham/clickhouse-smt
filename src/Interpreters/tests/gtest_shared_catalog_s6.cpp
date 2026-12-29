@@ -1,3 +1,7 @@
+#include "config.h"
+
+#if CLICKHOUSE_CLOUD
+
 #include <gtest/gtest.h>
 
 #include <Backups/DDLAdjustingForBackupVisitor.h>
@@ -6,9 +10,9 @@
 #include <Databases/DatabasesCommon.h>
 #include <IO/WriteHelpers.h>
 #include <Interpreters/DatabaseCatalog.h>
-#include <Interpreters/SharedCatalogEngines.h>
-#include <Interpreters/SharedCatalogLocalSlots.h>
-#include <Interpreters/SharedCatalogPublished.h>
+#include <Interpreters/SharedCatalog/SharedCatalogEngines.h>
+#include <Interpreters/SharedCatalog/SharedCatalogLocalSlots.h>
+#include <Interpreters/SharedCatalog/SharedCatalogPublished.h>
 #include <Interpreters/SharedDatabaseCatalog.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTFunction.h>
@@ -291,3 +295,5 @@ TEST(SharedCatalogS6, TablesThatCannotBeRestored)
         EXPECT_TRUE(reason->contains(engine)) << *reason;
     }
 }
+
+#endif

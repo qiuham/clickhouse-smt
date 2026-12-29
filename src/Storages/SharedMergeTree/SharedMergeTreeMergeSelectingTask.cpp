@@ -44,6 +44,8 @@ namespace MergeTreeSetting
 namespace FailPoints
 {
     extern const char smt_force_takeover_predicate_true[];
+    extern const char smt_merge_selecting_task_max_part_size[];
+    extern const char smt_merge_selecting_task_pause_when_scheduled[];
     extern const char smt_takeover_fake_hardware_error_after_set[];
 }
 
@@ -336,6 +338,8 @@ void SharedMergeTreeMergeSelectingTask::trigger()
 void SharedMergeTreeMergeSelectingTask::run()
 {
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeMergeSelectingTask");
+    /// As rmt_merge_selecting_task_pause_when_scheduled in StorageReplicatedMergeTree::mergeSelectingTask.
+    FailPointInjection::pauseFailPoint(FailPoints::smt_merge_selecting_task_pause_when_scheduled);
     const auto settings = storage.getSettings();
     try
     {
@@ -507,9 +511,11 @@ std::vector<MergeAssignment> SharedMergeTreeMergeSelectingTask::selectMutations(
     std::vector<MergeAssignment> result;
     if (count == 0 || !storage.mutations.hasEntries())
         return result;
-    const UInt64 max_source_bytes = CompactionStatistics::getMaxSourcePartBytesForMutation(storage);
+    UInt64 max_source_bytes = CompactionStatistics::getMaxSourcePartBytesForMutation(storage);
     if (max_source_bytes == 0)
         return result;
+    /// As rmt_merge_selecting_task_max_part_size: every part is too big for a mutation.
+    fiu_do_on(FailPoints::smt_merge_selecting_task_max_part_size, { max_source_bytes = 1; });
     auto metadata_handle = storage.getInMemoryMetadataPtr(storage.getContext(), false);
     const Int32 local_metadata_version = metadata_handle->getMetadataVersion();
     auto get_parts = [&]

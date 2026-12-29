@@ -580,8 +580,8 @@ void BackupImpl::writeBackupMetadata()
 
     if (params.is_lightweight_snapshot)
     {
-        *out << "<original_endpoint>" << original_endpoint << "</original_endpoint>";
-        *out << "<original_namespace>" << original_namespace << "</original_namespace>";
+        *out << "<original_endpoint>" << xml << original_endpoint << "</original_endpoint>";
+        *out << "<original_namespace>" << xml << original_namespace << "</original_namespace>";
     }
 
     num_files = num_all_file_infos;
@@ -599,7 +599,7 @@ void BackupImpl::writeBackupMetadata()
 
         if (!info.object_key.empty())
         {
-            *out << "<object_key>" << info.object_key << "</object_key>";
+            *out << "<object_key>" << xml << info.object_key << "</object_key>";
             if (original_endpoint.empty())
                 throw Exception(ErrorCodes::BAD_ARGUMENTS, "In lightweight snapshot backup, the endpoint should not be empty. Do not run this command with `ON CLUSTER`");
         }
@@ -740,7 +740,7 @@ void BackupImpl::readBackupMetadata()
     bool contents_seen = false;
 
     /// Strict parsers: reject trailing garbage / unknown boolean text (fail closed with BACKUP_DAMAGED)
-    /// instead of DB::parse's lenient truncation (e.g. {size}12x34</size> read as 12).
+    /// instead of DB::parse's lenient truncation (e.g. <size>12x34</size> read as 12).
     auto to_uint64 = [&](const String & value, const String & key) -> UInt64
     {
         UInt64 result = 0;
@@ -977,7 +977,7 @@ void BackupImpl::readBackupMetadata()
     if (handler.saved_exception)
         std::rethrow_exception(handler.saved_exception);
 
-    /// A well-formed but incomplete manifest (no {contents}) leaves the header unapplied - version/uuid
+    /// A well-formed but incomplete manifest (no <contents>) leaves the header unapplied - version/uuid
     /// unset - and must be rejected instead of being treated as an empty backup.
     if (!contents_seen)
         throw Exception(ErrorCodes::BACKUP_DAMAGED, "Backup {}: Metadata has no <contents>", backup_name_for_logging);

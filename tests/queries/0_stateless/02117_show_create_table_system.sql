@@ -77,10 +77,18 @@ show create table stack_trace format TSVRaw;
 show create table storage_policies format TSVRaw;
 show create table table_engines format TSVRaw;
 show create table table_functions format TSVRaw;
-show create table tables format TSVRaw;
+-- A Cloud build has more columns in system.tables. They are left out here, so that the reference is the same for all builds.
+select replaceRegexpAll(
+    formatQuery(create_table_query),
+    '(?m)^    `(local_group_settings|dangling_parts|dangling_parts_partitions|dangling_parts_max_age_seconds)` [^\n]*\n', '')
+from system.tables where database = 'system' and name = 'tables' format TSVRaw;
 show create table time_zones format TSVRaw;
 show create table user_directories format TSVRaw;
 show create table users format TSVRaw;
 show create table warnings format TSVRaw;
 show create table zeros format TSVRaw;
 show create table zeros_mt format TSVRaw;
+-- The columns of a Cloud build that are left out above.
+select count() = if((select value from system.build_options where name = 'CLICKHOUSE_CLOUD') = '1', 4, 0)
+from system.columns where database = 'system' and table = 'tables'
+    and name in ('local_group_settings', 'dangling_parts', 'dangling_parts_partitions', 'dangling_parts_max_age_seconds');

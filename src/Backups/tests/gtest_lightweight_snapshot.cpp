@@ -34,7 +34,7 @@
 #include <Parsers/ParserCreateQuery.h>
 #include <Parsers/parseQuery.h>
 #include <Storages/MergeTree/extractZooKeeperPathFromReplicatedTableDef.h>
-#include <Storages/SharedMergeTree/SnapshotMountReplay.h>
+#include <Backups/SnapshotMountReplay.h>
 
 #include <limits>
 

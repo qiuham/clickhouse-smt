@@ -1,3 +1,7 @@
+#include "config.h"
+
+#if CLICKHOUSE_CLOUD
+
 #include <Core/KMS.h>
 
 #include <Common/Exception.h>
@@ -22,3 +26,5 @@ String decryptKeyUsingCloudKeyManagementService(
 }
 
 }
+
+#endif

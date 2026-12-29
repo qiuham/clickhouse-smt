@@ -470,7 +470,8 @@ public:
     /// Index granularity received with the part metadata from a peer; loadColumnsChecksumsIndexes takes it instead of reading marks.
     void setPreloadedIndexGranularity(MergeTreeIndexGranularityPtr preloaded_granularity) { preloaded_index_granularity = std::move(preloaded_granularity); }
     /// Primary index columns received as a structured in-memory value from a peer; loadColumnsChecksumsIndexes installs them
-    /// directly (independent of primary_key_lazy_load / primary_key_cache) instead of reading primary.* from the shared disk.
+    /// directly (independent of primary_key_lazy_load) instead of reading primary.* from the shared disk. The caller moves the index to
+    /// the primary index cache if the table uses one.
     void setPreloadedIndex(Columns preloaded_index_) { preloaded_index = std::move(preloaded_index_); has_preloaded_index = true; }
 #endif
 

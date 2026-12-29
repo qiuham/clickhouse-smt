@@ -620,6 +620,9 @@ size_t MergeTreeReaderStreamMultipleColumns::getFirstMarkOfNextStripe(size_t mar
 
     /// Inside a stripe, all granules of the first column precede the granule `mark` of the last column,
     /// and the granules of the next stripes follow it.
+    /// If the marks are equal (columns without any bytes), the granule can be in this stripe or in the next one. Here an earlier end is safe:
+    /// it only splits the task into more requests. The searches for the end of the data (`getStartOfNextStripeMark`,
+    /// `estimateMarkRangeBytes`) take an equal mark for the same stripe: an end that is too early would cut the data of the last column.
     const auto last_column_mark = marks_getter->getMark(mark, marks_getter->getNumColumns() - 1);
     return gallopingPartitionPoint(mark + 1, marks_count, [&](size_t next_mark)
     {

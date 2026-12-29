@@ -29,7 +29,7 @@ namespace DB
 class StorageSharedMergeTree;
 
 /// A node of `{table}/outdated_parts` (design 6.1): the sources of one commit, written by that commit. The text format is
-/// [推断]; the point at which the parts left the set of parts is the czxid of the node.
+/// [inferred]; the point at which the parts left the set of parts is the czxid of the node.
 struct OutdatedPartsBatch
 {
     struct Part
@@ -50,12 +50,12 @@ struct OutdatedPartsBatch
 
     /// The Creates that put the batch into `{table}/outdated_parts`. Setting `shared_merge_tree_use_outdated_parts_compact_format`
     /// (MergeTreeSettings.cpp:1609, default on since 25.9 "outdated parts v3"): on, one node `batch-N` for the whole batch; off,
-    /// one node `part-N` per part, the same text with one part [推断]. Readers take every child as a batch, so both coexist.
+    /// one node `part-N` per part, the same text with one part [inferred]. Readers take every child as a batch, so both coexist.
     void addCreateRequests(const std::filesystem::path & table_path, bool compact, Coordination::Requests & ops) const;
     static bool useCompactFormat(const StorageSharedMergeTree & storage);
 };
 
-/// A node of `{table}/condemned_parts/<part name>` and of `{table}/snapshot_parts/<part name>` (design 6.2, 6.4). [推断]
+/// A node of `{table}/condemned_parts/<part name>` and of `{table}/snapshot_parts/<part name>` (design 6.2, 6.4). [inferred]
 struct CondemnedPartRecord
 {
     String partition_id;

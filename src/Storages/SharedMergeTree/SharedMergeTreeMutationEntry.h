@@ -12,7 +12,7 @@ namespace DB
   * BackupCoordinationReplicatedTables.cpp includes this header under CLICKHOUSE_CLOUD.
   *
   * The text is the one of ReplicatedMergeTreeMutationEntry (create time, source replica, the block number of every affected
-  * partition, the commands, the alter version) followed by two fields of SharedMergeTree [推断: the names and the format]:
+  * partition, the commands, the alter version) followed by two fields of SharedMergeTree [inferred: the names and the format]:
   *   - `is killed`: KILL MUTATION sets it with the version of the node (an intention that applies the mutation checks the
   *     version at its commit), instead of removing the node as RMT does: the entry stays until it is truncated, so that a late
   *     executor sees that it was killed;

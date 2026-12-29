@@ -1,6 +1,13 @@
 #include <Storages/MergeTree/MergeTreeDataPartCompact.h>
+
+#include "config.h"
+
 #include <DataTypes/NestedUtils.h>
+#if CLICKHOUSE_CLOUD
 #include <Storages/MergeTree/MergeTreeReaderCompactMultipleBuffers.h>
+#else
+#include <Storages/MergeTree/MergeTreeReaderCompactSingleBuffer.h>
+#endif
 #include <Storages/MergeTree/MergeTreeDataPartWriterCompact.h>
 #include <Storages/MergeTree/LoadedMergeTreeDataPartInfoForReader.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
@@ -91,7 +98,12 @@ MergeTreeReaderPtr createMergeTreeReaderCompact(
     const ValueSizeMap & avg_value_size_hints,
     const ReadBufferFromFileBase::ProfileCallback & profile_callback)
 {
-    return std::make_unique<MergeTreeReaderCompactMultipleBuffers>(
+#if CLICKHOUSE_CLOUD
+    using Reader = MergeTreeReaderCompactMultipleBuffers;
+#else
+    using Reader = MergeTreeReaderCompactSingleBuffer;
+#endif
+    return std::make_unique<Reader>(
         read_info, columns_to_read, virtual_fields,
         storage_snapshot, storage_settings, uncompressed_cache,
         mark_cache, deserialization_prefixes_cache, mark_ranges, reader_settings,

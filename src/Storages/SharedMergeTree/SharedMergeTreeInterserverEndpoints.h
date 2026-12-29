@@ -20,7 +20,7 @@ struct ReplicatedMergeTreeAddress;
   * every active replica (itself directly) whether it may still read the parts.
   *
   * Only the timeouts (`shared_merge_tree_interserver_http_*`), the limit per request (`..._max_outdated_parts_to_process_at_once`)
-  * and the events (`SharedMergeTreeOutdatedPartsHTTP{Request,Response}`) are official. The endpoint and its format are [推断]:
+  * and the events (`SharedMergeTreeOutdatedPartsHTTP{Request,Response}`) are official. The endpoint and its format are [inferred]:
   * the endpoint id is `SharedMergeTreeOutdatedParts:<replica path in Keeper>`, as DataPartsExchange names its endpoint by the
   * replica path (the local UUIDs of the table may differ between replicas); the address and the credentials are the
   * interserver ones of `replicas/<r>/host`.
@@ -69,7 +69,7 @@ private:
 /** Way B of the merges (design 5.5): a worker asks the merge coordinator for merges.
   *
   * Only the events (`CoordinatedMergesMergeAssignment{Request,Response}*`) and the timeouts of the worker
-  * (`shared_merge_tree_merge_worker_*_timeout_ms`) are official. The endpoint and its format are [推断], as the endpoint of
+  * (`shared_merge_tree_merge_worker_*_timeout_ms`) are official. The endpoint and its format are [inferred], as the endpoint of
   * the outdated parts: `SharedMergeTreeMergeCoordinator:<replica path>`, the interserver address of `replicas/<r>/host`.
   * The term is the czxid of the election node of the coordinator: both sides check it; what decides is the claim in Keeper.
   */
@@ -144,7 +144,7 @@ private:
 /** The remote wait of design 5.7: a replica that started a data change, an OPTIMIZE or a partition command with `= 2/3` asks
   * the target replicas whether their local readable set already applied the given publish points.
   *
-  * Only the timeouts (`shared_merge_tree_interserver_http_*`) are official; the endpoint and its format are [推断], as the
+  * Only the timeouts (`shared_merge_tree_interserver_http_*`) are official; the endpoint and its format are [inferred], as the
   * outdated parts endpoint: `SharedMergeTreeWaitForParts:<replica path>`, the interserver address of `replicas/<r>/host`.
   */
 struct WaitForPartsQuestion
@@ -179,7 +179,7 @@ private:
 
 
 
-/** The view snapshot of a parts-update leader (design 5.10, step 11, [推断]). A non-leader asks the leader for the virtual
+/** The view snapshot of a parts-update leader (design 5.10, step 11, [inferred]). A non-leader asks the leader for the virtual
   * parts of a round: the request carries the table-level lower bound (the mzxid of `virtual_parts` it saw); the answer carries
   * the leader generation, the round id, the lower bound and the alter_partition_version the leader read BEFORE the partitions,
   * the complete flag, and for every partition its five-tuple (czxid, version, cversion, mzxid, pzxid) with the records.
@@ -228,7 +228,7 @@ private:
     StorageSharedMergeTree & storage;
 };
 
-/** The metadata hint of a part (design 5.4 / step 11, [推断]): the sender exports the serialized metadata cache of the part
+/** The metadata hint of a part (design 5.4 / step 11, [inferred]): the sender exports the serialized metadata cache of the part
   * from its own memory (no Keeper read); the receiver installs it with the monotonic cache rules (a hint never revives a
   * deleted / replaced node and is rejected after a lost session until a fresh Keeper load). The format of the serialized
   * description is the official MetadataStorage cache description.
@@ -266,7 +266,7 @@ private:
     StorageSharedMergeTree & storage;
 };
 
-/** Fetching the in-memory metadata of a part from a replica (design 5.4, step 11, [推断]): the peer sends the raw contents
+/** Fetching the in-memory metadata of a part from a replica (design 5.4, step 11, [inferred]): the peer sends the raw contents
   * of the small metadata and index files of the part (not the column data; checked against the cached real metadata sizes and
   * count/byte limits, pure memory/no Keeper). The request carries the part record instance (part name, record czxid, metadata
   * version) and the expected source generation; the peer answers only when its active record matches and its replica
@@ -311,6 +311,8 @@ struct PartFetchResponse
     /// G13 (agy #4): the in-memory primary index, transferred as structured columns (raw serialized key values) and installed
     /// directly into the part on the receiver (no primary.* file override, no second read from S3).
     bool primary_index_present = false;
+    /// The names and types of all the columns of the key the values are serialized with (describePrimaryKeyForPartFetch).
+    String primary_key;
     UInt32 primary_index_columns = 0;
     String primary_index;
 };
@@ -321,6 +323,7 @@ struct PartFetchMetadataResult
     std::map<String, String> file_overrides;
     String auxiliary_info;
     String index_granularity;
+    String primary_key;
     String primary_index;
     UInt32 primary_index_columns = 0;
     uint8_t storage_type = 0;
@@ -333,6 +336,7 @@ struct PartFetchGeneratedMetadata
     String auxiliary_info;
     String index_granularity;
     bool primary_index_present = false;
+    String primary_key;
     UInt32 primary_index_columns = 0;
     String primary_index;
     uint8_t storage_type = 0;
@@ -341,6 +345,10 @@ struct PartFetchGeneratedMetadata
 /// G13: encode/decode the index granularity (constant or adaptive marks) for the peer fetch protocol.
 String encodePartFetchIndexGranularity(const MergeTreeIndexGranularity & granularity);
 MergeTreeIndexGranularityPtr decodePartFetchIndexGranularity(const String & data);
+
+struct KeyDescription;
+/// G13: what both sides must have in common to read the values of a primary index: the names and the types of the key columns.
+String describePrimaryKeyForPartFetch(const KeyDescription & primary_key);
 
 class IMergeTreeDataPart;
 /// G13: build the whitelisted metadata files, Packed auxiliary info, index granularity and structured primary index of an

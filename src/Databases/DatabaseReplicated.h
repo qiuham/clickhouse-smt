@@ -39,8 +39,6 @@ struct ReplicaInfo
     bool unsynced_after_recovery{};
     std::optional<UInt32> replication_lag;
     UInt64 recovery_time{};
-    /// Shared Catalog replica version read in the same batch (0 if unknown).
-    Int32 catalog_version = 0;
 };
 
 struct ReplicasInfo

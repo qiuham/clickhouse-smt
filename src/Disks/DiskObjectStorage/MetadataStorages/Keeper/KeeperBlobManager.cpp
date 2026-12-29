@@ -5,8 +5,7 @@
 #include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
 #include <Common/ZooKeeper/KeeperException.h>
-#include <Core/ServerSettings.h>
-#include <Interpreters/Context.h>
+#include <Common/ZooKeeper/KeeperMultiRead.h>
 #include <Common/escapeForFileName.h>
 #include <Common/logger_useful.h>
 #include <Common/ProfileEvents.h>
@@ -17,21 +16,18 @@
 #include <chrono>
 #include <filesystem>
 #include <unordered_set>
+#include <utility>
 
 namespace fs = std::filesystem;
 
 namespace ProfileEvents
 {
     extern const Event MetadataFromKeeperCleanupTransactionCommit;
+    extern const Event MetadataFromKeeperCleanupTransactionCommitRetry;
 }
 
 namespace DB
 {
-
-namespace ServerSetting
-{
-    extern const ServerSettingsUInt64 keeper_multiread_batch_size;
-}
 
 namespace ErrorCodes
 {
@@ -116,12 +112,14 @@ PendingCopyRecord parsePendingCopyRecord(const String & data)
     return record;
 }
 
-Coordination::RequestPtr KeeperBlobManager::makeCheckStat(const String & path, int32_t version, int64_t czxid, int64_t ephemeral_owner)
+Coordination::RequestPtr KeeperBlobManager::makeCheckStat(
+    const String & path, int32_t version, int64_t czxid, int64_t ephemeral_owner, int32_t cversion)
 {
     Coordination::Stat stat{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
     stat.version = version;
     stat.czxid = czxid;
     stat.ephemeralOwner = ephemeral_owner;
+    stat.cversion = cversion;
     return zkutil::makeCheckRequest(path, -1, /*not_exists=*/ false, stat);
 }
 
@@ -181,8 +179,12 @@ StoredObjects KeeperBlobManager::deserializeBatch(const String & data)
     size_t count = 0;
     readIntText(count, in);
     assertChar('\n', in);
+    /// As in parsePendingCopyRecord: an object takes at least 4 bytes.
+    if (count > data.size() / 4)
+        throw Exception(ErrorCodes::UNKNOWN_FORMAT, "A dead objects batch claims {} objects in {} bytes", count, data.size());
 
     StoredObjects objects;
+    objects.reserve(count);
     for (size_t i = 0; i < count; ++i)
     {
         StoredObject object;
@@ -190,8 +192,12 @@ StoredObjects KeeperBlobManager::deserializeBatch(const String & data)
         assertChar('\t', in);
         readEscapedString(object.remote_path, in);
         assertChar('\n', in);
+        if (object.remote_path.empty())
+            throw Exception(ErrorCodes::UNKNOWN_FORMAT, "Empty object key in a dead objects batch");
         objects.push_back(std::move(object));
     }
+    /// A node that has more than it says was not written by this code: none of its keys is taken as the whole truth.
+    assertEOF(in);
     return objects;
 }
 
@@ -211,19 +217,6 @@ Strings KeeperBlobManager::listBatches(zkutil::ZooKeeper & zookeeper) const
     Strings children = zookeeper.getChildren(dead_path);
     std::sort(children.begin(), children.end());
     return children;
-}
-
-size_t KeeperBlobManager::multiReadBatch(const zkutil::ZooKeeper & zookeeper, size_t total, size_t path_bytes)
-{
-    size_t batch = total;
-    /// A standalone program (the garbage cleaner) has no global context: read everything in one batch then.
-    if (const auto context = Context::getGlobalContextInstance())
-        batch = context->getServerSettings()[ServerSetting::keeper_multiread_batch_size];
-    if (batch == 0)
-        batch = total;
-    if (UInt64 limit = zookeeper.getArgs().max_request_size)
-        batch = std::min<size_t>(batch, limit / 2 / std::max<size_t>(1, path_bytes + 32));
-    return std::max<size_t>(1, batch);
 }
 
 std::vector<KeeperBlobManager::Batch> KeeperBlobManager::readBatchPage(zkutil::ZooKeeper & zookeeper, const Strings & names, size_t begin, size_t page_size) const
@@ -373,7 +366,7 @@ int64_t KeeperBlobManager::releaseLeases(zkutil::ZooKeeper & zookeeper, const St
     int64_t recorded = 0;
     for (auto it = leased.begin(); it != leased.end();)
     {
-        const auto & [path, lease] = *it;
+        auto & [path, lease] = *it;
         bool finished = false;
 
         try
@@ -413,6 +406,8 @@ int64_t KeeperBlobManager::releaseLeases(zkutil::ZooKeeper & zookeeper, const St
 
                 Coordination::Responses responses;
                 ProfileEvents::increment(ProfileEvents::MetadataFromKeeperCleanupTransactionCommit);
+                if (std::exchange(lease.is_commit_tried, true))
+                    ProfileEvents::increment(ProfileEvents::MetadataFromKeeperCleanupTransactionCommitRetry);
                 auto code = zookeeper.tryMultiNoThrow(requests, responses);
                 if (code == Coordination::Error::ZOK)
                 {

@@ -1,3 +1,7 @@
+#include "config.h"
+
+#if CLICKHOUSE_CLOUD
+
 #include <Storages/MergeTree/MergeTreeReaderCompactMultipleBuffers.h>
 #include <Storages/MergeTree/MergeTreeDataPartCompact.h>
 #include <Storages/MergeTree/checkDataPart.h>
@@ -497,3 +501,5 @@ catch (...)
 }
 
 }
+
+#endif

@@ -1,3 +1,7 @@
+#include "config.h"
+
+#if CLICKHOUSE_CLOUD
+
 #include <gtest/gtest.h>
 
 #include <Backups/SnapshotCommon.h>
@@ -5,13 +9,13 @@
 #include <IO/WriteHelpers.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/DatabaseCatalog.h>
-#include <Interpreters/SharedCatalogCleaner.h>
-#include <Interpreters/SharedCatalogGroups.h>
-#include <Interpreters/SharedCatalogLocalSlots.h>
-#include <Interpreters/SharedCatalogQueryStatus.h>
-#include <Interpreters/SharedCatalogRemoval.h>
-#include <Interpreters/SharedCatalogStateFetcher.h>
-#include <Interpreters/SharedCatalogStore.h>
+#include <Interpreters/SharedCatalog/SharedCatalogCleaner.h>
+#include <Interpreters/SharedCatalog/SharedCatalogGroups.h>
+#include <Interpreters/SharedCatalog/SharedCatalogLocalSlots.h>
+#include <Interpreters/SharedCatalog/SharedCatalogQueryStatus.h>
+#include <Interpreters/SharedCatalog/SharedCatalogRemoval.h>
+#include <Interpreters/SharedCatalog/SharedCatalogStateFetcher.h>
+#include <Interpreters/SharedCatalog/SharedCatalogStore.h>
 #include <Common/Exception.h>
 #include <Common/StopToken.h>
 #include <Common/ZooKeeper/EphemeralNodeGuard.h>
@@ -197,8 +201,7 @@ size_t indexOf(const Strings & strings, const String & string)
     return it - strings.begin();
 }
 
-/// TestKeeper does not give the ephemeral nodes the owner that the client expects, so whatever checks `drop_lock` is not committed here,
-/// only its requests are looked at. The rest is covered by the integration tests.
+/// Whatever checks `drop_lock` is not committed here, only its requests are looked at. The rest is covered by the integration tests.
 struct TestCatalog
 {
     zkutil::ZooKeeperPtr zookeeper;
@@ -252,13 +255,7 @@ struct TestCatalog
             intentions.push_back(store->beginObject(uuid, begun, *store->tryReadObject(zookeeper, database_uuid)));
         }
         for (const auto & intention : intentions)
-        {
             targets.push_back(makeCatalogPromotion(intention.object, intention.lock, std::exchange(inner_uuids, {})));
-            /// The owner of the lock cannot be checked in TestKeeper.
-            targets.back().lock.reset();
-            intention.lock->detach();
-            zookeeper->remove(intention.lock->getPath());
-        }
         commit(std::move(targets));
     }
 };
@@ -927,3 +924,5 @@ TEST(SharedCatalogS3, RefreshCancelsTheWaitForTheOthers)
         EXPECT_TRUE(e.message().contains(CATALOG_QUERY_IS_COMMITTED)) << e.message();
     }
 }
+
+#endif

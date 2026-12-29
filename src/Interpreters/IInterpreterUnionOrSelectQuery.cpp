@@ -1,3 +1,5 @@
+#include "config.h"
+
 #include <Interpreters/IInterpreterUnionOrSelectQuery.h>
 
 #include <Columns/ColumnConst.h>
@@ -7,6 +9,9 @@
 #include <DataTypes/DataTypesNumber.h>
 #include <Interpreters/QueryLog.h>
 #include <Interpreters/Context.h>
+#if CLICKHOUSE_CLOUD
+#include <Interpreters/SharedCatalog/SharedCatalogQueryDependencies.h>
+#endif
 #include <Processors/QueryPlan/QueryPlan.h>
 #include <Processors/QueryPlan/BuildQueryPipelineSettings.h>
 #include <Processors/QueryPlan/Optimizations/QueryPlanOptimizationSettings.h>
@@ -67,6 +72,17 @@ IInterpreterUnionOrSelectQuery::IInterpreterUnionOrSelectQuery(
             query_ptr->formatForLogging());
         context->setSetting("allow_experimental_analyzer", false);
     }
+
+#if CLICKHOUSE_CLOUD
+    /// Before the table functions are executed. Here they get the context of the query, and not the one of the SELECT.
+    if (!context->getSharedCatalogQueryWaitState())
+    {
+        beginCatalogWaitOfQuery(context);
+        if (auto state = context->getSharedCatalogQueryWaitState(); state && context->hasQueryContext())
+            context->setSharedCatalogQueryWaitState(context->getQueryContext()->keepSharedCatalogQueryWaitState(std::move(state)));
+    }
+    requireCatalogObjectsOfQuery(context, query_ptr);
+#endif
 
     if (options.shard_num)
         context->addSpecialScalar(

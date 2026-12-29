@@ -60,6 +60,12 @@ namespace ErrorCodes
 
 void StorageSharedMergeTree::syncForSequentialConsistency(ContextPtr query_context) const
 {
+    /// The query of the caller, which may not be the one of this thread.
+    syncForSequentialConsistency(query_context->getSettingsRef(), query_context->getProcessListElementSafe());
+}
+
+void StorageSharedMergeTree::syncForSequentialConsistency(const Settings & settings, const QueryStatusPtr & query) const
+{
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::syncForSequentialConsistency");
     /// Design 5.13: a readonly replica has no fresh view and must not silently fall back to the old one (design 5.11.3).
     if (is_readonly)
@@ -77,7 +83,6 @@ void StorageSharedMergeTree::syncForSequentialConsistency(ContextPtr query_conte
     mutations.update(zookeeper, {});
 
     /// Only these settings decide the number of the attempts and the delays (max_retries == 0 still refreshes once).
-    const auto & settings = query_context->getSettingsRef();
     const SharedMergeTreePartsUpdater::SyncPolicy policy{
         .max_retries = settings[Setting::shared_merge_tree_sequential_consistency_parts_update_max_retries],
         .initial_backoff_ms = settings[Setting::shared_merge_tree_sequential_consistency_initial_parts_update_backoff_ms],
@@ -88,44 +93,9 @@ void StorageSharedMergeTree::syncForSequentialConsistency(ContextPtr query_conte
         {
             if (shutdown_called || partial_shutdown_event.tryWait(0))
                 throw Exception(ErrorCodes::ABORTED, "The table is shut down while waiting for sequential consistency");
-            /// The context of the caller, which may not be the one of this thread.
-            if (auto element = query_context->getProcessListElementSafe())
-                SharedMergeTreePartsUpdater::checkQuery(*element);
+            if (query)
+                SharedMergeTreePartsUpdater::checkQuery(*query);
         });
-}
-
-PartitionIdToMaxBlockPtr StorageSharedMergeTree::readMaxBlockNumbersFromKeeper() const
-{
-    /// The query boundary (openai M1): the max block number of every original partition as of the target view, so a part
-    /// committed after the target (but loaded locally first) is not read. As RMT's getMaxAddedBlocks, but from the records of
-    /// `parts/<p>` (the committed parts); patch partitions share the boundary of their original partition.
-    auto zookeeper = getZooKeeper();
-    auto max_added_blocks = std::make_shared<PartitionIdToMaxBlock>();
-    Strings partitions = zookeeper->getChildren(fs::path(zookeeper_path) / "parts");
-    for (const auto & partition_id : partitions)
-    {
-        if (isPatchPartitionId(partition_id))
-            continue;
-        Strings records;
-        const auto error = zookeeper->tryGetChildren(fs::path(zookeeper_path) / "parts" / partition_id, records);
-        if (error == Coordination::Error::ZNONODE)
-            continue;
-        if (error != Coordination::Error::ZOK)
-            throw zkutil::KeeperException::fromPath(error, fs::path(zookeeper_path) / "parts" / partition_id);
-        /// -1 = no part at all; a block number of 0 is a valid boundary (agy M1: all_0_0_0 must not be dropped).
-        Int64 max_block = -1;
-        for (const auto & name : records)
-        {
-            if (MergeMutateIntention::isIntention(name))
-                continue;
-            auto info = MergeTreePartInfo::tryParsePartName(name, format_version);
-            if (info && !info->isFakeDropRangePart() && !info->isPatch())
-                max_block = std::max(max_block, info->max_block);
-        }
-        if (max_block >= 0)
-            (*max_added_blocks)[partition_id] = max_block;
-    }
-    return max_added_blocks;
 }
 
 namespace
@@ -165,8 +135,10 @@ std::optional<UInt64> StorageSharedMergeTree::totalBytes(ContextPtr query_contex
 
 std::optional<UInt64> StorageSharedMergeTree::totalBytesUncompressed(const Settings & settings) const
 {
+    /// With the settings of the query (the retries and the delays), not those of the table context. If this thread runs a query, the
+    /// update checks it itself.
     if (settings[Setting::select_sequential_consistency])
-        syncForSequentialConsistency(getContext());
+        syncForSequentialConsistency(settings, /*query=*/ nullptr);
     UInt64 res = 0;
     for (const auto & part : getDataPartsVectorForInternalUsage({MergeTreeData::DataPartState::Active}, {MergeTreeData::DataPartKind::Regular}))
         if (!part->isEmpty())
@@ -331,7 +303,8 @@ void StorageSharedMergeTree::waitLoadingParts(ContextPtr query_context)
     parts_updater.trigger();
     while (true)
     {
-        if (shutdown_called)
+        /// shutdown_prepared_called: DETACH stops the table before shutdown_called is set, and nothing is loaded from then on.
+        if (shutdown_called || shutdown_prepared_called)
             throw Exception(ErrorCodes::ABORTED, "The table is shut down while waiting for loading parts");
         if (auto element = query_context->getProcessListElementSafe())
             element->checkTimeLimit();

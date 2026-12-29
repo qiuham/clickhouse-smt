@@ -1,7 +1,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 
 #include <Storages/StorageSharedMergeTree.h>
-#include <Storages/SharedMergeTree/KeeperMultiRead.h>
+#include <Common/ZooKeeper/KeeperMultiRead.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdateLeader.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeInterserverEndpoints.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeAddress.h>
@@ -383,17 +383,32 @@ void SharedMergeTreePartsUpdater::run()
     }
 }
 
-void SharedMergeTreePartsUpdater::pullVirtualParts()
+void SharedMergeTreePartsUpdater::pullVirtualParts(const std::function<void()> & check_interrupted)
 {
     /// A complete view or an error (SYSTEM SYNC REPLICA ... PULL).
-    for (size_t attempt = 0;; ++attempt)
+    const auto policy = getForcedPolicy();
+    const auto check_here = makeCheckInterrupted();
+    const auto check = [&]
     {
-        std::lock_guard lock(update_mutex);
-        if (updateVirtualParts(/*force_direct=*/ true))
-            return;
-        if (attempt + 1 == MAX_FORCED_ATTEMPTS)
+        check_here();
+        if (check_interrupted)
+            check_interrupted();
+    };
+    UInt64 backoff = 0;
+    for (UInt64 retry = 0;; ++retry)
+    {
+        check();
+        {
+            std::lock_guard lock(update_mutex);
+            if (updateVirtualParts(/*force_direct=*/ true))
+                return;
+        }
+        if (retry >= policy.max_retries)
             throw Exception(ErrorCodes::UNFINISHED, "Some partitions of table {} kept changing while they were read",
                 storage.getStorageID().getNameForLogs());
+        /// Without `update_mutex`: the background may read the view meanwhile.
+        backoff = nextBackoff(backoff, policy.initial_backoff_ms, policy.max_backoff_ms);
+        sleepInterruptibly(backoff, check);
     }
 }
 
@@ -518,9 +533,9 @@ void SharedMergeTreePartsUpdater::updateUntil(const SyncPolicy & policy, const s
     }
 }
 
-void SharedMergeTreePartsUpdater::updateFromKeeper(bool startup)
+void SharedMergeTreePartsUpdater::updateFromKeeper(bool startup, const std::function<void()> & check_interrupted)
 {
-    updateUntil(getForcedPolicy(), [](const UpdateResult & result) { return result.complete; }, /*check_interrupted=*/ {}, startup);
+    updateUntil(getForcedPolicy(), [](const UpdateResult & result) { return result.complete; }, check_interrupted, startup);
 }
 
 void SharedMergeTreePartsUpdater::updateUntilApplied(int64_t view_zxid, const std::map<String, int64_t> & targets)
@@ -608,7 +623,11 @@ bool SharedMergeTreePartsUpdater::updateVirtualParts(bool force_direct, zkutil::
     ProfileEvents::increment(ProfileEvents::SharedMergeTreeVirtualPartsUpdates);
     ProfileEventTimeIncrement<Microseconds> elapsed(ProfileEvents::SharedMergeTreeVirtualPartsUpdateMicroseconds);
     const UInt64 round = ++rounds_started;
-    const bool is_leader = storage.parts_update_leader.isLeader();
+    /// The view of this round is published only for the leadership the round began with: one elected meanwhile needs a whole round of
+    /// its own (its watches, its reads) before it answers.
+    const auto leader_generation = storage.parts_update_leader.getGeneration();
+    const int64_t leader_replica_generation = storage.replica_generation.load();
+    const bool is_leader = leader_generation.valid();
     const auto settings_for_leader = storage.getSettings();
     const bool read_from_leader = !force_direct && !is_leader
         && (*settings_for_leader)[MergeTreeSetting::shared_merge_tree_read_virtual_parts_from_leader];
@@ -881,11 +900,105 @@ bool SharedMergeTreePartsUpdater::updateVirtualParts(bool force_direct, zkutil::
     for (const auto & partition_id : changed)
         partition_paths.push_back(table_path / "parts" / partition_id);
     const size_t batch_cap = std::min<size_t>(discovery_batch, multiReadBatch(*zookeeper, partition_paths));
+    auto has_drop_range = [&](const VirtualParts::Partition & partition)
+    {
+        return std::ranges::any_of(partition.records, [&](const auto & entry)
+        {
+            auto info = MergeTreePartInfo::tryParsePartName(entry.first, storage.format_version);
+            return info && info->isFakeDropRangePart();
+        });
+    };
+    auto apply_partition = [&](const String & partition_id, VirtualParts::Partition && partition)
+    {
+        /// A drop range that appeared in a changed partition is reduced as soon as possible (design 5.6); only a partition
+        /// that actually changed this round triggers the task, so an idle replica does not ping Keeper.
+        const bool reduce = has_drop_range(partition);
+        partition.verified_round = round;
+        if (!virtual_parts.apply(partition_id, std::move(partition)))
+        {
+            /// An older state than the known one: the known one stays, and so does the incomplete mark if it has one.
+            LOG_DEBUG(log, "Dropped an older state of partition {}", partition_id);
+            complete = false;   /// The known one was not checked in this round.
+        }
+        if (reduce)
+            storage.reduce_blocking_parts_task.trigger();
+    };
+    /// Invariant of the view: a complete original partition is never older than its complete patch partitions. A patch leaves Keeper
+    /// only after the last base part that needs it was replaced (OutdatedPartsQuorumThread::cleanupUnusedPatches). So "the patch is
+    /// gone" read after "the old base part is there" would make a view with the old base part and without its patch: an update that was
+    /// visible would disappear. The opposite order is harmless: a patch that is materialized already is not applied again.
+    /// Called when the patches are read, but not in the view yet. Returns the original partitions that could not be confirmed.
+    auto confirm_original_partitions = [&](const std::set<String> & original_ids)
+    {
+        std::set<String> unconfirmed;
+        const Strings ids(original_ids.begin(), original_ids.end());
+        Strings paths;
+        for (const auto & partition_id : ids)
+            paths.push_back(table_path / "parts" / partition_id);
+        const auto stats = existsInBatches(zookeeper, paths);
+        Strings changed_ids;
+        Strings changed_paths;
+        for (size_t i = 0; i < ids.size(); ++i)
+        {
+            if (stats[i].error != Coordination::Error::ZOK && stats[i].error != Coordination::Error::ZNONODE)
+                throw zkutil::KeeperException::fromPath(stats[i].error, paths[i]);
+            const bool exists = stats[i].error == Coordination::Error::ZOK;
+            const bool known = virtual_parts.getPartitionStat(ids[i]).has_value();
+            if (exists != known)
+            {
+                /// Created or removed after the listing: the next listing decides.
+                if (known)
+                    virtual_parts.setIncomplete(ids[i], true);
+                unconfirmed.insert(ids[i]);
+            }
+            else if (exists && !virtual_parts.isUpToDate(ids[i], stats[i].stat))
+            {
+                changed_ids.push_back(ids[i]);
+                changed_paths.push_back(paths[i]);
+            }
+        }
+        if (changed_ids.empty())
+            return unconfirmed;
+
+        auto read = readPartitions(zookeeper, changed_paths);
+        for (size_t i = 0; i < changed_ids.size(); ++i)
+        {
+            const auto & partition_id = changed_ids[i];
+            if (!read[i])
+            {
+                virtual_parts.setIncomplete(partition_id, true);
+                unconfirmed.insert(partition_id);
+                continue;
+            }
+            /// A drop range that is gone took the patches under it away before it went: what was read of the patches before is too old.
+            const auto known = virtual_parts.get(partition_id);
+            if (known && has_drop_range(*known) && !has_drop_range(*read[i]))
+            {
+                for (const auto & patch_partition_id : partitions)
+                    if (isPatchPartitionId(patch_partition_id) && getOriginalPartitionIdOfPatch(patch_partition_id) == partition_id)
+                        virtual_parts.setIncomplete(patch_partition_id, true);
+                unconfirmed.insert(partition_id);
+                complete = false;
+            }
+            apply_partition(partition_id, std::move(*read[i]));
+        }
+        return unconfirmed;
+    };
     for (size_t begin = 0; begin < changed.size();)
     {
         const size_t boundary = begin < regular_count ? regular_count : changed.size();
         const size_t end = begin + std::min(batch_cap, boundary - begin);
         auto read = readPartitions(zookeeper, Strings(partition_paths.begin() + begin, partition_paths.begin() + end));
+        if (begin >= regular_count)
+        {
+            std::set<String> original_ids;
+            for (size_t i = begin; i < end; ++i)
+                original_ids.insert(getOriginalPartitionIdOfPatch(changed[i]));
+            const auto unconfirmed = confirm_original_partitions(original_ids);
+            for (size_t i = begin; i < end; ++i)
+                if (unconfirmed.contains(getOriginalPartitionIdOfPatch(changed[i])))
+                    read[i - begin].reset();
+        }
         for (size_t i = begin; i < end; ++i)
         {
             auto & partition = read[i - begin];
@@ -896,22 +1009,7 @@ bool SharedMergeTreePartsUpdater::updateVirtualParts(bool force_direct, zkutil::
                 complete = false;
                 continue;
             }
-            /// A drop range that appeared in a changed partition is reduced as soon as possible (design 5.6); only a partition
-            /// that actually changed this round triggers the task, so an idle replica does not ping Keeper.
-            const bool has_drop_range = std::ranges::any_of(partition->records, [&](const auto & entry)
-            {
-                auto info = MergeTreePartInfo::tryParsePartName(entry.first, storage.format_version);
-                return info && info->isFakeDropRangePart();
-            });
-            partition->verified_round = round;
-            if (!virtual_parts.apply(changed[i], std::move(*partition)))
-            {
-                /// An older state than the known one: the known one stays, and so does the incomplete mark if it has one.
-                LOG_DEBUG(log, "Dropped an older state of partition {}", changed[i]);
-                complete = false;   /// The known one was not checked in this round.
-            }
-            if (has_drop_range)
-                storage.reduce_blocking_parts_task.trigger();
+            apply_partition(changed[i], std::move(*partition));
         }
         begin = end;
     }
@@ -929,7 +1027,8 @@ bool SharedMergeTreePartsUpdater::updateVirtualParts(bool force_direct, zkutil::
     {
         auto snapshot = virtual_parts.get();
         /// The table-level lower bound is the mzxid of `virtual_parts` read BEFORE the partitions (O4-5), never a newer one.
-        storage.parts_update_leader.onLeaderViewUpdated(round, notification_stat.mzxid, alter_version_before,
+        storage.parts_update_leader.onLeaderViewUpdated(leader_generation, leader_replica_generation,
+            round, notification_stat.mzxid, alter_version_before,
             snapshot.listing_round, snapshot.partitions, snapshot.incomplete, complete && snapshot.incomplete.empty());
     }
     return complete;
@@ -939,6 +1038,14 @@ bool SharedMergeTreePartsUpdater::waitForAppliedViewZxid(int64_t target_view_zxi
 {
     std::unique_lock lock(applied_mutex);
     return applied_view_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&]{ return applied_view_zxid >= target_view_zxid; });
+}
+
+std::span<const SharedMergeTreePartsUpdater::CatchUpPlan::Partition> SharedMergeTreePartsUpdater::CatchUpPlan::getGroup(size_t begin) const
+{
+    size_t end = begin;
+    while (end < partitions.size() && partitions[end].getGroupId() == partitions[begin].getGroupId())
+        ++end;
+    return std::span(partitions).subspan(begin, end - begin);
 }
 
 void SharedMergeTreePartsUpdater::noteApplied(const CatchUpPlan::Partition & partition)
@@ -1010,22 +1117,36 @@ SharedMergeTreePartsUpdater::CatchUpPlan SharedMergeTreePartsUpdater::makePlan()
     for (const auto & part : storage.getDataPartsVectorForInternalUsage({MergeTreeDataPartState::Active}, {MergeTreeData::DataPartKind::Regular, MergeTreeData::DataPartKind::Patch}))
         local_by_partition[part->info.getPartitionId()].push_back(part);
 
-    std::set<String> partition_ids;
+    /// The partitions by their group: an original partition, then its patch partitions.
+    auto get_group_id = [](const String & partition_id)
+    {
+        return isPatchPartitionId(partition_id) ? getOriginalPartitionIdOfPatch(partition_id) : partition_id;
+    };
+    std::set<std::tuple<String, bool, String>> partition_ids;
+    auto add_partition = [&](const String & partition_id)
+    {
+        partition_ids.emplace(get_group_id(partition_id), isPatchPartitionId(partition_id), partition_id);
+    };
     for (const auto & [partition_id, _] : all_partitions)
-        partition_ids.insert(partition_id);
+        add_partition(partition_id);
     for (const auto & [partition_id, _] : local_by_partition)
-        partition_ids.insert(partition_id);
+        add_partition(partition_id);
     {
         /// A partition that is gone and has no parts here either: only the note that it was applied is left to remove.
         std::lock_guard lock(applied_mutex);
         for (const auto & [partition_id, _] : applied_partitions)
-            partition_ids.insert(partition_id);
+            add_partition(partition_id);
     }
 
-    for (const auto & partition_id : partition_ids)
+    /// The groups with a partition that is not decided now: nothing of them is switched (see switchPartitions).
+    std::set<String> undecided_groups;
+    for (const auto & partition_id : plan.snapshot.incomplete)
+        undecided_groups.insert(get_group_id(partition_id));
+
+    for (const auto & [group_id, _, partition_id] : partition_ids)
     {
-        /// A partition not read consistently in its latest round, or never listed yet: no decision on it.
-        if (plan.snapshot.incomplete.contains(partition_id) || plan.snapshot.listing_round == 0)
+        /// A partition not read consistently in its latest round, or never listed yet: no decision on its group.
+        if (undecided_groups.contains(group_id) || plan.snapshot.listing_round == 0)
         {
             plan.complete = false;
             continue;
@@ -1149,61 +1270,82 @@ SharedMergeTreePartsUpdater::CatchUpPlan SharedMergeTreePartsUpdater::makePlan()
         {
             /// The insert finishes it (or gives it up) in a moment, the next round decides.
             plan.complete = false;
+            undecided_groups.insert(group_id);
             continue;
         }
         plan.partitions.push_back(std::move(entry));
     }
+    /// Also the partitions of a group that were planned before another one of the group turned out to be undecided.
+    std::erase_if(plan.partitions, [&](const auto & partition) { return undecided_groups.contains(partition.getGroupId()); });
     return plan;
 }
 
-SharedMergeTreePartsUpdater::SwitchResult SharedMergeTreePartsUpdater::switchPartition(
-    const CatchUpPlan::Partition & partition, MergeTreeData::MutableDataPartsVector & to_add)
+SharedMergeTreePartsUpdater::SwitchResult SharedMergeTreePartsUpdater::switchPartitions(
+    std::span<const CatchUpPlan::Partition> group, MergeTreeData::MutableDataPartsVector & to_add)
 {
-    /// One switch at a time (the background and a synchronous update may try the same partition): the check and the switch
+    /// One switch at a time (the background and a synchronous update may try the same partitions): the check and the switch
     /// together.
     std::lock_guard lock(switch_mutex);
-    const VirtualParts::Partition * state = partition.state ? &*partition.state : nullptr;
-    /// The switch of the partition, at once (design 5.4, second stage, item 5), only if the known state of the partition is
+    /// The switch of the group, at once (design 5.4, second stage, item 5), only if the known state of every partition in it is
     /// still exactly the one this switch was computed from: an old load never brings back a part (item 7).
     /// So is the original partition of a patch partition: its drop ranges decide which patches are visible. Also if there is nothing
-    /// to switch: an old plan must not mark the partition as applied.
-    if (!virtual_parts.isSame(partition.partition_id, state)
-        || (!partition.boundary_partition_id.empty()
-            && !virtual_parts.isSame(partition.boundary_partition_id, partition.boundary_state ? &*partition.boundary_state : nullptr)))
+    /// to switch: an old plan must not mark the partitions as applied.
+    for (const auto & partition : group)
     {
-        LOG_DEBUG(log, "Partition {} changed during the load, its switch is postponed", partition.partition_id);
-        return SwitchResult::Postponed;
+        if (!virtual_parts.isSame(partition.partition_id, partition.state ? &*partition.state : nullptr)
+            || (!partition.boundary_partition_id.empty()
+                && !virtual_parts.isSame(partition.boundary_partition_id, partition.boundary_state ? &*partition.boundary_state : nullptr)))
+        {
+            LOG_DEBUG(log, "Partition {} changed during the load, the switch of partition {} and its patches is postponed",
+                partition.partition_id, partition.getGroupId());
+            return SwitchResult::Postponed;
+        }
     }
-    if (to_add.empty() && partition.to_remove.empty() && partition.to_replace.empty())
+
+    MergeTreeData::DataPartsVector to_remove;
+    MergeTreeData::DataPartsVector to_replace;
+    size_t blocking_parts_removed = 0;
+    for (const auto & partition : group)
     {
-        noteApplied(partition);
+        to_remove.insert(to_remove.end(), partition.to_remove.begin(), partition.to_remove.end());
+        to_replace.insert(to_replace.end(), partition.to_replace.begin(), partition.to_replace.end());
+        blocking_parts_removed += partition.blocking_parts_removed;
+    }
+    auto note_group_applied = [&]
+    {
+        for (const auto & partition : group)
+            noteApplied(partition);
+    };
+    if (to_add.empty() && to_remove.empty() && to_replace.empty())
+    {
+        note_group_applied();
         return SwitchResult::NothingToDo;
     }
-    ProfileEvents::increment(ProfileEvents::SharedMergeTreeHandleOutdatedParts, partition.to_remove.size());
+    ProfileEvents::increment(ProfileEvents::SharedMergeTreeHandleOutdatedParts, to_remove.size());
     {
         /// "How many blocking parts to handle in scheduleDataProcessingJob": the parts a drop range covers, moved out here
         /// (the time is the switch that moves them).
         std::optional<ProfileEventTimeIncrement<Microseconds>> blocking_elapsed;
-        if (partition.blocking_parts_removed)
+        if (blocking_parts_removed)
         {
             blocking_elapsed.emplace(ProfileEvents::SharedMergeTreeHandleBlockingPartsMicroseconds);
-            ProfileEvents::increment(ProfileEvents::SharedMergeTreeHandleBlockingParts, partition.blocking_parts_removed);
+            ProfileEvents::increment(ProfileEvents::SharedMergeTreeHandleBlockingParts, blocking_parts_removed);
         }
-        storage.switchSharedParts(to_add, partition.to_remove, &partition.to_replace);
-        if (!partition.to_replace.empty())
+        storage.switchSharedParts(to_add, to_remove, &to_replace);
+        if (!to_replace.empty())
         {
             std::lock_guard commits_lock(local_commits_mutex);
-            for (const auto & part : partition.to_replace)
+            for (const auto & part : to_replace)
                 local_commits.erase(part->name);
         }
     }
-    noteApplied(partition);
+    note_group_applied();
     return SwitchResult::Switched;
 }
 
 bool SharedMergeTreePartsUpdater::finishCatchUp(const CatchUpPlan & plan, bool complete)
 {
-    /// Every partition of this view is applied here: the whole view, up to its zxid (design 6.2, "不认识的名字").
+    /// Every partition of this view is applied here: the whole view, up to its zxid (design 6.2, unknown names).
     /// The listing of a round is known before its partitions are read, so a plan made in between has the number of the new round and
     /// partitions of the old one: only a view whose partitions were all checked in this round or later is applied up to it.
     const bool all_verified = std::ranges::all_of(plan.snapshot.partitions, [&](const auto & partition)
@@ -1231,24 +1373,14 @@ bool SharedMergeTreePartsUpdater::finishCatchUp(const CatchUpPlan & plan, bool c
         storage.forgetOldOutdatedParts();
     }
 
-    /// Loaded parts that no state wants any more (merged away before their partition switched, for example). Only those no
-    /// plan as new as this one wanted: a newer plan (another record instance, for example) keeps its own; those of a
-    /// partition not read consistently now are kept too (it is only undecided).
+    /// Loaded parts (merged away before their partition switched, for example) and failures of the parts that this plan does not
+    /// want any more. What it wants is what it was made with, not what was tried: an update stops at the first part it cannot load,
+    /// and a part can be loading for somebody else. Only those no plan as new as this one wanted: a newer plan (another record
+    /// instance, for example) keeps its own. No decision on a partition the plan left out (its group is not read consistently, or an
+    /// insert is being committed into it).
     {
         std::lock_guard lock(fetches_mutex);
-        std::erase_if(fetches, [&](const auto & entry)
-        {
-            if (entry.second.loading || entry.second.plan_id >= plan.id)
-                return false;
-            auto info = MergeTreePartInfo::tryParsePartName(entry.first, storage.format_version);
-            return !info || !plan.snapshot.incomplete.contains(info->getPartitionId());
-        });
-
-        /// The failures of the parts that this plan does not want any more. What it wants is what it was made with, not what was
-        /// tried: an update stops at the first part it cannot load, and a part can be loading for somebody else. No decision on
-        /// a partition the plan left out (not read consistently, or an insert is being committed into it). What is kept is
-        /// marked with this plan: an older one that ends later does not drop it.
-        if (!load_failures.empty())
+        if (!fetches.empty() || !load_failures.empty())
         {
             std::map<std::string_view, int64_t> wanted;
             std::set<std::string_view> decided_partitions;
@@ -1258,12 +1390,12 @@ bool SharedMergeTreePartsUpdater::finishCatchUp(const CatchUpPlan & plan, bool c
                 for (const auto & part : partition.to_load)
                     wanted.emplace(part.name, part.record_czxid);
             }
-            auto is_dropped = [&](const String & name, const LoadFailure & failure)
+            auto is_dropped = [&](const String & name, const auto & entry)
             {
-                if (failure.plan_id >= plan.id)
+                if (entry.plan_id >= plan.id)
                     return false;
                 if (auto it = wanted.find(name); it != wanted.end())
-                    return failure.record_czxid < it->second;
+                    return entry.record_czxid < it->second;
                 const auto info = MergeTreePartInfo::tryParsePartName(name, storage.format_version);
                 if (!info)
                     return true;
@@ -1272,6 +1404,8 @@ bool SharedMergeTreePartsUpdater::finishCatchUp(const CatchUpPlan & plan, bool c
                     && !plan.snapshot.incomplete.contains(partition_id);
                 return partition_is_gone || decided_partitions.contains(partition_id);
             };
+            std::erase_if(fetches, [&](const auto & entry) { return !entry.second.loading && is_dropped(entry.first, entry.second); });
+            /// What is kept is marked with this plan: an older one that ends later does not drop it.
             for (auto it = load_failures.begin(); it != load_failures.end();)
             {
                 if (is_dropped(it->first, it->second))
@@ -1410,83 +1544,51 @@ SharedMergeTreePartsUpdater::Acquired SharedMergeTreePartsUpdater::acquire(
     return {.state = Acquired::State::Owner, .part = {}, .guard = std::move(guard), .retry_at = {}};
 }
 
-void SharedMergeTreePartsUpdater::selectPartsForFetch(CatchUpPlan & plan, bool startup, const std::set<String> * filter)
+SharedMergeTreePartsUpdater::FetchSelection::~FetchSelection()
 {
-    auto selected_by_filter = [&](const CatchUpPlan::Partition & partition)
+    auto report = [](const Selected & selected, ProfileEvents::Event time_event, ProfileEvents::Event parts_event)
     {
-        return !filter || filter->contains(partition.partition_id) || filter->contains(partition.boundary_partition_id);
+        if (selected.nanoseconds)
+            ProfileEvents::increment(time_event, (selected.nanoseconds + 999) / 1000);
+        if (selected.parts)
+            ProfileEvents::increment(parts_event, selected.parts);
     };
-
-    if (startup)
-    {
-        ProfileEventTimeIncrement<Microseconds> elapsed(ProfileEvents::SharedMergeTreeSelectPartsForFullFetchMicroseconds);
-        for (auto & partition : plan.partitions)
-        {
-            if (!selected_by_filter(partition))
-                continue;
-            for (auto & part : partition.to_load)
-                part.fetch_strategy = selectFetchStrategyForPart(/*startup=*/ true, /*coordinated_merges_activated=*/ false, /*has_coordinated_merge=*/ false);
-        }
-        return;
-    }
-
-    {
-        ProfileEventTimeIncrement<Microseconds> elapsed(ProfileEvents::SharedMergeTreeSelectPartsForCoordinatedFetchMicroseconds);
-        if (storage.isCoordinatedMergesTasksActivated())
-        {
-            for (auto & partition : plan.partitions)
-            {
-                if (!selected_by_filter(partition))
-                    continue;
-                for (auto & part : partition.to_load)
-                {
-                    bool coordinated_result = false;
-                    try
-                    {
-                        coordinated_result = !StorageSharedMergeTree::PartRecord::parse(part.value).merged_by.empty();
-                    }
-                    catch (...)
-                    {
-                        coordinated_result = false;
-                    }
-                    if (selectFetchStrategyForPart(/*startup=*/ false, /*coordinated_merges_activated=*/ true, coordinated_result)
-                        == SharedMergeTreeFetchStrategy::Coordinated)
-                        part.fetch_strategy = SharedMergeTreeFetchStrategy::Coordinated;
-                }
-            }
-        }
-    }
-
-    {
-        ProfileEventTimeIncrement<Microseconds> elapsed(ProfileEvents::SharedMergeTreeSelectPartsForRendezvousFetchMicroseconds);
-        for (auto & partition : plan.partitions)
-        {
-            if (!selected_by_filter(partition))
-                continue;
-            for (auto & part : partition.to_load)
-            {
-                if (part.fetch_strategy == SharedMergeTreeFetchStrategy::Coordinated)
-                    continue;
-                part.fetch_strategy = SharedMergeTreeFetchStrategy::Rendezvous;
-            }
-        }
-    }
+    report(full, ProfileEvents::SharedMergeTreeSelectPartsForFullFetchMicroseconds,
+        ProfileEvents::SharedMergeTreeSelectPartsForFullFetchParts);
+    report(rendezvous, ProfileEvents::SharedMergeTreeSelectPartsForRendezvousFetchMicroseconds,
+        ProfileEvents::SharedMergeTreeSelectPartsForRendezvousFetchParts);
+    report(coordinated, ProfileEvents::SharedMergeTreeSelectPartsForCoordinatedFetchMicroseconds,
+        ProfileEvents::SharedMergeTreeSelectPartsForCoordinatedFetchParts);
 }
 
-void SharedMergeTreePartsUpdater::recordSelectedPart(SharedMergeTreeFetchStrategy strategy)
+SharedMergeTreePartsUpdater::FetchSelection::Selected & SharedMergeTreePartsUpdater::FetchSelection::get(SharedMergeTreeFetchStrategy strategy)
 {
     switch (strategy)
     {
-        case SharedMergeTreeFetchStrategy::Full:
-            ProfileEvents::increment(ProfileEvents::SharedMergeTreeSelectPartsForFullFetchParts);
-            break;
-        case SharedMergeTreeFetchStrategy::Rendezvous:
-            ProfileEvents::increment(ProfileEvents::SharedMergeTreeSelectPartsForRendezvousFetchParts);
-            break;
-        case SharedMergeTreeFetchStrategy::Coordinated:
-            ProfileEvents::increment(ProfileEvents::SharedMergeTreeSelectPartsForCoordinatedFetchParts);
-            break;
+        case SharedMergeTreeFetchStrategy::Full: return full;
+        case SharedMergeTreeFetchStrategy::Rendezvous: return rendezvous;
+        case SharedMergeTreeFetchStrategy::Coordinated: return coordinated;
     }
+}
+
+SharedMergeTreeFetchStrategy SharedMergeTreePartsUpdater::FetchSelection::select(const String & record)
+{
+    Stopwatch watch;
+    bool has_coordinated_merge = false;
+    if (!startup && coordinated_merges_activated)
+    {
+        try
+        {
+            has_coordinated_merge = !StorageSharedMergeTree::PartRecord::parse(record).merged_by.empty();
+        }
+        catch (...) // NOLINT(bugprone-empty-catch)
+        {
+            /// The load of the part reports it.
+        }
+    }
+    const auto strategy = selectFetchStrategyForPart(startup, coordinated_merges_activated, has_coordinated_merge);
+    get(strategy).nanoseconds += watch.elapsedNanoseconds();
+    return strategy;
 }
 
 void SharedMergeTreePartsUpdater::setFetchSource(const String & name, int64_t record_czxid, const char * source)
@@ -1515,8 +1617,9 @@ SharedMergeTreePartsUpdater::DanglingPartsMetrics SharedMergeTreePartsUpdater::c
             continue;
         ++result.parts;
         String partition_id;
+        /// A patch partition is not a partition of its own for the user: it counts as the one it patches.
         if (auto info = MergeTreePartInfo::tryParsePartName(name, format_version))
-            partition_id = info->getPartitionId();
+            partition_id = info->isPatch() ? info->getOriginalPartitionId() : info->getPartitionId();
         partitions.insert(std::move(partition_id));
         result.max_age_seconds = std::max(result.max_age_seconds, static_cast<UInt64>(failure.missing_since->elapsedMilliseconds() / 1000));
     }
@@ -1579,6 +1682,8 @@ MergeTreeData::MutableDataPartPtr SharedMergeTreePartsUpdater::loadPart(
     /// of the fetch follows the path actually taken.
     if (storage.shouldTryFetchPartMetadataFromPeers(startup))
     {
+        /// Before the request: the load is shown with this source while the peers are asked and the part is made of their answer.
+        setFetchSource(name, record_czxid, "peer");
         PartFetchMetadataResult peer_result;
         Stopwatch peer_watch;
         if (storage.tryFetchPartMetadataFromPeers(
@@ -1588,7 +1693,6 @@ MergeTreeData::MutableDataPartPtr SharedMergeTreePartsUpdater::loadPart(
             {
                 auto part = storage.loadSharedPartObject(name, record, /*metadata_cache_updated=*/ false,
                     /*file_content_overrides=*/ nullptr, partition_czxid, record_czxid, &peer_result);
-                setFetchSource(name, record_czxid, "peer");
                 ProfileEvents::increment(ProfileEvents::SharedMergeTreeDataPartsFetchFromPeer);
                 ProfileEvents::increment(ProfileEvents::SharedMergeTreeDataPartsFetchFromPeerMicroseconds, peer_watch.elapsedMicroseconds());
                 return part;
@@ -1643,6 +1747,8 @@ bool SharedMergeTreePartsUpdater::installPart(
     }
     MergeTreeData::MutableDataPartsVector to_add{part};
     storage.switchSharedParts(to_add, {});
+    /// An earlier failure of the background to load it is over (system.tables counts these failures as dangling parts).
+    clearLoadFailure(name, record_czxid);
     return true;
 }
 
@@ -1655,7 +1761,7 @@ SharedMergeTreePartsUpdater::CatchUpResult SharedMergeTreePartsUpdater::schedule
     if (update_blocker.isCancelled())
         return result;
     auto plan = makePlan();
-    selectPartsForFetch(plan, /*startup=*/ false, /*filter=*/ nullptr);
+    FetchSelection selection(/*startup_=*/ false, storage.isCoordinatedMergesTasksActivated());
     const auto settings = storage.getSettings();
     const size_t load_batch = std::max<UInt64>(1, (*settings)[MergeTreeSetting::shared_merge_tree_parts_load_batch_size]);
     bool complete = plan.complete;
@@ -1665,70 +1771,76 @@ SharedMergeTreePartsUpdater::CatchUpResult SharedMergeTreePartsUpdater::schedule
     /// The earliest attempt of the parts whose loads failed.
     std::optional<std::chrono::steady_clock::time_point> nearest_retry;
 
-    for (const auto & partition : plan.partitions)
+    for (size_t begin = 0; begin < plan.partitions.size();)
     {
+        const auto group = plan.getGroup(begin);
+        begin += group.size();
         MergeTreeData::MutableDataPartsVector to_add;
         bool all_loaded = true;
-        for (const auto & part : partition.to_load)
+        for (const auto & partition : group)
         {
-            /// The metadata of a new part is loaded by the fetches executor, `shared_merge_tree_parts_load_batch_size` jobs at
-            /// a time ("Amount of fetch parts metadata jobs to schedule at once"); the partition switches when all are here.
-            const bool take = !executor_full && result.scheduled_loads < load_batch;
-            auto acquired = acquire(part, plan.id, take, /*respect_backoff=*/ true);
-            if (acquired.state == Acquired::State::Loaded)
+            for (const auto & part : partition.to_load)
             {
-                to_add.push_back(acquired.part);
-                continue;
-            }
-            all_loaded = false;
-            if (acquired.state == Acquired::State::Postponed)
-                nearest_retry = nearest_retry ? std::min(*nearest_retry, acquired.retry_at) : acquired.retry_at;
-            if (acquired.state != Acquired::State::Owner)
-                continue;
+                /// The metadata of a new part is loaded by the fetches executor, `shared_merge_tree_parts_load_batch_size` jobs at
+                /// a time ("Amount of fetch parts metadata jobs to schedule at once"); the group switches when all are here.
+                const bool take = !executor_full && result.scheduled_loads < load_batch;
+                auto acquired = acquire(part, plan.id, take, /*respect_backoff=*/ true);
+                if (acquired.state == Acquired::State::Loaded)
+                {
+                    to_add.push_back(acquired.part);
+                    continue;
+                }
+                all_loaded = false;
+                if (acquired.state == Acquired::State::Postponed)
+                    nearest_retry = nearest_retry ? std::min(*nearest_retry, acquired.retry_at) : acquired.retry_at;
+                if (acquired.state != Acquired::State::Owner)
+                    continue;
 
-            const String partition_id = partition.partition_id;
-            const int64_t partition_czxid = partition.state ? partition.state->stat.czxid : 0;
-            auto job = [this, part, partition_id, partition_czxid, guard = std::move(acquired.guard)]() -> bool
-            {
-                /// The thread-local component does not follow the job into the fetches executor (as `local_component_guard`
-                /// of StorageReplicatedMergeTree).
-                auto local_component_guard = Coordination::setCurrentComponent("SharedMergeTreePartsUpdater::loadPart");
-                try
+                const String partition_id = partition.partition_id;
+                const int64_t partition_czxid = partition.state ? partition.state->stat.czxid : 0;
+                const auto fetch_strategy = selection.select(part.value);
+                auto job = [this, part, partition_id, partition_czxid, fetch_strategy, guard = std::move(acquired.guard)]() -> bool
                 {
-                    guard->finish(loadPart(partition_id, part.name, part.value, part.record_czxid, part.fetch_strategy, /*startup=*/ false, partition_czxid));
-                    return true;
-                }
-                catch (...)
+                    /// The thread-local component does not follow the job into the fetches executor (as `local_component_guard`
+                    /// of StorageReplicatedMergeTree).
+                    auto local_component_guard = Coordination::setCurrentComponent("SharedMergeTreePartsUpdater::loadPart");
+                    try
+                    {
+                        guard->finish(loadPart(partition_id, part.name, part.value, part.record_czxid, fetch_strategy, /*startup=*/ false, partition_czxid));
+                        return true;
+                    }
+                    catch (...)
+                    {
+                        if (isStopping())
+                        {
+                            tryLogCurrentException(log, "Cannot load part " + part.name + ", the table stops or its session is lost");
+                            return false;
+                        }
+                        const auto policy = getForcedPolicy();
+                        if (isQueryCancellation(std::current_exception()))
+                        {
+                            /// Says nothing about the part: not counted, but the part is still wanted.
+                            tryLogCurrentException(log, "The load of part " + part.name + " was cancelled, will retry");
+                            scheduleLoadRetry(std::chrono::steady_clock::now() + std::chrono::milliseconds(std::min(
+                                nextBackoff(0, policy.initial_backoff_ms, policy.max_backoff_ms), MAX_LOAD_POSTPONE_MS)));
+                            return false;
+                        }
+                        if (const auto failure = guard->fail(policy, std::current_exception()))
+                            logLoadFailure(part.name, *failure);
+                        /// Not false: the assignee would sleep up to `task_sleep_seconds_when_no_work_max`. It runs now, finds the
+                        /// part postponed and sets the timer.
+                        return true;
+                    }
+                };
+                /// Refused: the job (and the guard with it) goes, so the registration goes too; the next run offers it again.
+                if (assignee.scheduleFetchTask(std::make_shared<ExecutableLambdaAdapter>(std::move(job), storage.common_assignee_trigger, storage.getStorageID())))
                 {
-                    if (isStopping())
-                    {
-                        tryLogCurrentException(log, "Cannot load part " + part.name + ", the table stops or its session is lost");
-                        return false;
-                    }
-                    const auto policy = getForcedPolicy();
-                    if (isQueryCancellation(std::current_exception()))
-                    {
-                        /// Says nothing about the part: not counted, but the part is still wanted.
-                        tryLogCurrentException(log, "The load of part " + part.name + " was cancelled, will retry");
-                        scheduleLoadRetry(std::chrono::steady_clock::now() + std::chrono::milliseconds(std::min(
-                            nextBackoff(0, policy.initial_backoff_ms, policy.max_backoff_ms), MAX_LOAD_POSTPONE_MS)));
-                        return false;
-                    }
-                    if (const auto failure = guard->fail(policy, std::current_exception()))
-                        logLoadFailure(part.name, *failure);
-                    /// Not false: the assignee would sleep up to `task_sleep_seconds_when_no_work_max`. It runs now, finds the
-                    /// part postponed and sets the timer.
-                    return true;
+                    ++result.scheduled_loads;
+                    selection.notePart(fetch_strategy);
                 }
-            };
-            /// Refused: the job (and the guard with it) goes, so the registration goes too; the next run offers it again.
-            if (assignee.scheduleFetchTask(std::make_shared<ExecutableLambdaAdapter>(std::move(job), storage.common_assignee_trigger, storage.getStorageID())))
-            {
-                ++result.scheduled_loads;
-                recordSelectedPart(part.fetch_strategy);
+                else
+                    executor_full = true;
             }
-            else
-                executor_full = true;
         }
 
         if (!all_loaded)
@@ -1737,11 +1849,12 @@ SharedMergeTreePartsUpdater::CatchUpResult SharedMergeTreePartsUpdater::schedule
             continue;
         }
         ProfileEventTimeIncrement<Microseconds> handle_elapsed(ProfileEvents::SharedMergeTreeHandleFetchPartsMicroseconds);
-        const auto switched = switchPartition(partition, to_add);
+        const auto switched = switchPartitions(group, to_add);
         if (switched == SwitchResult::Switched)
         {
             result.switched = true;
-            forgetLoaded(partition.to_load);
+            for (const auto & partition : group)
+                forgetLoaded(partition.to_load);
         }
         else if (switched == SwitchResult::Postponed)
             complete = false;   /// Postponed (its partition changed): the loaded parts are kept for the next run.
@@ -1755,14 +1868,14 @@ SharedMergeTreePartsUpdater::CatchUpResult SharedMergeTreePartsUpdater::schedule
 }
 
 SharedMergeTreePartsUpdater::UpdateResult SharedMergeTreePartsUpdater::catchUpLocally(
-    CatchUpPlan & plan, const zkutil::ZooKeeperPtr & zookeeper, const std::function<void()> & check_interrupted, bool startup,
+    const CatchUpPlan & plan, const zkutil::ZooKeeperPtr & zookeeper, const std::function<void()> & check_interrupted, bool startup,
     const std::set<String> * filter)
 {
     /// Synchronous (activation, SYSTEM SYNC REPLICA): a complete view is needed before going on (design 5.11). The parts are
     /// shared with the background: a part loaded by it is taken, a part it is loading is waited for, the others are loaded
     /// here (with the same registration, so the background does not load them too).
     bool complete = filter || plan.complete;
-    selectPartsForFetch(plan, startup, filter);
+    FetchSelection selection(startup, storage.isCoordinatedMergesTasksActivated());
     UpdateResult result;
     /// Set while the check runs: what it throws is not an error of a load.
     bool interrupted = false;
@@ -1773,69 +1886,76 @@ SharedMergeTreePartsUpdater::UpdateResult SharedMergeTreePartsUpdater::catchUpLo
         interrupted = false;
     };
 
-    for (const auto & partition : plan.partitions)
+    for (size_t begin = 0; begin < plan.partitions.size();)
     {
-        if (filter && !filter->contains(partition.partition_id) && !filter->contains(partition.boundary_partition_id))
+        const auto group = plan.getGroup(begin);
+        begin += group.size();
+        if (filter && !filter->contains(group.front().getGroupId())
+            && std::ranges::none_of(group, [&](const auto & partition) { return filter->contains(partition.partition_id); }))
             continue;
         MergeTreeData::MutableDataPartsVector to_add;
         bool stale = false;
         try
         {
-            for (const auto & part : partition.to_load)
+            for (const auto & partition : group)
             {
-                check();
-                for (;;)
+                for (const auto & part : partition.to_load)
                 {
-                    auto acquired = acquire(part, plan.id, /*take=*/ true, /*respect_backoff=*/ false);
-                    if (acquired.state == Acquired::State::Loaded)
-                    {
-                        to_add.push_back(acquired.part);
+                    if (stale)
                         break;
-                    }
-                    if (acquired.state == Acquired::State::Owner)
-                    {
-                        recordSelectedPart(part.fetch_strategy);
-                        MergeTreeData::MutableDataPartPtr loaded;
-                        try
-                        {
-                            loaded = loadPart(partition.partition_id, part.name, part.value, part.record_czxid,
-                                part.fetch_strategy, startup, partition.state ? partition.state->stat.czxid : 0);
-                        }
-                        catch (...)
-                        {
-                            if (!isQueryCancellation(std::current_exception()) && !isStopping() && !zookeeper->expired())
-                            {
-                                if (const auto failure = acquired.guard->fail(getForcedPolicy(), std::current_exception()))
-                                {
-                                    logLoadFailure(part.name, *failure);
-                                    /// This update may give up, and the background may be asleep for long.
-                                    scheduleLoadRetry(failure->next_attempt);
-                                }
-                            }
-                            throw;
-                        }
-                        acquired.guard->finish(loaded);
-                        to_add.push_back(std::move(loaded));
-                        break;
-                    }
-                    if (acquired.state == Acquired::State::Stale)
-                    {
-                        stale = true;   /// A newer state of the partition is known: this plan does not decide it.
-                        break;
-                    }
-                    /// Being loaded by the background: wait until it is loaded or given up.
-                    {
-                        std::unique_lock lock(fetches_mutex);
-                        fetch_finished.wait_for(lock, std::chrono::seconds(1), [&]
-                        {
-                            auto it = fetches.find(part.name);
-                            return it == fetches.end() || !it->second.loading;
-                        });
-                    }
                     check();
+                    for (;;)
+                    {
+                        auto acquired = acquire(part, plan.id, /*take=*/ true, /*respect_backoff=*/ false);
+                        if (acquired.state == Acquired::State::Loaded)
+                        {
+                            to_add.push_back(acquired.part);
+                            break;
+                        }
+                        if (acquired.state == Acquired::State::Owner)
+                        {
+                            const auto fetch_strategy = selection.select(part.value);
+                            selection.notePart(fetch_strategy);
+                            MergeTreeData::MutableDataPartPtr loaded;
+                            try
+                            {
+                                loaded = loadPart(partition.partition_id, part.name, part.value, part.record_czxid,
+                                    fetch_strategy, startup, partition.state ? partition.state->stat.czxid : 0);
+                            }
+                            catch (...)
+                            {
+                                if (!isQueryCancellation(std::current_exception()) && !isStopping() && !zookeeper->expired())
+                                {
+                                    if (const auto failure = acquired.guard->fail(getForcedPolicy(), std::current_exception()))
+                                    {
+                                        logLoadFailure(part.name, *failure);
+                                        /// This update may give up, and the background may be asleep for long.
+                                        scheduleLoadRetry(failure->next_attempt);
+                                    }
+                                }
+                                throw;
+                            }
+                            acquired.guard->finish(loaded);
+                            to_add.push_back(std::move(loaded));
+                            break;
+                        }
+                        if (acquired.state == Acquired::State::Stale)
+                        {
+                            stale = true;   /// A newer state of the partition is known: this plan does not decide it.
+                            break;
+                        }
+                        /// Being loaded by the background: wait until it is loaded or given up.
+                        {
+                            std::unique_lock lock(fetches_mutex);
+                            fetch_finished.wait_for(lock, std::chrono::seconds(1), [&]
+                            {
+                                auto it = fetches.find(part.name);
+                                return it == fetches.end() || !it->second.loading;
+                            });
+                        }
+                        check();
+                    }
                 }
-                if (stale)
-                    break;
             }
         }
         catch (...)
@@ -1856,9 +1976,12 @@ SharedMergeTreePartsUpdater::UpdateResult SharedMergeTreePartsUpdater::catchUpLo
             complete = false;
             continue;
         }
-        const auto switched = switchPartition(partition, to_add);
+        const auto switched = switchPartitions(group, to_add);
         if (switched == SwitchResult::Switched)
-            forgetLoaded(partition.to_load);
+        {
+            for (const auto & partition : group)
+                forgetLoaded(partition.to_load);
+        }
         else if (switched == SwitchResult::Postponed)
             complete = false;
     }

@@ -1,7 +1,7 @@
 #include <Storages/SharedMergeTree/ReduceBlockingPartsTask.h>
 
 #include <Storages/StorageSharedMergeTree.h>
-#include <Storages/SharedMergeTree/KeeperMultiRead.h>
+#include <Common/ZooKeeper/KeeperMultiRead.h>
 #include <Storages/SharedMergeTree/OutdatedPartsQuorumThread.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/MergeTreePartInfo.h>
@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <limits>
 #include <set>
+#include <unordered_map>
 
 
 namespace DB
@@ -644,17 +645,22 @@ bool ReduceBlockingPartsTask::reduceRange(
         for (const auto * names : {&covered_parts, &covered_intentions, &covered_ranges})
             for (const auto & name : *names)
                 all_paths.push_back(partition_path / name);
-        auto stats = zookeeper->exists(all_paths);
+        /// Not of one moment: every removal below checks the instance it was read as.
+        const auto stats = existsInBatches(zookeeper, all_paths);
         if (stats[0].error != Coordination::Error::ZOK)
             continue;
         const Coordination::Stat range_stat = stats[0].stat;
+        std::unordered_map<String, Coordination::Stat> stat_by_path;
+        for (size_t i = 1; i < all_paths.size(); ++i)
+            if (stats[i].error == Coordination::Error::ZOK)
+                stat_by_path.emplace(all_paths[i], stats[i].stat);
         auto stat_of = [&](const String & name) -> std::optional<Coordination::Stat>
         {
-            for (size_t i = 1; i < all_paths.size(); ++i)
-                if (all_paths[i] == (partition_path / name).string())
-                    return stats[i].error == Coordination::Error::ZOK ? std::optional(stats[i].stat) : std::nullopt;
-            return std::nullopt;
+            auto it = stat_by_path.find((partition_path / name).string());
+            return it != stat_by_path.end() ? std::optional(it->second) : std::nullopt;
         };
+        /// A request of the multi is a CheckStat and a Remove of one path.
+        auto remove_request_bytes = [](const String & path) { return 2 * path.size() + 128; };
 
         /// 1. The covered intentions: each removed as the instance it is (czxid, version) while the range is the same instance.
         ///    Not the release of this replica's own intentions (no retry queue, no trigger): a late worker of it fails on the
@@ -664,12 +670,21 @@ bool ReduceBlockingPartsTask::reduceRange(
         {
             Coordination::Requests ops;
             ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(range_path, range_stat.version, range_stat.czxid));
+            /// In batches as the parts below: the next round of the loop reads what is left.
+            size_t bytes = 0;
+            size_t removed = 0;
             for (const auto & name : covered_intentions)
                 if (auto stat = stat_of(name))
                 {
-                    ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(partition_path / name, stat->version, stat->czxid));
-                    ops.emplace_back(zkutil::makeRemoveRequest(partition_path / name, stat->version));
+                    const String path = partition_path / name;
+                    ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(path, stat->version, stat->czxid));
+                    ops.emplace_back(zkutil::makeRemoveRequest(path, stat->version));
+                    bytes += remove_request_bytes(path);
+                    if (++removed >= MAX_PARTS_PER_BATCH || bytes >= max_batch_bytes)
+                        break;
                 }
+            if (removed == 0)
+                continue;
             ops.emplace_back(zkutil::makeSetRequest(partition_path, "", -1));
             ops.emplace_back(zkutil::makeSetRequest(table_path / "virtual_parts", "", -1));
             Coordination::Responses responses;
@@ -697,7 +712,8 @@ bool ReduceBlockingPartsTask::reduceRange(
                 ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(path, stat->version, stat->czxid));
                 ops.emplace_back(zkutil::makeRemoveRequest(path, stat->version));
                 batch.parts.push_back({.name = name, .record_czxid = stat->czxid});
-                bytes += 2 * path.size() + 64;
+                /// The part goes into the batch of `outdated_parts` as well.
+                bytes += remove_request_bytes(path) + name.size() + 32;
                 if (bytes >= max_batch_bytes || batch.parts.size() >= MAX_PARTS_PER_BATCH)
                     break;
             }
@@ -770,14 +786,34 @@ bool ReduceBlockingPartsTask::reduceRange(
         Coordination::Requests ops;
         ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(block_numbers_path, -1, block_numbers_stat.czxid));
         ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(range_path, range_stat.version, range_stat.czxid));
-        ops.emplace_back(zkutil::makeRemoveRequest(range_path, range_stat.version));
+        /// The smaller ranges first if they do not fit into one request with this one: it covers everything they do.
+        size_t bytes = 0;
+        size_t removed_ranges = 0;
         for (const auto & name : covered_ranges)
-            if (auto stat = stat_of(name))
-                ops.emplace_back(zkutil::makeRemoveRequest(partition_path / name, stat->version));
+        {
+            const auto stat = stat_of(name);
+            if (!stat)
+                continue;
+            if (removed_ranges >= MAX_PARTS_PER_BATCH || bytes >= max_batch_bytes)
+                break;
+            const String path = partition_path / name;
+            ops.emplace_back(StorageSharedMergeTree::makeCheckStatRequest(path, stat->version, stat->czxid));
+            ops.emplace_back(zkutil::makeRemoveRequest(path, stat->version));
+            bytes += remove_request_bytes(path);
+            ++removed_ranges;
+        }
+        const bool all_ranges = removed_ranges == static_cast<size_t>(std::ranges::count_if(covered_ranges, [&](const String & name) { return stat_of(name).has_value(); }));
+        if (all_ranges)
+            ops.emplace_back(zkutil::makeRemoveRequest(range_path, range_stat.version));
         ops.emplace_back(zkutil::makeSetRequest(partition_path, "", -1));
         ops.emplace_back(zkutil::makeSetRequest(table_path / "virtual_parts", "", -1));
         Coordination::Responses responses;
         code = tryFencedMulti(zookeeper, storage.getWriteBarrier(), ops, responses);
+        if (code == Coordination::Error::ZOK && !all_ranges)
+        {
+            progress = true;
+            continue;
+        }
         if (code == Coordination::Error::ZOK)
         {
             LOG_INFO(log, "Removed the drop range {} of partition {}", range_name, partition_id);

@@ -3,7 +3,7 @@
 #include <Storages/StorageSharedMergeTree.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeInterserverEndpoints.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
-#include <Storages/SharedMergeTree/KeeperMultiRead.h>
+#include <Common/ZooKeeper/KeeperMultiRead.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeAddress.h>
 #include <Interpreters/Context.h>
@@ -171,7 +171,7 @@ void OutdatedPartsQuorumThread::run()
         tryLogCurrentException(log, "Failed to confirm outdated parts");
         noteCleanup("round", false);
     }
-    /// The period of the cleanup thread of ReplicatedMergeTree ([推断]: no setting of its own is known).
+    /// The period of the cleanup thread of ReplicatedMergeTree ([inferred]: no setting of its own is known).
     const auto settings = storage.getSettings();
     UInt64 delay_ms = (*settings)[MergeTreeSetting::cleanup_delay_period] * 1000;
     if (UInt64 random_add = (*settings)[MergeTreeSetting::cleanup_delay_period_random_add])
