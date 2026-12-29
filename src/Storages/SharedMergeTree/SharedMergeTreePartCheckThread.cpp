@@ -580,14 +580,16 @@ void SharedMergeTreePartCheckThread::noteSuspectedPart(const String & part_name,
     {
         if (suspected_loaded_parts.size() >= MAX_SUSPECTED_LOADED_PARTS)
             return;
-        it = suspected_loaded_parts.emplace(part_name, LoadFailure{}).first;
+        LoadFailure fresh;
+        it = suspected_loaded_parts.emplace(part_name, fresh).first;
     }
     auto & suspect = it->second;
     if (suspect.record_czxid > record_czxid)
         return;
     if (suspect.record_czxid < record_czxid)
     {
-        suspect = LoadFailure{};
+        LoadFailure fresh;
+        suspect = fresh;
         suspect.record_czxid = record_czxid;
         suspect.kind = LoadFailure::Kind::SuspectedCorrupt;
         LOG_WARNING(log, "Part {} could not be read, it will be checked", part_name);
