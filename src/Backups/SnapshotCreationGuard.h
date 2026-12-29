@@ -122,6 +122,10 @@ private:
     std::atomic<bool> commit_definitely_failed{false};
     /// Set when the outcome of the commit is unknown: `in_progress/{id}` is not ours any more, so the id is not reserved for this creation.
     bool is_marker_gone = false;
+    /// Set when the session that sent the commit multi may still be alive (its commit may still apply after a lost reply or a
+    /// timeout/cancel while waiting for the marker to disappear). The destructor must then not remove the part locks: the
+    /// reclaimer owns them. The marker and the commit mutex are left on the old session too.
+    std::atomic<bool> rollback_forbidden{false};
 
     std::mutex written_mutex;
     std::vector<SnapshotWrittenLock> written;

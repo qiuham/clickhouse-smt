@@ -260,6 +260,9 @@ SnapshotCommitOutcome SnapshotCreationGuard::proveCommitOutcome(const String & c
                     /// could apply after the locks are removed.
                     if (std::chrono::steady_clock::now() >= deadline || (process_list_element && !process_list_element->checkTimeLimitSoft()))
                     {
+                        /// The old session is still alive and its commit multi may still be in flight. A rollback with only
+                        /// the committed-path fence could delete the locks before that multi applies; leave them to the reclaimer.
+                        rollback_forbidden.store(true, std::memory_order_release);
                         LOG_WARNING(log, "The Keeper session that sent the commit of snapshot {} is not over yet, the outcome is unknown", snapshot_id);
                         return SnapshotCommitOutcome::Unknown;
                     }
@@ -276,7 +279,10 @@ SnapshotCommitOutcome SnapshotCreationGuard::proveCommitOutcome(const String & c
     }
     catch (...)
     {
-        /// The re-read itself failed: nothing can be proven.
+        /// The re-read itself failed: nothing can be proven. If the old session may still be alive, the multi may still apply,
+        /// so rollback must leave the locks to the reclaimer.
+        if (!zookeeper->expired())
+            rollback_forbidden.store(true, std::memory_order_release);
         tryLogCurrentException(log, "Cannot read the outcome of the commit of snapshot " + snapshot_id);
         return SnapshotCommitOutcome::Unknown;
     }
@@ -286,8 +292,8 @@ void SnapshotCreationGuard::rollback() noexcept
 {
     try
     {
-        if (zookeeper->expired())
-            return;   /// The session is gone: the ephemeral markers vanished with it, and the leftover locks are the reclaimer's.
+        if (zookeeper->expired() || rollback_forbidden.load(std::memory_order_acquire))
+            return;   /// The session is gone or may still commit: the ephemeral markers and the leftover locks are the reclaimer's.
 
         std::vector<SnapshotWrittenLock> locks;
         {
