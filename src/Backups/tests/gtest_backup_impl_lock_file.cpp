@@ -354,7 +354,7 @@ struct ResumableAttempt
 
     bool published = false;
     bool opened = false;
-    std::optional<bool> lock_left;
+    std::optional<bool> lock_left = std::nullopt;
 
     /// Returns the error code.
     int open(const std::shared_ptr<FaultyBackupWriter> & writer, const UUID & uuid)
