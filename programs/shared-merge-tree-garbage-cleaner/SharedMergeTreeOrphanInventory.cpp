@@ -214,7 +214,7 @@ void checkDirectoriesUnchanged(
     for (size_t begin = 0; begin < paths.size(); begin += page)
     {
         const Strings batch(paths.begin() + begin, paths.begin() + std::min(paths.size(), begin + page));
-        const auto responses = zookeeper.exists(batch);
+        auto responses = zookeeper.exists(batch);
         for (size_t i = 0; i < batch.size(); ++i)
         {
             const auto & expected = directories.at(batch[i]);
