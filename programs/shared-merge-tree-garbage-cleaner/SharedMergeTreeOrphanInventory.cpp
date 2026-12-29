@@ -5,6 +5,7 @@
 #include <fstream>
 #include <sstream>
 #include <algorithm>
+#include <vector>
 #include <chrono>
 #include <ctime>
 #include <fcntl.h>
@@ -241,10 +242,10 @@ int runOrphanMode(const OrphanModeOptions & options)
         /// Read in chunks and check the stream state explicitly: a short prefix must never be accepted as a complete report
         /// (extracting rdbuf() directly can hide a source read error on the target stream).
         String prior_text;
-        char read_buffer[65536];
-        while (prior_in.read(read_buffer, sizeof(read_buffer)))
-            prior_text.append(read_buffer, static_cast<size_t>(prior_in.gcount()));
-        prior_text.append(read_buffer, static_cast<size_t>(prior_in.gcount()));
+        std::vector<char> read_buffer(65536);
+        while (prior_in.read(read_buffer.data(), read_buffer.size()))
+            prior_text.append(read_buffer.data(), static_cast<size_t>(prior_in.gcount()));
+        prior_text.append(read_buffer.data(), static_cast<size_t>(prior_in.gcount()));
         if (prior_in.bad() || !prior_in.eof())
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "Cannot read --orphan-reclaim-from report: '{}'", options.reclaim_from);
         prior_report = parseOrphanReportTsv(prior_text);

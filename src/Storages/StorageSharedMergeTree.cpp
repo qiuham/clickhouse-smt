@@ -1,5 +1,7 @@
 #include <Storages/StorageSharedMergeTree.h>
 
+#include <utility>
+
 #include <Storages/SharedMergeTree/SharedMergeTreeMergeMutateTask.h>
 #include <Storages/SharedMergeTree/PartsKillerThread.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeInstance.h>
@@ -3639,7 +3641,7 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::loadSharedPartObject(c
             readIntText(count_rows, count_in);
             assertEOF(count_in);
         }
-        if (count_rows > std::numeric_limits<size_t>::max()
+        if (!std::in_range<size_t>(count_rows)
             || granularity->getTotalRows() != static_cast<size_t>(count_rows))
             throw Exception(ErrorCodes::INCORRECT_DATA,
                 "Index granularity rows {} do not match count.txt {} of peer part {}",

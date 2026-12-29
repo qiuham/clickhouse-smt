@@ -1,5 +1,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeInterserverEndpoints.h>
 
+#include <utility>
+
 #include <Storages/StorageSharedMergeTree.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeAddress.h>
@@ -918,7 +920,7 @@ String encodePartFetchIndexGranularity(const MergeTreeIndexGranularity & granula
             && *constant > (std::numeric_limits<UInt64>::max() - last_mark_rows) / (num_without_final - 1))
             return {};
         if (num_without_final > 1
-            && static_cast<UInt64>(*constant) * (num_without_final - 1) + last_mark_rows > std::numeric_limits<size_t>::max())
+            && !std::in_range<size_t>(static_cast<UInt64>(*constant) * (num_without_final - 1) + last_mark_rows))
             return {};
         writeBinaryLittleEndian(static_cast<UInt8>('C'), out);
         writeBinaryLittleEndian(static_cast<UInt64>(*constant), out);
@@ -995,7 +997,7 @@ MergeTreeIndexGranularityPtr decodePartFetchIndexGranularity(const String & data
             const UInt64 total_rows = num_without_final > 1
                 ? constant * (num_without_final - 1) + last_mark_rows
                 : last_mark_rows;
-            if (total_rows > std::numeric_limits<size_t>::max())
+            if (!std::in_range<size_t>(total_rows))
                 return nullptr;
             /// fixFromRowsCount computes rows_count + constant - 1: keep that addition from wrapping (agy #4).
             if (constant > std::numeric_limits<size_t>::max() - total_rows)
@@ -1018,7 +1020,7 @@ bool generatePartFetchMetadataFromMemory(const IMergeTreeDataPart & part, PartFe
     out = {};
     try
     {
-        PartFetchMetadataGenerator generator{part, out};
+        PartFetchMetadataGenerator generator{part, out, 0, {}};
         return generator.run();
     }
     catch (...)

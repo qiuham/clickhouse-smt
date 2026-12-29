@@ -344,14 +344,13 @@ void DataPartStorageOnDiskPacked::prepareReadImpl(
 {
     if (const auto * override_content = findFileOverride(name))
     {
-        String content = *override_content;
         pipeline.setSource(
-            [file_name = name, content = std::move(content)](const StoredObject &, const ReadSettings &, bool, bool)
+            [file_name = name, captured_content = *override_content](const StoredObject &, const ReadSettings &, bool, bool)
                 -> std::unique_ptr<ReadBufferFromFileBase>
             {
-                return std::make_unique<ReadBufferFromOwnMemoryFile>(file_name, content);
+                return std::make_unique<ReadBufferFromOwnMemoryFile>(file_name, captured_content);
             },
-            StoredObjects{StoredObject(name, "", content.size())},
+            StoredObjects{StoredObject(name, "", override_content->size())},
             settings);
         return;
     }
