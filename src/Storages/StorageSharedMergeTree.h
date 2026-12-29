@@ -270,6 +270,7 @@ public:
     /// The number of partitions the last listing (or leader snapshot) had, without the patch partitions; empty before the
     /// first listing (the async metrics do not count a table that knows nothing yet).
     std::optional<size_t> getNumberOfPartitionsInKeeper() const { return parts_updater.getNumberOfPartitionsInKeeper(); }
+    SharedMergeTreePartsUpdater::DanglingPartsMetrics getDanglingPartsMetrics() const { return parts_updater.getDanglingPartsMetrics(); }
     /// The setting `table_readonly`: as StorageMergeTree, no foreground modifications and no merges or mutations. A table that mounts
     /// a snapshot is always like that.
     bool isReadonlyBySetting() const;

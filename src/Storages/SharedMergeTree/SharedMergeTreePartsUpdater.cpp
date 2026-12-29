@@ -1502,6 +1502,34 @@ std::map<String, LoadFailure> SharedMergeTreePartsUpdater::snapshotLoadFailures(
     return load_failures;
 }
 
+SharedMergeTreePartsUpdater::DanglingPartsMetrics SharedMergeTreePartsUpdater::computeDanglingPartsMetrics(
+    const std::map<String, LoadFailure> & failures, MergeTreeDataFormatVersion format_version)
+{
+    DanglingPartsMetrics result;
+    if (failures.empty())
+        return result;
+    std::set<String> partitions;
+    for (const auto & [name, failure] : failures)
+    {
+        if (failure.kind != LoadFailure::Kind::Missing || !failure.missing_since)
+            continue;
+        ++result.parts;
+        String partition_id;
+        if (auto info = MergeTreePartInfo::tryParsePartName(name, format_version))
+            partition_id = info->getPartitionId();
+        partitions.insert(std::move(partition_id));
+        result.max_age_seconds = std::max(result.max_age_seconds, static_cast<UInt64>(failure.missing_since->elapsedMilliseconds() / 1000));
+    }
+    result.partitions = partitions.size();
+    return result;
+}
+
+SharedMergeTreePartsUpdater::DanglingPartsMetrics SharedMergeTreePartsUpdater::getDanglingPartsMetrics() const
+{
+    std::lock_guard lock(fetches_mutex);
+    return computeDanglingPartsMetrics(load_failures, storage.format_version);
+}
+
 void SharedMergeTreePartsUpdater::clearLoadFailure(const String & part_name, int64_t record_czxid)
 {
     std::lock_guard lock(fetches_mutex);

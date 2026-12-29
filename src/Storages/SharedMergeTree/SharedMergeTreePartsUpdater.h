@@ -2,6 +2,7 @@
 
 #include <Storages/SharedMergeTree/VirtualParts.h>
 #include <Storages/MergeTree/MergeTreeData.h>
+#include <Storages/MergeTree/MergeTreeDataFormatVersion.h>
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
 #include <Common/ActionBlocker.h>
 #include <Common/Logger.h>
@@ -213,6 +214,18 @@ public:
     /// A copy of the load failures (design phase 2 block 4: the part check thread and the system table read it, the retries
     /// still belong to the updater). A synchronous update does not wait for the retry delays.
     std::map<String, LoadFailure> snapshotLoadFailures() const;
+
+    struct DanglingPartsMetrics
+    {
+        UInt64 parts = 0;
+        UInt64 partitions = 0;
+        UInt64 max_age_seconds = 0;
+    };
+    /// Observed continuous-Missing failures of this replica: number of parts, distinct partitions and the longest
+    /// continuous Missing age in seconds. Pure in-memory scan of load_failures under fetches_mutex; no I/O.
+    DanglingPartsMetrics getDanglingPartsMetrics() const;
+    /// Pure aggregation of load_failures used by getDanglingPartsMetrics and the gtest.
+    static DanglingPartsMetrics computeDanglingPartsMetrics(const std::map<String, LoadFailure> & failures, MergeTreeDataFormatVersion format_version);
     /// Drops the failure of the record instance of `part_name` (the part left the active set: it was detached as broken, or a
     /// newer instance of the partition does not want it any more). Nothing if the entry is of another instance.
     void clearLoadFailure(const String & part_name, int64_t record_czxid);

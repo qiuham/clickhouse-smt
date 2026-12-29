@@ -8,6 +8,7 @@
 #include <Core/UUID.h>
 #if CLICKHOUSE_CLOUD
 #include <Backups/BackupsHelper.h>
+#include <Storages/StorageSharedMergeTree.h>
 #endif
 #include <Columns/ColumnString.h>
 #include <Core/Settings.h>
@@ -408,6 +409,9 @@ StorageSystemTables::StorageSystemTables(const StorageID & table_id_)
         {"definer", std::make_shared<DataTypeString>(), "SQL security definer's name used for the table."},
 #if CLICKHOUSE_CLOUD
         {"local_group_settings", std::make_shared<DataTypeString>(), "The settings changed for the replica group of this server with `MODIFY SETTING ... ON LOCAL GROUP`, for example `parts_to_throw_insert = 1000`."},
+        {"dangling_parts", std::make_shared<DataTypeNullable>(std::make_shared<DataTypeUInt64>()), "For a SharedMergeTree table: number of parts whose load last failed continuously with a missing storage object on this replica (Kind::Missing with missing_since), i.e. dangling Keeper metadata references. Zero for healthy SharedMergeTree tables; NULL for other engines."},
+        {"dangling_parts_partitions", std::make_shared<DataTypeNullable>(std::make_shared<DataTypeUInt64>()), "For a SharedMergeTree table: number of distinct partitions among the dangling parts counted by `dangling_parts`. NULL for other engines."},
+        {"dangling_parts_max_age_seconds", std::make_shared<DataTypeNullable>(std::make_shared<DataTypeUInt64>()), "For a SharedMergeTree table: longest continuous Missing age in seconds among the dangling parts counted by `dangling_parts`. NULL for other engines."},
 #endif
     };
 
@@ -1160,6 +1164,39 @@ protected:
                         set_query->changes = std::move(overrides);
                         res_columns[res_index++]->insert(format({context, *set_query}));
                     }
+                }
+                const bool need_dangling
+                    = columns_mask[src_index] || columns_mask[src_index + 1] || columns_mask[src_index + 2];
+                SharedMergeTreePartsUpdater::DanglingPartsMetrics dangling;
+                bool have_dangling = false;
+                if (need_dangling && table && can_expose_metadata)
+                {
+                    if (auto shared = castStorage<StorageSharedMergeTree>(table, DeferredTable::Skip))
+                    {
+                        dangling = shared->getDanglingPartsMetrics();
+                        have_dangling = true;
+                    }
+                }
+                if (columns_mask[src_index++])
+                {
+                    if (have_dangling)
+                        res_columns[res_index++]->insert(dangling.parts);
+                    else
+                        res_columns[res_index++]->insertDefault();
+                }
+                if (columns_mask[src_index++])
+                {
+                    if (have_dangling)
+                        res_columns[res_index++]->insert(dangling.partitions);
+                    else
+                        res_columns[res_index++]->insertDefault();
+                }
+                if (columns_mask[src_index++])
+                {
+                    if (have_dangling)
+                        res_columns[res_index++]->insert(dangling.max_age_seconds);
+                    else
+                        res_columns[res_index++]->insertDefault();
                 }
 #endif
             }
