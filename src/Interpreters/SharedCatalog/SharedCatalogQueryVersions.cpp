@@ -30,16 +30,16 @@ namespace
 {
 
 using Clock = std::chrono::steady_clock;
-using Milliseconds = std::chrono::milliseconds;
+using WaitMilliseconds = std::chrono::milliseconds;
 
-constexpr Milliseconds CHECK_PERIOD{50};
-constexpr Milliseconds MIN_POLL_PERIOD{50};
-constexpr Milliseconds MAX_POLL_PERIOD{500};
-constexpr Milliseconds MAX_FIRST_ANSWER_TIME{500};
+constexpr WaitMilliseconds CHECK_PERIOD{50};
+constexpr WaitMilliseconds MIN_POLL_PERIOD{50};
+constexpr WaitMilliseconds MAX_POLL_PERIOD{500};
+constexpr WaitMilliseconds MAX_FIRST_ANSWER_TIME{500};
 /// 10 years: the time point must not overflow.
 constexpr UInt64 MAX_TIMEOUT_MS = 10ULL * 365 * 24 * 3600 * 1000;
 /// Without a deadline: a server that is only being restarted or has lost its session is back by then, and one that is gone never comes back.
-constexpr Milliseconds MAX_INACTIVE_TIME{30'000};
+constexpr WaitMilliseconds MAX_INACTIVE_TIME{30'000};
 
 /// The version, `active`, and the two lists. The lists as a whole and not every object of the query in them: a query may have thousands of tables,
 /// while the lists are empty most of the time.
@@ -47,12 +47,12 @@ constexpr size_t REQUESTS_PER_REPLICA = 4;
 constexpr size_t MAX_REPLICAS_PER_REQUEST = 64;
 
 /// Not longer than until `until`, and never longer than CHECK_PERIOD.
-Milliseconds getSlice(const CatalogWaitTime & until)
+WaitMilliseconds getSlice(const CatalogWaitTime & until)
 {
     if (!until)
         return CHECK_PERIOD;
-    const auto left = std::chrono::ceil<Milliseconds>(*until - Clock::now());
-    return std::clamp(left, Milliseconds{0}, CHECK_PERIOD);
+    const auto left = std::chrono::ceil<WaitMilliseconds>(*until - Clock::now());
+    return std::clamp(left, WaitMilliseconds{0}, CHECK_PERIOD);
 }
 
 bool isOver(const CatalogWaitTime & until)
@@ -159,7 +159,7 @@ bool SharedCatalogQueryWaitState::isClusterAllReplicasCluster(const std::shared_
 CatalogWaitDeadline SharedCatalogQueryWaitState::beginWait(UInt64 timeout_ms)
 {
     const auto now = Clock::now();
-    const Milliseconds timeout{std::min(timeout_ms, MAX_TIMEOUT_MS)};
+    const WaitMilliseconds timeout{std::min(timeout_ms, MAX_TIMEOUT_MS)};
     std::lock_guard lock(mutex);
     if (!deadline)
         deadline.emplace(timeout_ms ? CatalogWaitTime(now + timeout) : std::nullopt);
