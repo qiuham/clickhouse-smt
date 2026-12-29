@@ -27,9 +27,6 @@
 #include <Interpreters/FileCache/EvictionCandidates.h>
 #include <Interpreters/FileCache/SLRUFileCachePriority.h>
 #include <Interpreters/FileCache/QueryLimit.h>
-#if CLICKHOUSE_CLOUD
-#include <Interpreters/FileCache/OvercommitFileCachePriority.h>
-#endif
 
 #include <Common/DimensionalMetrics.h>
 #include <Common/HistogramMetrics.h>
