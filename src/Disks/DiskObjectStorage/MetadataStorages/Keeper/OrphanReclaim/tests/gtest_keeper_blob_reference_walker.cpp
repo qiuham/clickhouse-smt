@@ -23,7 +23,7 @@ namespace
 {
 
 using Form = KeeperBlobReferenceWalker::Form;
-using Location = KeeperBlobReferenceWalker::Location;
+using WalkerLocation = KeeperBlobReferenceWalker::Location;
 using Life = KeeperBlobReferenceWalker::Life;
 using Status = KeeperBlobReferenceWalker::Status;
 using Classification = KeeperBlobReferenceWalker::Classification;
@@ -146,15 +146,15 @@ TEST(KeeperBlobReferenceWalker, SourcesAndClassification)
     auto dims = [&](const String & key) { return mentioned.at(key); };
 
     EXPECT_TRUE(dims("file-key-1").form.contains(Form::File));
-    EXPECT_TRUE(dims("file-key-1").location.contains(Location::NormalPath));
-    EXPECT_FALSE(dims("file-key-1").location.contains(Location::ReservedDir));
+    EXPECT_TRUE(dims("file-key-1").location.contains(WalkerLocation::NormalPath));
+    EXPECT_FALSE(dims("file-key-1").location.contains(WalkerLocation::ReservedDir));
 
-    EXPECT_TRUE(dims("shadow-key").location.contains(Location::Shadow));
-    EXPECT_TRUE(dims("detached-key").location.contains(Location::ReservedDir));
-    EXPECT_FALSE(dims("detached-key").location.contains(Location::NormalPath));
+    EXPECT_TRUE(dims("shadow-key").location.contains(WalkerLocation::Shadow));
+    EXPECT_TRUE(dims("detached-key").location.contains(WalkerLocation::ReservedDir));
+    EXPECT_FALSE(dims("detached-key").location.contains(WalkerLocation::NormalPath));
 
     EXPECT_TRUE(dims("link-key-1").form.contains(Form::Link));
-    EXPECT_TRUE(dims("link-key-1").location.contains(Location::NormalPath));
+    EXPECT_TRUE(dims("link-key-1").location.contains(WalkerLocation::NormalPath));
 
     EXPECT_TRUE(dims("link-key-2").form.contains(Form::Link));
     EXPECT_TRUE(dims("link-key-2").location.empty());
