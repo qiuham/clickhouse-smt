@@ -1000,7 +1000,7 @@ void BackupsWorker::doBackup(
             /// removes the locks only if the multi can not apply any more and there is no commit point.
             throw Exception(ErrorCodes::ABORTED,
                 "Snapshot {} commit outcome is unknown; the backup files are left intact. "
-                "Check system.snapshot_locks: if the snapshot is not there, it was not created and its files can be removed", backup_id);
+                "Do not remove them until the commit outcome has been verified.", backup_id);
         }
     }
 #endif
