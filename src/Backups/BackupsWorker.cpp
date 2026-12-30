@@ -838,7 +838,7 @@ void BackupsWorker::doBackup(
     ContextMutablePtr context,
     bool on_cluster,
     const ClusterPtr & cluster,
-    const BackupInfo & backup_info)
+    [[maybe_unused]] const BackupInfo & backup_info)
 {
 #if CLICKHOUSE_CLOUD
     if (backup_settings.experimental_lightweight_snapshot)
